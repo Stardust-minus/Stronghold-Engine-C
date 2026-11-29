@@ -1,0 +1,12 @@
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.node
+*.wasm
+__pycache__/
+*.pyc
+.DS_Store
+node_modules/

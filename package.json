@@ -1,0 +1,32 @@
+{
+  "name": "stronghold-engine-c",
+  "version": "0.1.0",
+  "description": "Pure C11 high-performance compute engine for Stronghold Protocol with plug-and-play JS/C/WASM/Diff backends for online servers and RL training",
+  "type": "module",
+  "main": "./js/index.js",
+  "exports": {
+    ".": "./js/index.js",
+    "./backend": "./js/backend.js",
+    "./native": "./js/native.js",
+    "./diff": "./js/diff.js"
+  },
+  "scripts": {
+    "build": "bash scripts/build.sh",
+    "build:wasm": "make wasm",
+    "test": "bash scripts/build.sh && ./build/test_core && node test/parity/run_parity.mjs && PYTHONPATH=python python3 test/parity/test_python.py",
+    "test:c": "bash scripts/build.sh && ./build/test_core",
+    "test:parity": "node test/parity/run_parity.mjs",
+    "test:py": "PYTHONPATH=python python3 test/parity/test_python.py",
+    "bench": "node test/bench/bench_all.mjs",
+    "clean": "rm -rf build"
+  },
+  "keywords": [
+    "stronghold-protocol",
+    "c11",
+    "napi",
+    "wasm",
+    "simulation",
+    "reinforcement-learning"
+  ],
+  "license": "MIT"
+}

@@ -1,0 +1,828 @@
+/* src/bindings/napi/addon.c — Zero-dependency Node.js N-API native addon for Stronghold-Engine-C */
+
+#define NAPI_VERSION 8
+#include <node_api.h>
+#include "stronghold/sh_sim.h"
+#include "stronghold/sh_rl.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK_NAPI(env, call) do { \
+    napi_status _st = (call); \
+    if (_st != napi_ok) { \
+        napi_throw_error((env), NULL, "N-API call failed"); \
+        return NULL; \
+    } \
+} while (0)
+
+static double get_f64(napi_env env, napi_value v, double def) {
+    napi_valuetype t;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_number) return def;
+    double out = def;
+    napi_get_value_double(env, v, &out);
+    return out;
+}
+
+static int32_t get_i32(napi_env env, napi_value v, int32_t def) {
+    napi_valuetype t;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_number) return def;
+    int32_t out = def;
+    napi_get_value_int32(env, v, &out);
+    return out;
+}
+
+static uint32_t get_u32(napi_env env, napi_value v, uint32_t def) {
+    napi_valuetype t;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_number) return def;
+    uint32_t out = def;
+    napi_get_value_uint32(env, v, &out);
+    return out;
+}
+
+static bool get_bool(napi_env env, napi_value v, bool def) {
+    napi_valuetype t;
+    if (napi_typeof(env, v, &t) != napi_ok) return def;
+    if (t == napi_boolean) {
+        bool out = def;
+        napi_get_value_bool(env, v, &out);
+        return out;
+    }
+    if (t == napi_number) return get_f64(env, v, 0.0) != 0.0;
+    return def;
+}
+
+static napi_value get_prop(napi_env env, napi_value obj, const char *name) {
+    napi_value out = NULL;
+    bool has = false;
+    if (napi_has_named_property(env, obj, name, &has) == napi_ok && has) {
+        napi_get_named_property(env, obj, name, &out);
+    }
+    return out;
+}
+
+static double prop_f64(napi_env env, napi_value obj, const char *name, double def) {
+    napi_value v = get_prop(env, obj, name);
+    return v ? get_f64(env, v, def) : def;
+}
+
+static int32_t prop_i32(napi_env env, napi_value obj, const char *name, int32_t def) {
+    napi_value v = get_prop(env, obj, name);
+    return v ? get_i32(env, v, def) : def;
+}
+
+static bool prop_bool(napi_env env, napi_value obj, const char *name, bool def) {
+    napi_value v = get_prop(env, obj, name);
+    return v ? get_bool(env, v, def) : def;
+}
+
+/* =========================================================================
+ * detmath exports
+ * ========================================================================= */
+
+static napi_value fn_hypot(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    double x = argc > 0 ? get_f64(env, argv[0], NAN) : 0.0;
+    double y = argc > 1 ? get_f64(env, argv[1], NAN) : 0.0;
+    napi_value out;
+    CHECK_NAPI(env, napi_create_double(env, sh_hypot(x, y), &out));
+    return out;
+}
+
+static napi_value fn_round_half_even(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    double x = argc > 0 ? get_f64(env, argv[0], NAN) : NAN;
+    napi_value out;
+    CHECK_NAPI(env, napi_create_double(env, sh_round_half_even(x), &out));
+    return out;
+}
+
+static napi_value fn_powi(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    double x = argc > 0 ? get_f64(env, argv[0], NAN) : NAN;
+    int32_t n = argc > 1 ? get_i32(env, argv[1], 0) : 0;
+    napi_value out;
+    CHECK_NAPI(env, napi_create_double(env, sh_powi(x, n), &out));
+    return out;
+}
+
+static napi_value fn_sin(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    double x = argc > 0 ? get_f64(env, argv[0], NAN) : NAN;
+    napi_value out;
+    CHECK_NAPI(env, napi_create_double(env, sh_sin(x), &out));
+    return out;
+}
+
+static napi_value fn_cos(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    double x = argc > 0 ? get_f64(env, argv[0], NAN) : NAN;
+    napi_value out;
+    CHECK_NAPI(env, napi_create_double(env, sh_cos(x), &out));
+    return out;
+}
+
+static napi_value fn_atan2(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    double y = argc > 0 ? get_f64(env, argv[0], NAN) : NAN;
+    double x = argc > 1 ? get_f64(env, argv[1], NAN) : NAN;
+    napi_value out;
+    CHECK_NAPI(env, napi_create_double(env, sh_atan2(y, x), &out));
+    return out;
+}
+
+/* =========================================================================
+ * RNG exports
+ * ========================================================================= */
+
+static napi_value fn_rng_derive_seed(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    uint32_t seed = argc > 0 ? get_u32(env, argv[0], 0u) : 0u;
+    char buf[512];
+    size_t len = 0;
+    if (argc > 1) napi_get_value_string_utf8(env, argv[1], buf, sizeof(buf), &len);
+    napi_value out;
+    CHECK_NAPI(env, napi_create_uint32(env, sh_rng_derive_seed(seed, buf, len), &out));
+    return out;
+}
+
+static napi_value fn_rng_step_batch(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    uint32_t state = argc > 0 ? get_u32(env, argv[0], 0u) : 0u;
+    int32_t count = argc > 1 ? get_i32(env, argv[1], 1) : 1;
+    if (count < 0) count = 0;
+    ShRng rng;
+    sh_rng_from_state(&rng, state);
+    napi_value ab, ta, res, st_val;
+    void *data = NULL;
+    CHECK_NAPI(env, napi_create_arraybuffer(env, (size_t)count * sizeof(double), &data, &ab));
+    double *dst = (double *)data;
+    for (int32_t i = 0; i < count; i++) dst[i] = sh_rng_next(&rng);
+    CHECK_NAPI(env, napi_create_typedarray(env, napi_float64_array, (size_t)count, ab, 0, &ta));
+    CHECK_NAPI(env, napi_create_object(env, &res));
+    CHECK_NAPI(env, napi_create_uint32(env, rng.state, &st_val));
+    CHECK_NAPI(env, napi_set_named_property(env, res, "values", ta));
+    CHECK_NAPI(env, napi_set_named_property(env, res, "state", st_val));
+    return res;
+}
+
+/* =========================================================================
+ * Grid external handle
+ * ========================================================================= */
+
+static void grid_finalizer(napi_env env, void *data, void *hint) {
+    (void)env; (void)hint;
+    ShGrid *g = (ShGrid *)data;
+    if (g) {
+        sh_grid_free(g);
+        free(g);
+    }
+}
+
+static napi_value fn_grid_create(napi_env env, napi_callback_info info) {
+    size_t argc = 4; napi_value argv[4];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShRect rect = {
+        argc > 0 ? get_i32(env, argv[0], 0) : 0,
+        argc > 1 ? get_i32(env, argv[1], SH_ROWS - 1) : (SH_ROWS - 1),
+        argc > 2 ? get_i32(env, argv[2], 0) : 0,
+        argc > 3 ? get_i32(env, argv[3], SH_COLS - 1) : (SH_COLS - 1)
+    };
+    ShGrid *g = (ShGrid *)malloc(sizeof(ShGrid));
+    if (!g) { napi_throw_error(env, NULL, "OOM"); return NULL; }
+    sh_grid_init(g, rect);
+    napi_value ext;
+    CHECK_NAPI(env, napi_create_external(env, g, grid_finalizer, NULL, &ext));
+    return ext;
+}
+
+static napi_value fn_grid_set_tile(napi_env env, napi_callback_info info) {
+    size_t argc = 8; napi_value argv[8];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShGrid *g = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&g));
+    int32_t r = get_i32(env, argv[1], 0);
+    int32_t c = get_i32(env, argv[2], 0);
+    ShTile t;
+    t.height  = (uint8_t)get_i32(env, argv[3], SH_HEIGHT_LOW);
+    t.build   = (uint8_t)get_i32(env, argv[4], SH_BUILD_NONE);
+    t.pass    = (uint8_t)get_i32(env, argv[5], SH_PASS_ALL);
+    t.terrain = (uint8_t)get_i32(env, argv[6], SH_TERRAIN_NONE);
+    t.special = (uint8_t)get_i32(env, argv[7], SH_SPECIAL_NONE);
+    t.glyph   = 0;
+    sh_grid_set_tile(g, r, c, t);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_grid_finalize(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShGrid *g = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&g));
+    sh_grid_finalize_tiles(g);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_grid_set_obstacle(napi_env env, napi_callback_info info) {
+    size_t argc = 5; napi_value argv[5];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShGrid *g = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&g));
+    sh_grid_set_obstacle(g, get_i32(env, argv[1], 0), get_i32(env, argv[2], 0),
+                         get_bool(env, argv[3], false), argc > 4 ? get_bool(env, argv[4], false) : false);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value make_rc_array(napi_env env, const int32_t *rc, int32_t count) {
+    if (count < 0) {
+        napi_value nul; napi_get_null(env, &nul);
+        return nul;
+    }
+    napi_value arr;
+    CHECK_NAPI(env, napi_create_array_with_length(env, (size_t)count, &arr));
+    for (int32_t i = 0; i < count; i++) {
+        napi_value pair, vr, vc;
+        CHECK_NAPI(env, napi_create_array_with_length(env, 2, &pair));
+        CHECK_NAPI(env, napi_create_int32(env, rc[i * 2], &vr));
+        CHECK_NAPI(env, napi_create_int32(env, rc[i * 2 + 1], &vc));
+        CHECK_NAPI(env, napi_set_element(env, pair, 0, vr));
+        CHECK_NAPI(env, napi_set_element(env, pair, 1, vc));
+        CHECK_NAPI(env, napi_set_element(env, arr, (uint32_t)i, pair));
+    }
+    return arr;
+}
+
+static napi_value fn_grid_waypoints(napi_env env, napi_callback_info info) {
+    size_t argc = 7; napi_value argv[7];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShGrid *g = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&g));
+    int32_t sr = get_i32(env, argv[1], 0), sc = get_i32(env, argv[2], 0);
+    int32_t er = get_i32(env, argv[3], 0), ec = get_i32(env, argv[4], 0);
+    bool diag = argc > 5 ? get_bool(env, argv[5], true) : true;
+    bool ign  = argc > 6 ? get_bool(env, argv[6], false) : false;
+    int32_t pts[SH_TILES * 2];
+    int32_t n = sh_grid_waypoints(g, sr, sc, er, ec, diag, ign, pts, SH_TILES);
+    return make_rc_array(env, pts, n);
+}
+
+static napi_value fn_grid_find_path(napi_env env, napi_callback_info info) {
+    size_t argc = 6; napi_value argv[6];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShGrid *g = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&g));
+    int32_t sr = get_i32(env, argv[1], 0), sc = get_i32(env, argv[2], 0);
+    int32_t er = get_i32(env, argv[3], 0), ec = get_i32(env, argv[4], 0);
+    bool ign = argc > 5 ? get_bool(env, argv[5], false) : false;
+    int32_t pts[SH_TILES * 4];
+    int32_t n = sh_grid_find_path(g, sr, sc, er, ec, ign, pts, SH_TILES * 2);
+    return make_rc_array(env, pts, n);
+}
+
+static napi_value fn_grid_field_length(napi_env env, napi_callback_info info) {
+    size_t argc = 6; napi_value argv[6];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShGrid *g = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&g));
+    int32_t er = get_i32(env, argv[1], 0), ec = get_i32(env, argv[2], 0);
+    int32_t k  = get_i32(env, argv[3], 0);
+    bool diag  = argc > 4 ? get_bool(env, argv[4], true) : true;
+    bool ign   = argc > 5 ? get_bool(env, argv[5], false) : false;
+    ShFlowField *f = sh_grid_flow_field(g, er, ec, diag, ign);
+    napi_value out;
+    CHECK_NAPI(env, napi_create_double(env, sh_grid_field_length(f, k), &out));
+    return out;
+}
+
+static napi_value fn_grid_straight_clear(napi_env env, napi_callback_info info) {
+    size_t argc = 5; napi_value argv[5];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShGrid *g = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&g));
+    bool ok = sh_grid_straight_clear(g, get_f64(env, argv[1], 0.0), get_f64(env, argv[2], 0.0),
+                                     get_i32(env, argv[3], 0), get_i32(env, argv[4], 0));
+    napi_value out;
+    CHECK_NAPI(env, napi_get_boolean(env, ok, &out));
+    return out;
+}
+
+static napi_value fn_mitigate(napi_env env, napi_callback_info info) {
+    size_t argc = 9; napi_value argv[9];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    double res = sh_mitigate(
+        get_f64(env, argv[0], 0.0),
+        (ShDmgType)get_i32(env, argv[1], 0),
+        get_f64(env, argv[2], 0.0),
+        get_f64(env, argv[3], 0.0),
+        argc > 4 ? get_f64(env, argv[4], 0.0) : 0.0,
+        argc > 5 ? get_f64(env, argv[5], 0.0) : 0.0,
+        argc > 6 ? get_f64(env, argv[6], 0.0) : 0.0,
+        argc > 7 ? get_f64(env, argv[7], 0.0) : 0.0,
+        argc > 8 ? get_f64(env, argv[8], 0.0) : 0.0);
+    napi_value out;
+    CHECK_NAPI(env, napi_create_double(env, res, &out));
+    return out;
+}
+
+/* =========================================================================
+ * Battle external handle
+ * ========================================================================= */
+
+static void battle_finalizer(napi_env env, void *data, void *hint) {
+    (void)env; (void)hint;
+    sh_battle_destroy((ShBattle *)data);
+}
+
+static napi_value fn_battle_create(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattleConfig cfg;
+    sh_battle_config_default(&cfg);
+    if (argc > 0) {
+        napi_value o = argv[0];
+        napi_valuetype t;
+        if (napi_typeof(env, o, &t) == napi_ok && t == napi_object) {
+            cfg.seed = (uint32_t)prop_f64(env, o, "seed", 1.0);
+            cfg.kind = (uint8_t)prop_i32(env, o, "kind", SH_BATTLE_NORMAL);
+            cfg.rect.r0 = prop_i32(env, o, "r0", 9);
+            cfg.rect.r1 = prop_i32(env, o, "r1", 12);
+            cfg.rect.c0 = prop_i32(env, o, "c0", 0);
+            cfg.rect.c1 = prop_i32(env, o, "c1", 10);
+            cfg.time_limit = prop_f64(env, o, "timeLimit", 180.0);
+            cfg.dp_init = prop_f64(env, o, "dpInit", 10.0);
+            cfg.dp_per_sec = prop_f64(env, o, "dpPerSec", 1.0);
+            cfg.dp_max = prop_f64(env, o, "dpMax", 99.0);
+            cfg.start_op_cooldown = prop_f64(env, o, "startOpCooldown", SH_AUTO_OP_COOLDOWN);
+            cfg.auto_finish = prop_bool(env, o, "autoFinish", true);
+            cfg.row_bottom_up_deploy = prop_bool(env, o, "rowBottomUp", false);
+            cfg.has_shared_boss = prop_bool(env, o, "hasSharedBoss", false);
+            cfg.shared_boss_hp = prop_f64(env, o, "sharedBossHp", 0.0);
+            cfg.shared_boss_max_hp = prop_f64(env, o, "sharedBossMaxHp", 0.0);
+        }
+    }
+    ShBattle *b = sh_battle_create(&cfg);
+    if (!b) { napi_throw_error(env, NULL, "OOM"); return NULL; }
+    napi_value ext;
+    CHECK_NAPI(env, napi_create_external(env, b, battle_finalizer, NULL, &ext));
+    return ext;
+}
+
+static napi_value fn_battle_load_rows(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    uint32_t len = 0;
+    CHECK_NAPI(env, napi_get_array_length(env, argv[1], &len));
+    if (len > SH_ROWS) len = SH_ROWS;
+    char bufs[SH_ROWS][64];
+    const char *ptrs[SH_ROWS];
+    for (uint32_t i = 0; i < len; i++) {
+        napi_value el;
+        CHECK_NAPI(env, napi_get_element(env, argv[1], i, &el));
+        size_t slen = 0;
+        napi_get_value_string_utf8(env, el, bufs[i], sizeof(bufs[i]), &slen);
+        ptrs[i] = bufs[i];
+    }
+    sh_grid_load_default_rows(&b->grid, ptrs, (int32_t)len);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_battle_set_tile(napi_env env, napi_callback_info info) {
+    size_t argc = 8; napi_value argv[8];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    ShTile t = {
+        (uint8_t)get_i32(env, argv[3], SH_HEIGHT_LOW),
+        (uint8_t)get_i32(env, argv[4], SH_BUILD_NONE),
+        (uint8_t)get_i32(env, argv[5], SH_PASS_ALL),
+        (uint8_t)get_i32(env, argv[6], SH_TERRAIN_NONE),
+        (uint8_t)get_i32(env, argv[7], SH_SPECIAL_NONE),
+        0
+    };
+    sh_grid_set_tile(&b->grid, get_i32(env, argv[1], 0), get_i32(env, argv[2], 0), t);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_battle_set_obstacle(napi_env env, napi_callback_info info) {
+    size_t argc = 5; napi_value argv[5];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    sh_grid_set_obstacle(&b->grid, get_i32(env, argv[1], 0), get_i32(env, argv[2], 0),
+                         get_bool(env, argv[3], false), argc > 4 ? get_bool(env, argv[4], false) : false);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_battle_add_player(napi_env env, napi_callback_info info) {
+    size_t argc = 5; napi_value argv[5];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    int32_t idx = sh_battle_add_player(
+        b,
+        get_i32(env, argv[1], 0),
+        argc > 2 ? get_i32(env, argv[2], 0) : 0,
+        argc > 3 ? get_bool(env, argv[3], false) : false,
+        argc > 4 ? get_bool(env, argv[4], false) : false);
+    napi_value out;
+    CHECK_NAPI(env, napi_create_int32(env, idx, &out));
+    return out;
+}
+
+static void parse_base(napi_env env, napi_value obj, ShUnitBase *base) {
+    memset(base, 0, sizeof(*base));
+    base->max_hp = prop_f64(env, obj, "maxHp", 1000.0);
+    base->atk = prop_f64(env, obj, "atk", 100.0);
+    base->def = prop_f64(env, obj, "def", 0.0);
+    base->res = prop_f64(env, obj, "res", 0.0);
+    base->aspd = prop_f64(env, obj, "aspd", 100.0);
+    base->bat = prop_f64(env, obj, "bat", 1.0);
+    base->block_cnt = prop_f64(env, obj, "blockCnt", 0.0);
+    base->move_speed = prop_f64(env, obj, "moveSpeed", 0.0);
+    base->sp_recovery = prop_f64(env, obj, "spRecovery", 1.0);
+    base->taunt_level = prop_f64(env, obj, "tauntLevel", 0.0);
+    base->mass_level = prop_f64(env, obj, "massLevel", 0.0);
+    base->hp_recovery_per_sec = prop_f64(env, obj, "hpRecoveryPerSec", 0.0);
+    base->cost = prop_f64(env, obj, "cost", 10.0);
+    base->respawn_time = prop_f64(env, obj, "respawnTime", 15.0);
+    base->range_radius = prop_f64(env, obj, "rangeRadius", 0.0);
+    base->ep_damage_resistance = prop_f64(env, obj, "epDamageResistance", 0.0);
+    base->attack_windup = prop_f64(env, obj, "attackWindup", 0.0);
+    base->attack_clip = prop_f64(env, obj, "attackClip", 0.0);
+    base->immunities = (uint32_t)prop_i32(env, obj, "immunities", 0);
+    base->melee_apply = prop_bool(env, obj, "meleeApply", false);
+    base->rank = (uint8_t)prop_i32(env, obj, "rank", SH_RANK_NORMAL);
+}
+
+static void parse_profile(napi_env env, napi_value obj, ShAttackProfile *p) {
+    memset(p, 0, sizeof(*p));
+    p->dmg_type = (uint8_t)prop_i32(env, obj, "dmgType", SH_DMG_PHYS);
+    p->priority = (uint8_t)prop_i32(env, obj, "priority", SH_PRIO_NONE);
+    p->ranged = prop_bool(env, obj, "ranged", false);
+    p->can_hit_fly = prop_bool(env, obj, "canHitFly", false);
+    p->ground_only = prop_bool(env, obj, "groundOnly", false);
+    p->hit_sleep = prop_bool(env, obj, "hitSleep", false);
+    p->block_free = prop_bool(env, obj, "blockFree", false);
+    p->no_attack = prop_bool(env, obj, "noAttack", false);
+    p->no_attack_unless_skill = prop_bool(env, obj, "noAttackUnlessSkill", false);
+    p->all_in_range = prop_bool(env, obj, "allInRange", false);
+    p->range_aoe = prop_bool(env, obj, "rangeAoe", false);
+    p->is_heal = prop_bool(env, obj, "isHeal", false);
+    p->heal_all = prop_bool(env, obj, "healAll", false);
+    p->no_stop_move = prop_bool(env, obj, "noStopMove", false);
+    p->max_targets = prop_i32(env, obj, "maxTargets", 1);
+    p->multi_hit = prop_i32(env, obj, "multiHit", 1);
+    p->dmg_mul = prop_f64(env, obj, "dmgMul", 1.0);
+    p->splash_radius = prop_f64(env, obj, "splashRadius", 0.0);
+    p->splash_mul = prop_f64(env, obj, "splashMul", 1.0);
+    p->projectile_speed = prop_f64(env, obj, "projectileSpeed", 0.0);
+    p->def_ignore_flat = prop_f64(env, obj, "defIgnoreFlat", 0.0);
+    p->def_ignore_pct = prop_f64(env, obj, "defIgnorePct", 0.0);
+    p->res_ignore_flat = prop_f64(env, obj, "resIgnoreFlat", 0.0);
+    p->res_ignore_pct = prop_f64(env, obj, "resIgnorePct", 0.0);
+    p->elem_id = prop_i32(env, obj, "elemId", -1);
+    p->elem_ratio = prop_f64(env, obj, "elemRatio", 0.0);
+}
+
+static napi_value fn_battle_add_ally(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    napi_value o = argv[1];
+
+    ShUnitBase base;
+    napi_value vb = get_prop(env, o, "base");
+    if (vb) parse_base(env, vb, &base);
+    else parse_base(env, o, &base);
+
+    ShAttackProfile prof;
+    napi_value vp = get_prop(env, o, "profile");
+    if (vp) parse_profile(env, vp, &prof);
+    else parse_profile(env, o, &prof);
+
+    ShSkill sk;
+    memset(&sk, 0, sizeof(sk));
+    sk.dmg_type_override = -1;
+    napi_value vsk = get_prop(env, o, "skill");
+    if (vsk) {
+        napi_valuetype st;
+        if (napi_typeof(env, vsk, &st) == napi_ok && st == napi_object) {
+            sk.enabled = prop_bool(env, vsk, "enabled", true);
+            sk.auto_cast = prop_bool(env, vsk, "autoCast", true);
+            sk.sp_type = (uint8_t)prop_i32(env, vsk, "spType", 0);
+            sk.sp_cost = prop_f64(env, vsk, "spCost", 20.0);
+            sk.init_sp = prop_f64(env, vsk, "initSp", 0.0);
+            sk.duration = prop_f64(env, vsk, "duration", 10.0);
+            sk.atk_pct_bonus = prop_f64(env, vsk, "atkPctBonus", 0.0);
+            sk.def_pct_bonus = prop_f64(env, vsk, "defPctBonus", 0.0);
+            sk.aspd_bonus = prop_f64(env, vsk, "aspdBonus", 0.0);
+            sk.dmg_mul_override = prop_f64(env, vsk, "dmgMulOverride", 0.0);
+            sk.dmg_type_override = prop_i32(env, vsk, "dmgTypeOverride", -1);
+            sk.max_targets_override = prop_i32(env, vsk, "maxTargetsOverride", 0);
+            sk.range_extend_bonus = prop_i32(env, vsk, "rangeExtendBonus", 0);
+        }
+    }
+
+    int32_t rel_rc[SH_MAX_RANGE_CELLS * 2];
+    int32_t rel_n = 0;
+    napi_value vr = get_prop(env, o, "range");
+    if (vr) {
+        bool is_arr = false;
+        napi_is_array(env, vr, &is_arr);
+        if (is_arr) {
+            uint32_t len = 0;
+            napi_get_array_length(env, vr, &len);
+            if (len > SH_MAX_RANGE_CELLS) len = SH_MAX_RANGE_CELLS;
+            for (uint32_t i = 0; i < len; i++) {
+                napi_value pair, e0, e1;
+                napi_get_element(env, vr, i, &pair);
+                napi_get_element(env, pair, 0, &e0);
+                napi_get_element(env, pair, 1, &e1);
+                rel_rc[rel_n * 2] = get_i32(env, e0, 0);
+                rel_rc[rel_n * 2 + 1] = get_i32(env, e1, 0);
+                rel_n++;
+            }
+        }
+    }
+
+    int32_t slot = sh_battle_add_ally(
+        b,
+        prop_i32(env, o, "playerIdx", 0),
+        (ShUnitKind)prop_i32(env, o, "kind", SH_KIND_OP),
+        prop_i32(env, o, "r", 9),
+        prop_i32(env, o, "c", 2),
+        (ShDir)prop_i32(env, o, "dir", SH_DIR_RIGHT),
+        prop_bool(env, o, "ground", true),
+        &base, &prof, &sk, rel_rc, rel_n);
+    napi_value out;
+    CHECK_NAPI(env, napi_create_int32(env, slot, &out));
+    return out;
+}
+
+static napi_value fn_battle_add_spawn(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    napi_value o = argv[1];
+
+    ShSpawnEntry sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.time = prop_f64(env, o, "time", 0.0);
+    sp.player_idx = prop_i32(env, o, "playerIdx", 0);
+    sp.def_id = prop_i32(env, o, "defId", 0);
+    sp.x = prop_f64(env, o, "x", 10.0);
+    sp.y = prop_f64(env, o, "y", 9.0);
+    sp.motion = (uint8_t)prop_i32(env, o, "motion", SH_MOTION_GROUND);
+    sp.is_boss = prop_bool(env, o, "isBoss", false);
+    sp.precounted = prop_bool(env, o, "precounted", true);
+    sp.block_weight = prop_i32(env, o, "blockWeight", 1);
+    sp.lpr = prop_i32(env, o, "lpr", 1);
+
+    napi_value vb = get_prop(env, o, "base");
+    if (vb) parse_base(env, vb, &sp.base);
+    else parse_base(env, o, &sp.base);
+
+    napi_value vp = get_prop(env, o, "profile");
+    if (vp) parse_profile(env, vp, &sp.profile);
+    else parse_profile(env, o, &sp.profile);
+
+    sp.route.allow_diagonal = prop_bool(env, o, "allowDiagonal", true);
+    napi_value vl = get_prop(env, o, "legs");
+    if (vl) {
+        bool is_arr = false;
+        napi_is_array(env, vl, &is_arr);
+        if (is_arr) {
+            uint32_t len = 0;
+            napi_get_array_length(env, vl, &len);
+            if (len > SH_MAX_ROUTE_LEGS) len = SH_MAX_ROUTE_LEGS;
+            for (uint32_t i = 0; i < len; i++) {
+                napi_value lo;
+                napi_get_element(env, vl, i, &lo);
+                ShRouteLeg *leg = &sp.route.legs[sp.route.leg_count++];
+                leg->type = (uint8_t)prop_i32(env, lo, "type", SH_LEG_MOVE);
+                leg->r = prop_i32(env, lo, "r", 9);
+                leg->c = prop_i32(env, lo, "c", 2);
+                leg->wait_time = prop_f64(env, lo, "waitTime", 0.0);
+                leg->reach_offset_x = prop_f64(env, lo, "ox", 0.0);
+                leg->reach_offset_y = prop_f64(env, lo, "oy", 0.0);
+            }
+        }
+    }
+
+    int32_t idx = sh_battle_add_spawn(b, &sp);
+    napi_value out;
+    CHECK_NAPI(env, napi_create_int32(env, idx, &out));
+    return out;
+}
+
+static napi_value result_to_js(napi_env env, ShBattleResult r) {
+    napi_value obj, v;
+    CHECK_NAPI(env, napi_create_object(env, &obj));
+    napi_create_double(env, r.time, &v); napi_set_named_property(env, obj, "time", v);
+    napi_create_int32(env, r.tick_count, &v); napi_set_named_property(env, obj, "tickCount", v);
+    napi_create_int32(env, r.reason, &v); napi_set_named_property(env, obj, "reason", v);
+    napi_create_int32(env, r.killed, &v); napi_set_named_property(env, obj, "killed", v);
+    napi_create_int32(env, r.total, &v); napi_set_named_property(env, obj, "total", v);
+    napi_create_int32(env, r.leaked_count, &v); napi_set_named_property(env, obj, "leakedCount", v);
+    napi_create_int32(env, r.unspawned_count, &v); napi_set_named_property(env, obj, "unspawnedCount", v);
+    napi_create_uint32(env, r.state_hash, &v); napi_set_named_property(env, obj, "stateHash", v);
+    napi_create_uint32(env, r.rng_state, &v); napi_set_named_property(env, obj, "rngState", v);
+    napi_create_double(env, r.total_ally_dmg, &v); napi_set_named_property(env, obj, "totalAllyDmg", v);
+    napi_create_double(env, r.total_ally_heal, &v); napi_set_named_property(env, obj, "totalAllyHeal", v);
+    napi_create_double(env, r.shared_boss_hp, &v); napi_set_named_property(env, obj, "sharedBossHp", v);
+    return obj;
+}
+
+static napi_value fn_battle_start(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    sh_battle_start(b);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_battle_step(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    sh_battle_step(b);
+    napi_value out;
+    CHECK_NAPI(env, napi_get_boolean(env, b->finished, &out));
+    return out;
+}
+
+static napi_value fn_battle_advance(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    int32_t ran = sh_battle_advance(b, argc > 1 ? get_i32(env, argv[1], 1) : 1);
+    napi_value out;
+    CHECK_NAPI(env, napi_create_int32(env, ran, &out));
+    return out;
+}
+
+static napi_value fn_battle_run_to_end(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    double max_s = argc > 1 ? get_f64(env, argv[1], SH_MAX_BATTLE_TIME) : SH_MAX_BATTLE_TIME;
+    return result_to_js(env, sh_battle_run_to_end(b, max_s));
+}
+
+static napi_value fn_battle_result(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    return result_to_js(env, sh_battle_result(b));
+}
+
+static napi_value fn_battle_state_hash(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    napi_value out;
+    CHECK_NAPI(env, napi_create_uint32(env, sh_state_hash(b), &out));
+    return out;
+}
+
+/* =========================================================================
+ * RL Zero-Copy Float32Array SIMD Kernel Exports
+ * ========================================================================= */
+
+static bool get_f32_ptr(napi_env env, napi_value v, float **ptr, size_t *len) {
+    napi_typedarray_type type;
+    void *data = NULL;
+    if (napi_get_typedarray_info(env, v, &type, len, &data, NULL, NULL) != napi_ok) return false;
+    if (type != napi_float32_array) return false;
+    *ptr = (float *)data;
+    return true;
+}
+
+static napi_value fn_rl_cpu_features(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value out;
+    CHECK_NAPI(env, napi_create_uint32(env, sh_rl_cpu_features(), &out));
+    return out;
+}
+
+static napi_value fn_rl_sgemm_nt(napi_env env, napi_callback_info info) {
+    size_t argc = 7; napi_value argv[7];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    float *a = NULL, *b = NULL, *bias = NULL, *c = NULL;
+    size_t la = 0, lb = 0, lbias = 0, lc = 0;
+    if (!get_f32_ptr(env, argv[0], &a, &la) || !get_f32_ptr(env, argv[1], &b, &lb) || !get_f32_ptr(env, argv[3], &c, &lc)) {
+        napi_throw_type_error(env, NULL, "Expected Float32Array arguments");
+        return NULL;
+    }
+    napi_valuetype bt;
+    if (napi_typeof(env, argv[2], &bt) == napi_ok && bt == napi_object) {
+        get_f32_ptr(env, argv[2], &bias, &lbias);
+    }
+    int32_t M = get_i32(env, argv[4], 0);
+    int32_t N = get_i32(env, argv[5], 0);
+    int32_t K = get_i32(env, argv[6], 0);
+    if (M > 0 && N > 0 && K > 0 && (size_t)M * (size_t)K <= la && (size_t)N * (size_t)K <= lb && (size_t)M * (size_t)N <= lc) {
+        sh_rl_sgemm_nt(a, b, bias, c, M, N, K);
+    }
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_rl_layernorm(napi_env env, napi_callback_info info) {
+    size_t argc = 7; napi_value argv[7];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    float *x = NULL, *g = NULL, *bt = NULL, *o = NULL;
+    size_t lx = 0, lg = 0, lbt = 0, lo = 0;
+    if (!get_f32_ptr(env, argv[0], &x, &lx) || !get_f32_ptr(env, argv[3], &o, &lo)) {
+        napi_throw_type_error(env, NULL, "Expected Float32Array arguments");
+        return NULL;
+    }
+    get_f32_ptr(env, argv[1], &g, &lg);
+    get_f32_ptr(env, argv[2], &bt, &lbt);
+    sh_rl_layernorm(x, g, bt, o, get_i32(env, argv[4], 0), get_i32(env, argv[5], 0), (float)get_f64(env, argv[6], 1e-5));
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_rl_gelu_inplace(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    float *x = NULL; size_t lx = 0;
+    if (!get_f32_ptr(env, argv[0], &x, &lx)) {
+        napi_throw_type_error(env, NULL, "Expected Float32Array");
+        return NULL;
+    }
+    int32_t n = argc > 1 ? get_i32(env, argv[1], (int32_t)lx) : (int32_t)lx;
+    if (n > (int32_t)lx) n = (int32_t)lx;
+    sh_rl_gelu_inplace(x, n);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value Init(napi_env env, napi_value exports) {
+    napi_property_descriptor props[] = {
+        { "hypot", NULL, fn_hypot, NULL, NULL, NULL, napi_default, NULL },
+        { "roundHalfEven", NULL, fn_round_half_even, NULL, NULL, NULL, napi_default, NULL },
+        { "powi", NULL, fn_powi, NULL, NULL, NULL, napi_default, NULL },
+        { "sin", NULL, fn_sin, NULL, NULL, NULL, napi_default, NULL },
+        { "cos", NULL, fn_cos, NULL, NULL, NULL, napi_default, NULL },
+        { "atan2", NULL, fn_atan2, NULL, NULL, NULL, napi_default, NULL },
+        { "rngDeriveSeed", NULL, fn_rng_derive_seed, NULL, NULL, NULL, napi_default, NULL },
+        { "rngStepBatch", NULL, fn_rng_step_batch, NULL, NULL, NULL, napi_default, NULL },
+        { "gridCreate", NULL, fn_grid_create, NULL, NULL, NULL, napi_default, NULL },
+        { "gridSetTile", NULL, fn_grid_set_tile, NULL, NULL, NULL, napi_default, NULL },
+        { "gridFinalize", NULL, fn_grid_finalize, NULL, NULL, NULL, napi_default, NULL },
+        { "gridSetObstacle", NULL, fn_grid_set_obstacle, NULL, NULL, NULL, napi_default, NULL },
+        { "gridWaypoints", NULL, fn_grid_waypoints, NULL, NULL, NULL, napi_default, NULL },
+        { "gridFindPath", NULL, fn_grid_find_path, NULL, NULL, NULL, napi_default, NULL },
+        { "gridFieldLength", NULL, fn_grid_field_length, NULL, NULL, NULL, napi_default, NULL },
+        { "gridStraightClear", NULL, fn_grid_straight_clear, NULL, NULL, NULL, napi_default, NULL },
+        { "mitigate", NULL, fn_mitigate, NULL, NULL, NULL, napi_default, NULL },
+        { "battleCreate", NULL, fn_battle_create, NULL, NULL, NULL, napi_default, NULL },
+        { "battleLoadRows", NULL, fn_battle_load_rows, NULL, NULL, NULL, napi_default, NULL },
+        { "battleSetTile", NULL, fn_battle_set_tile, NULL, NULL, NULL, napi_default, NULL },
+        { "battleSetObstacle", NULL, fn_battle_set_obstacle, NULL, NULL, NULL, napi_default, NULL },
+        { "battleAddPlayer", NULL, fn_battle_add_player, NULL, NULL, NULL, napi_default, NULL },
+        { "battleAddAlly", NULL, fn_battle_add_ally, NULL, NULL, NULL, napi_default, NULL },
+        { "battleAddSpawn", NULL, fn_battle_add_spawn, NULL, NULL, NULL, napi_default, NULL },
+        { "battleStart", NULL, fn_battle_start, NULL, NULL, NULL, napi_default, NULL },
+        { "battleStep", NULL, fn_battle_step, NULL, NULL, NULL, napi_default, NULL },
+        { "battleAdvance", NULL, fn_battle_advance, NULL, NULL, NULL, napi_default, NULL },
+        { "battleRunToEnd", NULL, fn_battle_run_to_end, NULL, NULL, NULL, napi_default, NULL },
+        { "battleResult", NULL, fn_battle_result, NULL, NULL, NULL, napi_default, NULL },
+        { "battleStateHash", NULL, fn_battle_state_hash, NULL, NULL, NULL, napi_default, NULL },
+        { "rlCpuFeatures", NULL, fn_rl_cpu_features, NULL, NULL, NULL, napi_default, NULL },
+        { "rlSgemmNT", NULL, fn_rl_sgemm_nt, NULL, NULL, NULL, napi_default, NULL },
+        { "rlLayerNorm", NULL, fn_rl_layernorm, NULL, NULL, NULL, napi_default, NULL },
+        { "rlGeluInplace", NULL, fn_rl_gelu_inplace, NULL, NULL, NULL, napi_default, NULL },
+    };
+    napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props);
+    return exports;
+}
+
+NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)

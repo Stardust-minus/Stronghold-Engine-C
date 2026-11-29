@@ -1,0 +1,114 @@
+# Stronghold-Engine-C — Zero-dependency Pure C11 Build System
+# Targets:
+#   make all       -> libstronghold.a, libstronghold.so, stronghold_engine.node, C unit tests
+#   make test      -> run pure C unit tests + JS vs C bit-exact parity tests + Python ctypes tests
+#   make bench     -> run pinned-CPU JS vs C benchmarks
+#   make wasm      -> compile freestanding C11 core to build/stronghold_engine.wasm (requires emcc or clang)
+
+CC ?= gcc
+AR ?= ar
+NODE ?= node
+PYTHON ?= python3
+
+# Deterministic IEEE-754 flags: NEVER fuse FMA or reassociate floats in core simulation!
+DET_FLAGS := -std=c11 -O3 -ffp-contract=off -fno-fast-math -fPIC -fvisibility=hidden \
+             -fno-semantic-interposition -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude
+
+# RL SIMD kernel flags (separate translation unit so AVX2/FMA never affects deterministic battle core)
+RL_SIMD_FLAGS := -std=c11 -O3 -fPIC -fvisibility=hidden -fno-semantic-interposition \
+                 -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_M),x86_64)
+  DET_FLAGS += -msse4.1 -flto
+  RL_SIMD_FLAGS += -mavx2 -mfma -flto
+endif
+
+# Auto-detect Node.js N-API headers (works with fnm, nvm, system node — zero node-gyp needed!)
+NODE_EXEC := $(shell $(NODE) -p "process.execPath" 2>/dev/null)
+NODE_PREFIX := $(shell dirname $$(dirname "$(NODE_EXEC)") 2>/dev/null)
+NODE_INC ?= $(NODE_PREFIX)/include/node
+
+BUILD_DIR := build
+CORE_SRCS := \
+	src/core/detmath.c \
+	src/core/rng.c \
+	src/core/grid.c \
+	src/core/body.c \
+	src/core/buffs.c \
+	src/core/units.c \
+	src/core/attack.c \
+	src/core/battle.c \
+	src/core/sync_hash.c
+
+RL_SRCS := src/core/rl_kernels.c
+
+CORE_OBJS := $(patsubst src/core/%.c,$(BUILD_DIR)/core_%.o,$(CORE_SRCS))
+RL_OBJS   := $(patsubst src/core/%.c,$(BUILD_DIR)/rl_%.o,$(RL_SRCS))
+
+LIB_A  := $(BUILD_DIR)/libstronghold.a
+LIB_SO := $(BUILD_DIR)/libstronghold.so
+ADDON  := $(BUILD_DIR)/stronghold_engine.node
+CTEST  := $(BUILD_DIR)/test_core
+WASM   := $(BUILD_DIR)/stronghold_engine.wasm
+
+.PHONY: all lib addon ctest test bench wasm clean
+
+all: $(LIB_A) $(LIB_SO) $(ADDON) $(CTEST)
+
+lib: $(LIB_A) $(LIB_SO)
+
+addon: $(ADDON)
+
+ctest: $(CTEST)
+	./$(CTEST)
+
+$(BUILD_DIR):
+	@mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/core_%.o: src/core/%.c include/stronghold/*.h | $(BUILD_DIR)
+	$(CC) $(DET_FLAGS) -c $< -o $@
+
+$(BUILD_DIR)/rl_%.o: src/core/%.c include/stronghold/*.h | $(BUILD_DIR)
+	$(CC) $(RL_SIMD_FLAGS) -c $< -o $@
+
+$(LIB_A): $(CORE_OBJS) $(RL_OBJS)
+	$(AR) rcs $@ $^
+
+$(LIB_SO): $(CORE_OBJS) $(RL_OBJS)
+	$(CC) -O3 -flto -fno-semantic-interposition -Wl,-Bsymbolic -shared -o $@ $^ -lm
+
+$(ADDON): src/bindings/napi/addon.c $(CORE_OBJS) $(RL_OBJS)
+	@if [ ! -f "$(NODE_INC)/node_api.h" ]; then \
+		echo "ERROR: node_api.h not found at $(NODE_INC)/node_api.h (pass NODE_INC=/path/to/include/node)"; \
+		exit 1; \
+	fi
+	$(CC) $(DET_FLAGS) -Wl,-Bsymbolic -I"$(NODE_INC)" -DNAPI_VERSION=8 -shared -o $@ $< $(CORE_OBJS) $(RL_OBJS) -lm
+
+$(CTEST): test/c/test_core.c $(LIB_A)
+	$(CC) $(DET_FLAGS) $< $(LIB_A) -lm -o $@
+
+test: all
+	./$(CTEST)
+	$(NODE) test/parity/run_parity.mjs
+	PYTHONPATH=python $(PYTHON) test/parity/test_python.py
+
+bench: all
+	$(NODE) test/bench/bench_all.mjs
+
+# Freestanding WASM target (uses emcc if available, else clang --target=wasm32)
+wasm: | $(BUILD_DIR)
+	@if command -v emcc >/dev/null 2>&1; then \
+		emcc -std=c11 -O3 -ffp-contract=off -fno-fast-math -Iinclude \
+			-sSTANDALONE_WASM=1 -sEXPORTED_MEMORY=1 --no-entry \
+			$(CORE_SRCS) $(RL_SRCS) src/bindings/wasm/wasm_exports.c -o $(WASM); \
+	elif command -v clang >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then \
+		clang --target=wasm32 -std=c11 -O3 -ffp-contract=off -fno-fast-math -nostdlib \
+			-Wl,--no-entry -Wl,--export-dynamic -Wl,--allow-undefined -Iinclude \
+			$(CORE_SRCS) $(RL_SRCS) src/bindings/wasm/wasm_exports.c -o $(WASM); \
+	else \
+		echo "WASM toolchain (emcc or clang+wasm-ld) not installed on this host; C11 core is WASM-ready."; \
+		exit 0; \
+	fi
+
+clean:
+	rm -rf $(BUILD_DIR)
