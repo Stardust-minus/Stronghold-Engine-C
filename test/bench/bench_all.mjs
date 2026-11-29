@@ -3,10 +3,12 @@
 
 import { performance } from 'node:perf_hooks';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createBackend } from '../../js/index.js';
 
-const SP_ROOT = process.env.SP_ROOT || '/home/ubuntu/work/fxtest/sp-ref';
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const SP_ROOT = process.env.SP_ROOT || resolve(__dirname, '../../../Stronghold-Protocol');
 const cBack = await createBackend({ mode: 'c', strict: true });
 const jsBack = await createBackend({ mode: 'js', spRoot: SP_ROOT });
 const { grid: jsGridMod, battle: jsBattleMod } = jsBack.js;

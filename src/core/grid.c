@@ -720,3 +720,98 @@ int32_t sh_absolute_range_keys(const int32_t *rel_rc, int32_t rel_count,
     }
     return n;
 }
+
+void sh_grid_copy(ShGrid *dst, const ShGrid *src) {
+    if (!dst || !src) return;
+    sh_grid_free(dst);
+    *dst = *src;
+    dst->cache_fields = NULL;
+    dst->cache_count = 0;
+    dst->cache_cap = 0;
+    if (src->cache_count > 0 && src->cache_fields) {
+        dst->cache_fields = (ShFlowField *)malloc((size_t)src->cache_count * sizeof(ShFlowField));
+        if (dst->cache_fields) {
+            memcpy(dst->cache_fields, src->cache_fields, (size_t)src->cache_count * sizeof(ShFlowField));
+            dst->cache_count = src->cache_count;
+            dst->cache_cap = src->cache_count;
+        }
+    }
+}
+
+void sh_grid_prewarm(ShGrid *g) {
+    if (!g) return;
+    init_tile_lut();
+    for (int32_t r = g->rect.r0; r <= g->rect.r1; r++) {
+        for (int32_t c = g->rect.c0; c <= g->rect.c1; c++) {
+            if (g->tiles[r * SH_COLS + c].special != SH_SPECIAL_END) continue;
+            for (int32_t diag = 0; diag < 2; diag++) {
+                for (int32_t ign = 0; ign < 2; ign++) {
+                    ShFlowField *f = sh_grid_flow_field(g, r, c, diag != 0, ign != 0);
+                    if (!f) continue;
+                    for (int32_t k = 0; k < SH_TILES; k++) {
+                        if (f->dist[k] >= 0) (void)sh_grid_field_length(f, k);
+                    }
+                }
+            }
+        }
+    }
+}
+
+const ShFlowField *sh_grid_flow_field_ro(const ShGrid *g, int32_t er, int32_t ec,
+                                         bool allow_diagonal, bool ignore_obstacles) {
+    if (!g || !g->cache_fields || g->cache_count <= 0) return NULL;
+    int32_t dest = sh_grid_in_bounds(er, ec) ? (er * SH_COLS + ec) : -1;
+    int32_t key = (dest + 1) * 4 + (allow_diagonal ? 2 : 0) + (ignore_obstacles ? 1 : 0);
+    for (int32_t i = 0; i < g->cache_count; i++) {
+        if (g->cache_keys[i] == key && g->cache_fields[i].version == g->version) {
+            return &g->cache_fields[i];
+        }
+    }
+    return NULL;
+}
+
+double sh_grid_field_length_ro(const ShFlowField *f, int32_t k) {
+    if (!f || k < 0 || k >= SH_TILES || f->dist[k] < 0) return INFINITY;
+    if (f->len_init && f->len[k] >= 0.0) return f->len[k];
+    double acc = 0.0;
+    int32_t x = k, guard = SH_TILES;
+    while (x >= 0 && x != f->dest && f->next[x] >= 0 && guard-- > 0) {
+        int32_t nx = f->next[x];
+        int32_t ar = TILE_R[x], ac = TILE_C[x];
+        int32_t br = TILE_R[nx], bc = TILE_C[nx];
+        acc += sh_hypot((double)(br - ar), (double)(bc - ac));
+        x = nx;
+    }
+    return acc;
+}
+
+int32_t sh_grid_waypoints_ro(const ShGrid *g, int32_t sr, int32_t sc, int32_t er, int32_t ec,
+                             bool allow_diagonal, bool ignore_obstacles,
+                             int32_t *out_rc, int32_t max_pts, bool *out_cache_hit) {
+    if (out_cache_hit) *out_cache_hit = false;
+    if (!sh_grid_in_bounds(sr, sc) || !sh_grid_in_bounds(er, ec) || max_pts <= 0) return -1;
+    int32_t start = sr * SH_COLS + sc;
+    int32_t goal = er * SH_COLS + ec;
+    if (start == goal) {
+        if (out_cache_hit) *out_cache_hit = true;
+        out_rc[0] = sr; out_rc[1] = sc;
+        return 1;
+    }
+    const ShFlowField *f = sh_grid_flow_field_ro(g, er, ec, allow_diagonal, ignore_obstacles);
+    if (!f) return -1;
+    if (out_cache_hit) *out_cache_hit = true;
+    if (f->dist[start] < 0) return -1;
+    int32_t n = 0;
+    out_rc[n * 2] = sr; out_rc[n * 2 + 1] = sc; n++;
+    int32_t k = start, guard = SH_TILES;
+    while (k != goal && guard-- > 0) {
+        k = f->next[k];
+        if (k < 0) return -1;
+        if (n < max_pts) {
+            out_rc[n * 2] = TILE_R[k];
+            out_rc[n * 2 + 1] = TILE_C[k];
+            n++;
+        }
+    }
+    return n;
+}

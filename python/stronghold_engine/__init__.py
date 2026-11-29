@@ -113,6 +113,23 @@ class StrongholdC:
         L.sh_state_hash.argtypes = [ctypes.c_void_p]
         L.sh_state_hash.restype = c_u32
 
+        L.sh_pool_create.argtypes = [c_i32]
+        L.sh_pool_create.restype = ctypes.c_void_p
+        L.sh_pool_destroy.argtypes = [ctypes.c_void_p]
+        L.sh_pool_destroy.restype = None
+        L.sh_pool_threads.argtypes = [ctypes.c_void_p]
+        L.sh_pool_threads.restype = c_i32
+        L.sh_pool_step_batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), c_i32, c_i32]
+        L.sh_pool_step_batch.restype = None
+        L.sh_pool_run_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            c_i32,
+            c_f64,
+            ctypes.POINTER(ShBattleResult),
+        ]
+        L.sh_pool_run_batch.restype = None
+
         L.sh_rl_cpu_features.argtypes = []
         L.sh_rl_cpu_features.restype = c_u32
         L.sh_rl_sgemm_nt.argtypes = [c_f32_p, c_f32_p, c_f32_p, c_f32_p, c_i32, c_i32, c_i32]

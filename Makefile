@@ -21,8 +21,18 @@ DET_FLAGS := $(CSTD) -O3 -ffp-contract=off -fno-fast-math -fPIC -fvisibility=hid
 RL_SIMD_FLAGS := $(CSTD) -O3 -fPIC -fvisibility=hidden -fno-semantic-interposition \
                  -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude
 UNAME_M := $(shell uname -m)
+SH_ISA ?= auto
 ifeq ($(UNAME_M),x86_64)
-  DET_FLAGS += -msse4.1 -flto=auto
+  ifeq ($(SH_ISA),auto)
+    SH_ISA := $(shell grep -q '\bavx2\b' /proc/cpuinfo 2>/dev/null && echo avx2 || echo sse41)
+  endif
+  ifeq ($(SH_ISA),avx512)
+    DET_FLAGS += -mavx512f -mavx512dq -mavx512vl -flto=auto
+  else ifeq ($(SH_ISA),avx2)
+    DET_FLAGS += -mavx2 -flto=auto
+  else
+    DET_FLAGS += -msse4.1 -flto=auto
+  endif
   RL_SIMD_FLAGS += -mavx2 -mfma -flto=auto
 endif
 
@@ -41,7 +51,10 @@ CORE_SRCS := \
 	src/core/units.c \
 	src/core/attack.c \
 	src/core/battle.c \
-	src/core/sync_hash.c
+	src/core/sync_hash.c \
+	src/core/pool.c
+
+WASM_CORE_SRCS := $(filter-out src/core/pool.c,$(CORE_SRCS))
 
 RL_SRCS := src/core/rl_kernels.c
 
@@ -69,7 +82,7 @@ $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
 $(BUILD_DIR)/core_%.o: src/core/%.c include/stronghold/*.h | $(BUILD_DIR)
-	$(CC) $(DET_FLAGS) -c $< -o $@
+	$(CC) $(DET_FLAGS) -pthread -c $< -o $@
 
 $(BUILD_DIR)/rl_%.o: src/core/%.c include/stronghold/*.h | $(BUILD_DIR)
 	$(CC) $(RL_SIMD_FLAGS) -c $< -o $@
@@ -78,17 +91,17 @@ $(LIB_A): $(CORE_OBJS) $(RL_OBJS)
 	$(AR) rcs $@ $^
 
 $(LIB_SO): $(CORE_OBJS) $(RL_OBJS)
-	$(CC) -O3 -flto=auto -fno-semantic-interposition -Wl,-Bsymbolic -shared -o $@ $^ -lm
+	$(CC) -O3 -flto=auto -pthread -fno-semantic-interposition -Wl,-Bsymbolic -shared -o $@ $^ -lm
 
 $(ADDON): src/bindings/napi/addon.c $(CORE_OBJS) $(RL_OBJS)
 	@if [ ! -f "$(NODE_INC)/node_api.h" ]; then \
 		echo "ERROR: node_api.h not found at $(NODE_INC)/node_api.h (pass NODE_INC=/path/to/include/node)"; \
 		exit 1; \
 	fi
-	$(CC) $(DET_FLAGS) -Wl,-Bsymbolic -I"$(NODE_INC)" -DNAPI_VERSION=8 -shared -o $@ $< $(CORE_OBJS) $(RL_OBJS) -lm
+	$(CC) $(DET_FLAGS) -pthread -Wl,-Bsymbolic -I"$(NODE_INC)" -DNAPI_VERSION=8 -shared -o $@ $< $(CORE_OBJS) $(RL_OBJS) -lm
 
 $(CTEST): test/c/test_core.c $(LIB_A)
-	$(CC) $(DET_FLAGS) $< $(LIB_A) -lm -o $@
+	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -o $@
 
 test: all
 	./$(CTEST)
@@ -103,11 +116,11 @@ wasm: | $(BUILD_DIR)
 	@if command -v emcc >/dev/null 2>&1; then \
 		emcc -std=c11 -O3 -ffp-contract=off -fno-fast-math -Iinclude \
 			-sSTANDALONE_WASM=1 -sEXPORTED_MEMORY=1 --no-entry \
-			$(CORE_SRCS) $(RL_SRCS) src/bindings/wasm/wasm_exports.c -o $(WASM); \
+			$(WASM_CORE_SRCS) $(RL_SRCS) src/bindings/wasm/wasm_exports.c -o $(WASM); \
 	elif command -v clang >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then \
 		clang --target=wasm32 -std=c11 -O3 -ffp-contract=off -fno-fast-math -nostdlib \
 			-Wl,--no-entry -Wl,--export-dynamic -Wl,--allow-undefined -Iinclude \
-			$(CORE_SRCS) $(RL_SRCS) src/bindings/wasm/wasm_exports.c -o $(WASM); \
+			$(WASM_CORE_SRCS) $(RL_SRCS) src/bindings/wasm/wasm_exports.c -o $(WASM); \
 	else \
 		echo "WASM toolchain (emcc or clang+wasm-ld) not installed on this host; C11 core is WASM-ready."; \
 		exit 0; \

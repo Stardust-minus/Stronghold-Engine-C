@@ -374,6 +374,7 @@ export class NativeBattle {
   step() { return this._n.battleStep(this._h); }
   advance(ticks) { return this._n.battleAdvance(this._h, ticks); }
   stateHash() { return this._n.battleStateHash(this._h); }
+  attachSharedGrid(grid) { this._n.battleAttachSharedGrid(this._h, grid._h ?? grid); }
 
   runToEnd(maxSeconds = 3600) {
     const r = this._n.battleRunToEnd(this._h, maxSeconds);
@@ -383,6 +384,28 @@ export class NativeBattle {
   result() {
     const r = this._n.battleResult(this._h);
     return { ...r, reasonName: REASON_NAME[r.reason] ?? 'none' };
+  }
+}
+
+/** Persistent multi-threaded C battle pool for 3,000+ concurrent matches & batch rollouts. */
+export class NativePool {
+  constructor(native, numThreads = 4) {
+    this._n = native;
+    this.numThreads = numThreads;
+    this._h = native.poolCreate(numThreads);
+  }
+
+  stepBatch(battles, ticks = 1) {
+    const handles = battles.map(b => b._h ?? b);
+    this._n.poolStepBatch(this._h, handles, ticks);
+  }
+
+  runBatch(battles, maxSeconds = 3600) {
+    const handles = battles.map(b => b._h ?? b);
+    return this._n.poolRunBatch(this._h, handles, maxSeconds).map(r => ({
+      ...r,
+      reasonName: REASON_NAME[r.reason] ?? 'none',
+    }));
   }
 }
 
@@ -413,6 +436,10 @@ export class NativeGrid {
 
   setObstacle(r, c, on, kind = 'block') {
     this._n.gridSetObstacle(this._h, r, c, !!on, kind === 'crate');
+  }
+
+  prewarm() {
+    this._n.gridPrewarm(this._h);
   }
 
   waypoints(sr, sc, er, ec, { allowDiagonal = true, ignoreObstacles = false } = {}) {
@@ -491,6 +518,7 @@ export async function createBackend(opts = {}) {
       ),
       createGrid: (stage, rect) => new NativeGrid(native, stage, rect),
       createBattle: (spec) => new NativeBattle(native, spec),
+      createPool: (numThreads = 4) => new NativePool(native, numThreads),
       rl: {
         cpuFeatures: native.rlCpuFeatures,
         sgemmNT: native.rlSgemmNT,

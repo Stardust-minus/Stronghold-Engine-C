@@ -33,9 +33,26 @@ DET_FLAGS=("$CSTD" -O3 -ffp-contract=off -fno-fast-math -fPIC -fvisibility=hidde
 RL_SIMD_FLAGS=("$CSTD" -O3 -fPIC -fvisibility=hidden -fno-semantic-interposition
                -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude)
 ARCH="$(uname -m)"
+SH_ISA="${SH_ISA:-auto}"
 if [[ "$ARCH" == "x86_64" ]]; then
-  # SSE4.1 gives 3-cycle IEEE-754 exact roundsd (floor/ceil/roundHalfEven) without FMA or fast-math
-  DET_FLAGS+=(-msse4.1 "$LTO_FLAG")
+  if [[ "$SH_ISA" == "auto" ]]; then
+    # Empirically verified on modern server x86-64 CPUs:
+    # 256-bit AVX2 (4-wide FP64 exact) beats 512-bit AVX-512 by +10%..+35% due to zero ZMM FP64 downclocking
+    # and tighter 4-lane blocker-zone isolation. Override with SH_ISA=avx512 if desired.
+    if grep -qE '\bavx2\b' /proc/cpuinfo 2>/dev/null; then
+      SH_ISA="avx2"
+    else
+      SH_ISA="sse41"
+    fi
+  fi
+  # Strictly non-FMA (-ffp-contract=off -fno-fast-math) IEEE-754 SIMD:
+  # AVX-512 (8-wide double), AVX2 (4-wide), or SSE4.1
+  case "$SH_ISA" in
+    avx512) DET_FLAGS+=(-mavx512f -mavx512dq -mavx512vl "$LTO_FLAG") ;;
+    avx2)   DET_FLAGS+=(-mavx2 "$LTO_FLAG") ;;
+    sse41)  DET_FLAGS+=(-msse4.1 "$LTO_FLAG") ;;
+    *)      DET_FLAGS+=("$LTO_FLAG") ;;
+  esac
   RL_SIMD_FLAGS+=(-mavx2 -mfma "$LTO_FLAG")
 fi
 
@@ -49,13 +66,14 @@ CORE_SRCS=(
   src/core/attack.c
   src/core/battle.c
   src/core/sync_hash.c
+  src/core/pool.c
 )
 
 CORE_OBJS=()
 for src in "${CORE_SRCS[@]}"; do
   base="$(basename "$src" .c)"
   obj="$BUILD_DIR/core_${base}.o"
-  "$CC" "${DET_FLAGS[@]}" -c "$src" -o "$obj"
+  "$CC" "${DET_FLAGS[@]}" -pthread -c "$src" -o "$obj"
   CORE_OBJS+=("$obj")
 done
 
@@ -63,7 +81,7 @@ RL_OBJ="$BUILD_DIR/rl_rl_kernels.o"
 "$CC" "${RL_SIMD_FLAGS[@]}" -c src/core/rl_kernels.c -o "$RL_OBJ"
 
 "$AR" rcs "$BUILD_DIR/libstronghold.a" "${CORE_OBJS[@]}" "$RL_OBJ"
-"$CC" -O3 "$LTO_FLAG" -fno-semantic-interposition -Wl,-Bsymbolic -shared -o "$BUILD_DIR/libstronghold.so" "${CORE_OBJS[@]}" "$RL_OBJ" -lm
+"$CC" -O3 "$LTO_FLAG" -pthread -fno-semantic-interposition -Wl,-Bsymbolic -shared -o "$BUILD_DIR/libstronghold.so" "${CORE_OBJS[@]}" "$RL_OBJ" -lm
 
 NODE_EXEC="$("$NODE" -p "process.execPath")"
 NODE_PREFIX="$(dirname "$(dirname "$NODE_EXEC")")"
@@ -72,9 +90,9 @@ if [[ ! -f "$NODE_INC/node_api.h" ]]; then
   echo "ERROR: node_api.h not found at $NODE_INC/node_api.h" >&2
   exit 1
 fi
-"$CC" "${DET_FLAGS[@]}" -Wl,-Bsymbolic -I"$NODE_INC" -DNAPI_VERSION=8 -shared \
+"$CC" "${DET_FLAGS[@]}" -pthread -Wl,-Bsymbolic -I"$NODE_INC" -DNAPI_VERSION=8 -shared \
   -o "$BUILD_DIR/stronghold_engine.node" src/bindings/napi/addon.c "${CORE_OBJS[@]}" "$RL_OBJ" -lm
 
-"$CC" "${DET_FLAGS[@]}" test/c/test_core.c "${CORE_OBJS[@]}" "$RL_OBJ" -lm -o "$BUILD_DIR/test_core"
+"$CC" "${DET_FLAGS[@]}" -pthread test/c/test_core.c "${CORE_OBJS[@]}" "$RL_OBJ" -lm -o "$BUILD_DIR/test_core"
 
-echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, test_core (arch=$ARCH, std=$CSTD)"
+echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, test_core (arch=$ARCH, isa=$SH_ISA, std=$CSTD)"

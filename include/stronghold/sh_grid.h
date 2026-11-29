@@ -56,6 +56,8 @@ typedef struct ShGrid {
 
 SH_API void sh_grid_init(ShGrid *g, ShRect rect);
 SH_API void sh_grid_free(ShGrid *g);
+SH_API void sh_grid_copy(ShGrid *dst, const ShGrid *src);
+SH_API void sh_grid_prewarm(ShGrid *g);
 SH_API void sh_grid_set_tile(ShGrid *g, int32_t r, int32_t c, ShTile tile);
 SH_API void sh_grid_load_default_rows(ShGrid *g, const char *const *rows, int32_t num_rows);
 SH_API void sh_grid_finalize_tiles(ShGrid *g);
@@ -70,12 +72,17 @@ SH_API bool sh_grid_can_stand(const ShGrid *g, int32_t r, int32_t c, bool ranged
 SH_API bool sh_grid_blockable(const ShGrid *g, int32_t r, int32_t c);
 
 SH_API ShFlowField *sh_grid_flow_field(ShGrid *g, int32_t er, int32_t ec, bool allow_diagonal, bool ignore_obstacles);
+SH_API const ShFlowField *sh_grid_flow_field_ro(const ShGrid *g, int32_t er, int32_t ec, bool allow_diagonal, bool ignore_obstacles);
 SH_API double sh_grid_field_length(ShFlowField *f, int32_t k);
+SH_API double sh_grid_field_length_ro(const ShFlowField *f, int32_t k);
 
 /* Writes flattened [r0, c0, r1, c1, ...] pairs; returns number of points (-1 if unreachable) */
 SH_API int32_t sh_grid_waypoints(ShGrid *g, int32_t sr, int32_t sc, int32_t er, int32_t ec,
                                  bool allow_diagonal, bool ignore_obstacles,
                                  int32_t *out_rc, int32_t max_pts);
+SH_API int32_t sh_grid_waypoints_ro(const ShGrid *g, int32_t sr, int32_t sc, int32_t er, int32_t ec,
+                                    bool allow_diagonal, bool ignore_obstacles,
+                                    int32_t *out_rc, int32_t max_pts, bool *out_cache_hit);
 SH_API int32_t sh_grid_find_path(ShGrid *g, int32_t sr, int32_t sc, int32_t er, int32_t ec,
                                  bool ignore_obstacles, int32_t *out_rc, int32_t max_pts);
 

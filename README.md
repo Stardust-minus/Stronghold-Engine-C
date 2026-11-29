@@ -22,14 +22,22 @@ All core simulation translation units compile with `-ffp-contract=off -fno-fast-
   - Multi-row diagonal 24-enemy 4-ally combat (with ranged blocking & redeploy): **1,253 / 1,253 ticks, 0 hash mismatches** (`finalHash = 4009613671`).
   - Heavy 4-lane 60-enemy 8-ally combat: **1,290 / 1,290 ticks, 0 hash mismatches** (`finalHash = 1282328617`).
 
-### Head-to-Head Speedups (JS vs Pure C23)
+### Head-to-Head Speedups (JS vs Pure C23 `AVX2`, Pinned CPUs)
 | Workload | JS (`c6f76bcd4`) | Pure C23 (`.node` / `.so`) | Speedup |
 |---|---:|---:|---:|
-| Official 13-stage Grid SPFA FlowFields | 10.80 ms | **1.56 ms** | **6.94×** |
+| Official 13-stage Grid SPFA FlowFields | 10.80 ms | **1.53 ms** | **7.06×** |
 | Full Battle Simulation (32× 24-enemy via N-API, bit-exact 1,253 ticks each) | 134.39 ms | **10.71 ms** | **12.55×** |
-| Full Battle Simulation (Pure C23 in-process for RL/C, `4.05M ticks/s`, `247 ns/tick`) | 134.39 ms | **9.53 ms** | **14.10×** |
-| Heavy Multi-Lane Wave (16× 60-enemy, 8-ally via N-API, bit-exact 1,290 ticks each) | 154.05 ms | **17.27 ms** | **8.92×** |
+| Full Battle Simulation (Pure C23 AVX2 1-core, **`4.84M ticks/s`**, `207 ns/tick`) | 134.39 ms | **8.29 ms** | **16.21×** |
+| Heavy Multi-Lane Wave (16× 60-enemy, 8-ally Pure C23 AVX2 1-core) | 154.05 ms | **15.04 ms** | **10.24×** |
 | RL Transformer Linear SGEMM (`48×192×576`, AVX2+FMA) | 1,218.11 ms | **35.51 ms** | **34.30×** |
+
+### Multi-Core 3,000-Match Throughput (64-Core x86-64 Server)
+With thread-local `ShTickWorkspace` (`sizeof(ShBattle) = 7.30 KB`), shared lock-free prewarmed `ShGrid` SPFA cache, and persistent `pthread` `ShBattlePool` (`SH_ISA=avx2`, empirically **+10%–35% faster** than AVX-512 on modern x86-64 CPUs):
+
+| Workload (64-Core x86-64) | 1 Thread | 4 Threads | 8 Threads | 16 Threads | 32 Threads |
+|---|---:|---:|---:|---:|---:|
+| **Online 3,000 Live Matches** (30 Hz = 33.3 ms/frame budget) | **3.23 ms/frame** (9.7%) | **0.83 ms/frame** (2.5%) | **0.40 ms/frame** (1.2%) | **0.23 ms/frame** (0.7%) | **0.17 ms/frame** (0.5%) |
+| **3,000 Full 24-Enemy Battles** (3.76M ticks, `hashMismatches=0`) | **3,054 battles/s** (3.83M t/s) | **12,440 battles/s** (15.59M t/s) | **24,581 battles/s** (30.80M t/s) | **48,570 battles/s** (60.86M t/s) | **96,345 battles/s** (**120.72M t/s**) |
 
 ---
 

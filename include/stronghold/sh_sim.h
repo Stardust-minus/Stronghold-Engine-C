@@ -299,9 +299,12 @@ typedef struct ShUnit {
     /* ---- Cache-hot fields (first 2 cache lines: touched every tick) ---- */
     double x;
     double y;
+    double cur_tx;               /* mirrored from routes[route_idx].pts_x[pt_idx] (avoids touching ShRoute!) */
+    double cur_ty;               /* mirrored from routes[route_idx].pts_y[pt_idx] */
     double hp;
     double atk_cd;
     double move_hold_until;      /* max(unbalance_until, atk_stand_until, pause_until) for 1-cmp check */
+    double cached_rem_dist;      /* cached enemy_remaining_distance for stationary/blocked enemies */
     int32_t id;                  /* 1-based monotonic unit id (matches JS u.id) */
     int32_t slot;                /* index in battle->units[] */
     int32_t blocked_by;          /* ally slot or -1 */
@@ -310,6 +313,7 @@ typedef struct ShUnit {
     int32_t tile_r;
     int32_t tile_c;
     uint32_t last_block_gen;     /* skips redundant pre-move check_block when blockers unchanged */
+    uint32_t plan_grid_ver;      /* mirrored grid version for fast SIMD walk validation */
     int32_t block_used;          /* sum of block_weight of currently blocked enemies (O(1) capacity check) */
     uint8_t side;                /* ShSide */
     uint8_t kind;                /* ShUnitKind */
@@ -324,6 +328,8 @@ typedef struct ShUnit {
     bool has_stats;
     bool ground;
     bool is_ranged_enemy;        /* precomputed: base.range_radius > 0 && !base.melee_apply */
+    bool fast_walk_ready;        /* true when ground enemy has valid MOVE plan with active waypoint */
+    bool rem_dist_valid;         /* true when cached_rem_dist is up to date */
     bool is_boss;
     bool in_total;
     bool counted;
@@ -485,6 +491,7 @@ typedef struct ShBattleResult {
 typedef struct ShBattle {
     ShBattleConfig cfg;
     ShGrid grid;
+    const ShGrid *shared_grid;   /* optional lock-free shared prewarmed stage grid (Copy-on-Write on mutation) */
     ShRng rng;
 
     double dt;
@@ -512,7 +519,7 @@ typedef struct ShBattle {
     ShPlayerState players[SH_MAX_PLAYERS];
     int32_t player_count;
 
-    /* Dynamically grown pools — keeps per-battle footprint tiny & L2-cache hot */
+    /* Dynamically grown pools — keeps per-battle footprint tiny (~7.5 KB struct) for 3,000+ live matches */
     ShUnit *units;
     int32_t unit_cap;
     int32_t unit_count;
@@ -521,12 +528,12 @@ typedef struct ShBattle {
     int32_t buff_pool_cap;
     int32_t buff_pool_count;
 
-    int32_t ally_slots[SH_MAX_ALLIES];
+    int16_t ally_slots[SH_MAX_ALLIES];
     int32_t ally_count;
     ShAllyRange *ally_ranges;    /* allocated lazily per ally (keeps ShUnit compact for enemies!) */
     int32_t ally_range_cap;
 
-    int32_t enemy_slots[SH_MAX_ENEMIES];
+    int16_t enemy_slots[SH_MAX_ENEMIES];
     int32_t enemy_count;
     ShRoute *routes;             /* allocated lazily per enemy (keeps ShUnit compact & L1-hot) */
     int32_t route_cap;
@@ -535,6 +542,7 @@ typedef struct ShBattle {
     bool enemy_index_dirty;
     bool block_zone_dirty;
     uint32_t block_gen;          /* bumped on any blocker deploy/death/capacity-free */
+    uint64_t ws_gen;             /* bumped on any enemy index invalidation (syncs thread-local workspace) */
     int32_t active_buff_units;   /* units currently holding >= 1 buff */
     int32_t active_regen_units;  /* units with hp_regen > 0 */
     int32_t down_op_count;
@@ -551,21 +559,8 @@ typedef struct ShBattle {
     /* 5-bit mask of which orthogonal neighbor (0..4) of tile k holds a live ground blocker */
     uint8_t ground_block_mask[SH_TILES];
 
-    /* Per-tick spatial enemy index (colliderKeys) with lazy build & dirty-tile tracking */
-    uint16_t tile_enemy_count[SH_TILES];
-    uint16_t dirty_tiles[SH_TILES];
-    int32_t dirty_tile_count;
-    int16_t tile_enemies[SH_TILES][SH_MAX_TILE_ENEMIES];
-    uint32_t query_stamp;
-    uint32_t unit_seen_stamp[SH_MAX_UNITS];
-
-    /* Reusable tick scratch buffers (eliminates stack-clash probing in hot loops) */
-    int32_t scratch_targets[SH_MAX_ENEMIES];
-    int32_t scratch_cands[SH_MAX_ENEMIES];
-
-    /* Dynamically grown projectile pool (saves 160 KB per ShBattle!) */
+    /* Dynamically grown projectile pool (scratch_arrived lives in thread-local ShTickWorkspace) */
     ShProjectile *projectiles;
-    ShProjectile *scratch_arrived;
     int32_t projectile_cap;
     int32_t projectile_count;
 
@@ -636,6 +631,9 @@ SH_API void sh_battle_config_default(ShBattleConfig *cfg);
 SH_API ShBattle *sh_battle_create(const ShBattleConfig *cfg);
 SH_API void sh_battle_destroy(ShBattle *b);
 SH_API void sh_battle_init(ShBattle *b, const ShBattleConfig *cfg);
+SH_API void sh_battle_attach_shared_grid(ShBattle *b, const ShGrid *shared_tpl);
+SH_API ShGrid *sh_battle_grid_mut(ShBattle *b);
+SH_API const ShGrid *sh_battle_grid_ro(const ShBattle *b);
 SH_API int32_t sh_battle_add_player(ShBattle *b, int32_t player_id, int32_t col_offset, bool mirror, bool coords_field);
 SH_API int32_t sh_battle_add_ally(ShBattle *b, int32_t player_idx, ShUnitKind kind,
                                   int32_t board_r, int32_t board_c, ShDir dir, bool ground,

@@ -3,6 +3,7 @@
 #define NAPI_VERSION 8
 #include <node_api.h>
 #include "stronghold/sh_sim.h"
+#include "stronghold/sh_pool.h"
 #include "stronghold/sh_rl.h"
 #include <math.h>
 #include <stdlib.h>
@@ -395,7 +396,7 @@ static napi_value fn_battle_load_rows(napi_env env, napi_callback_info info) {
         napi_get_value_string_utf8(env, el, bufs[i], sizeof(bufs[i]), &slen);
         ptrs[i] = bufs[i];
     }
-    sh_grid_load_default_rows(&b->grid, ptrs, (int32_t)len);
+    sh_grid_load_default_rows(sh_battle_grid_mut(b), ptrs, (int32_t)len);
     napi_value undef; napi_get_undefined(env, &undef);
     return undef;
 }
@@ -413,7 +414,7 @@ static napi_value fn_battle_set_tile(napi_env env, napi_callback_info info) {
         (uint8_t)get_i32(env, argv[7], SH_SPECIAL_NONE),
         0
     };
-    sh_grid_set_tile(&b->grid, get_i32(env, argv[1], 0), get_i32(env, argv[2], 0), t);
+    sh_grid_set_tile(sh_battle_grid_mut(b), get_i32(env, argv[1], 0), get_i32(env, argv[2], 0), t);
     napi_value undef; napi_get_undefined(env, &undef);
     return undef;
 }
@@ -423,7 +424,7 @@ static napi_value fn_battle_set_obstacle(napi_env env, napi_callback_info info) 
     CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
     ShBattle *b = NULL;
     CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
-    sh_grid_set_obstacle(&b->grid, get_i32(env, argv[1], 0), get_i32(env, argv[2], 0),
+    sh_grid_set_obstacle(sh_battle_grid_mut(b), get_i32(env, argv[1], 0), get_i32(env, argv[2], 0),
                          get_bool(env, argv[3], false), argc > 4 ? get_bool(env, argv[4], false) : false);
     napi_value undef; napi_get_undefined(env, &undef);
     return undef;
@@ -965,6 +966,105 @@ static napi_value fn_battle_create_packed(napi_env env, napi_callback_info info)
 }
 
 /* =========================================================================
+ * Shared Stage Grid & Multi-Threaded Battle Pool Exports
+ * ========================================================================= */
+
+static void pool_finalizer(napi_env env, void *data, void *hint) {
+    (void)env; (void)hint;
+    sh_pool_destroy((ShBattlePool *)data);
+}
+
+static napi_value fn_grid_prewarm(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShGrid *g = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&g));
+    sh_grid_prewarm(g);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_battle_attach_shared_grid(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    ShGrid *g = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    CHECK_NAPI(env, napi_get_value_external(env, argv[1], (void **)&g));
+    sh_battle_attach_shared_grid(b, g);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_pool_create(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    int32_t nt = argc > 0 ? get_i32(env, argv[0], 4) : 4;
+    ShBattlePool *p = sh_pool_create(nt);
+    if (!p) { napi_throw_error(env, NULL, "Failed to create battle pool"); return NULL; }
+    napi_value ext;
+    CHECK_NAPI(env, napi_create_external(env, p, pool_finalizer, NULL, &ext));
+    return ext;
+}
+
+static napi_value fn_pool_step_batch(napi_env env, napi_callback_info info) {
+    size_t argc = 3; napi_value argv[3];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattlePool *p = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&p));
+    uint32_t len = 0;
+    CHECK_NAPI(env, napi_get_array_length(env, argv[1], &len));
+    int32_t ticks = argc > 2 ? get_i32(env, argv[2], 1) : 1;
+    if (len > 0 && ticks > 0) {
+        ShBattle *small_buf[64];
+        ShBattle **arr = len <= 64 ? small_buf : (ShBattle **)malloc((size_t)len * sizeof(ShBattle *));
+        if (!arr) { napi_throw_error(env, NULL, "OOM"); return NULL; }
+        for (uint32_t i = 0; i < len; i++) {
+            napi_value el;
+            napi_get_element(env, argv[1], i, &el);
+            void *ptr = NULL;
+            napi_get_value_external(env, el, &ptr);
+            arr[i] = (ShBattle *)ptr;
+        }
+        sh_pool_step_batch(p, arr, (int32_t)len, ticks);
+        if (arr != small_buf) free(arr);
+    }
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_pool_run_batch(napi_env env, napi_callback_info info) {
+    size_t argc = 3; napi_value argv[3];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattlePool *p = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&p));
+    uint32_t len = 0;
+    CHECK_NAPI(env, napi_get_array_length(env, argv[1], &len));
+    double max_s = argc > 2 ? get_f64(env, argv[2], SH_MAX_BATTLE_TIME) : SH_MAX_BATTLE_TIME;
+    napi_value out_arr;
+    CHECK_NAPI(env, napi_create_array_with_length(env, len, &out_arr));
+    if (len > 0) {
+        ShBattle **arr = (ShBattle **)malloc((size_t)len * sizeof(ShBattle *));
+        ShBattleResult *res = (ShBattleResult *)malloc((size_t)len * sizeof(ShBattleResult));
+        if (!arr || !res) { free(arr); free(res); napi_throw_error(env, NULL, "OOM"); return NULL; }
+        for (uint32_t i = 0; i < len; i++) {
+            napi_value el;
+            napi_get_element(env, argv[1], i, &el);
+            void *ptr = NULL;
+            napi_get_value_external(env, el, &ptr);
+            arr[i] = (ShBattle *)ptr;
+        }
+        sh_pool_run_batch(p, arr, (int32_t)len, max_s, res);
+        for (uint32_t i = 0; i < len; i++) {
+            napi_set_element(env, out_arr, i, result_to_js(env, res[i]));
+        }
+        free(arr);
+        free(res);
+    }
+    return out_arr;
+}
+
+/* =========================================================================
  * RL Zero-Copy Float32Array SIMD Kernel Exports
  * ========================================================================= */
 
@@ -1051,6 +1151,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "gridCreate", NULL, fn_grid_create, NULL, NULL, NULL, napi_default, NULL },
         { "gridSetTile", NULL, fn_grid_set_tile, NULL, NULL, NULL, napi_default, NULL },
         { "gridFinalize", NULL, fn_grid_finalize, NULL, NULL, NULL, napi_default, NULL },
+        { "gridPrewarm", NULL, fn_grid_prewarm, NULL, NULL, NULL, napi_default, NULL },
         { "gridSetObstacle", NULL, fn_grid_set_obstacle, NULL, NULL, NULL, napi_default, NULL },
         { "gridWaypoints", NULL, fn_grid_waypoints, NULL, NULL, NULL, napi_default, NULL },
         { "gridFindPath", NULL, fn_grid_find_path, NULL, NULL, NULL, napi_default, NULL },
@@ -1059,6 +1160,10 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "mitigate", NULL, fn_mitigate, NULL, NULL, NULL, napi_default, NULL },
         { "battleCreate", NULL, fn_battle_create, NULL, NULL, NULL, napi_default, NULL },
         { "battleCreatePacked", NULL, fn_battle_create_packed, NULL, NULL, NULL, napi_default, NULL },
+        { "battleAttachSharedGrid", NULL, fn_battle_attach_shared_grid, NULL, NULL, NULL, napi_default, NULL },
+        { "poolCreate", NULL, fn_pool_create, NULL, NULL, NULL, napi_default, NULL },
+        { "poolStepBatch", NULL, fn_pool_step_batch, NULL, NULL, NULL, napi_default, NULL },
+        { "poolRunBatch", NULL, fn_pool_run_batch, NULL, NULL, NULL, napi_default, NULL },
         { "battleLoadRows", NULL, fn_battle_load_rows, NULL, NULL, NULL, napi_default, NULL },
         { "battleSetTile", NULL, fn_battle_set_tile, NULL, NULL, NULL, napi_default, NULL },
         { "battleSetObstacle", NULL, fn_battle_set_obstacle, NULL, NULL, NULL, napi_default, NULL },
