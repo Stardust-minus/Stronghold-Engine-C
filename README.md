@@ -21,8 +21,14 @@ All simulation, match pool, bot, and wire translation units compile with `-ffp-c
   - Single-lane 8-enemy: **747 / 747 ticks, 0 mismatches**.
   - Multi-row diagonal 24-enemy 4-ally: **1,253 / 1,253 ticks, 0 mismatches** (`finalHash = 4009613671`).
   - Heavy 4-lane 60-enemy 8-ally: **1,290 / 1,290 ticks, 0 mismatches** (`finalHash = 1282328617`).
-- **Full Pure-C23 Test Suite (10/10 suites PASSED, ASan+UBSan clean)**:
+- **Full Official `Stronghold-Protocol` Golden Corpus Replay (`GOLDEN_FULL=1 GOLDEN_ALL_MATCHES=1`, live C23 `detmath` + `Grid` SPFA adapters)**:
+  - **`291 / 291` scenarios across all 6 families (`fields=22`, `standins=10`, `diy=143`, `bonds=46`, `roster=49`, `matches=21`): `diffs = 0`**!
+  - **450 real `Match` `m.public`/`m.private` frames** via C23 `js/adapters/stateTransport.js` → official `StateReceiver`: **`diffs = 0`** (**87.3%** wire savings).
+- **Full Pure-C23 Test Suite (14/14 suites PASSED, ASan+UBSan clean)**:
   - `test_core` (sim, lazy CoW grid, `ShWaveTemplate`, route recycling, zero-malloc `sh_battle_reset`)
+  - `test_hooks` (**9/9** — 47-event priority hook bus, `MAX_HOOK_DEPTH`, `(due, seq)` scheduler + `holdsBattle`, `reduction_group`, `loseHp`, `epResistance`, `APOPTOSIS`/`EROSION`/`NECROSIS`, `COLD→FREEZE`, `LEVITATE`, `applyStrongest`)
+  - `test_mechanics` (**9/9** — exact `forceLevel`/`PUSH_TILES_EFFECT` displacement, 10-tile 90° fear fan & 5-step BFS, attract, `portalPickup`, all 6 stage tile terrains & destructible crates)
+  - `test_skills` (**14/14** — `duration`/`ammo`/`charges`/`toggle`/`passive`/`instant`/`TAKE_DAMAGE`/`overdrive` skills + all 10 profession archetypes: boomerang, chain, medic modes, drone ramp, mystic, dollkeeper, musha/reaper, merchant, bard, fortress)
   - `test_pool` (**312/312** — NUMA work-stealing pool + AVX2/FMA RL kernels `<1e-5` maxErr)
   - `test_lobby` (**11/11** — O(1) caps, room invariants, 40-trial brute-force DP matchmaking oracle, `ClusterDirectory`)
   - `test_net` (**12/12** — AVX2 WS mask, RFC 6455, UTF-8, `wsLanes` ring/merge/gap, `stateDelta` verified vs `shared/stateDelta.js` `StateReceiver`, `OP.FANOUT`)
@@ -88,10 +94,11 @@ bash scripts/build.sh
 
 ### Run Full Verification & Benchmarks
 ```bash
-for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire test_server; do
+for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire test_hooks test_mechanics test_skills test_server; do
   ./build/$t
 done
 SP_ROOT=/path/to/Stronghold-Protocol node test/parity/run_parity.mjs
+GOLDEN_FULL=1 GOLDEN_ALL_MATCHES=1 SP_ROOT=/path/to/Stronghold-Protocol node test/golden/run_golden_check.mjs
 PYTHONPATH=python python3 test/parity/test_python.py
 SP_ROOT=/path/to/Stronghold-Protocol node test/bench/bench_all.mjs
 ```

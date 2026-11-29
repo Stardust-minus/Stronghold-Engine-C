@@ -51,6 +51,12 @@ CORE_SRCS := \
 	src/core/buffs.c \
 	src/core/units.c \
 	src/core/attack.c \
+	src/core/hooks.c \
+	src/core/displacement.c \
+	src/core/fear.c \
+	src/core/terrains.c \
+	src/core/skills.c \
+	src/core/professions.c \
 	src/core/battle.c \
 	src/core/sync_hash.c \
 	src/core/pool.c \
@@ -72,6 +78,12 @@ WASM_CORE_SRCS := \
 	src/core/buffs.c \
 	src/core/units.c \
 	src/core/attack.c \
+	src/core/hooks.c \
+	src/core/displacement.c \
+	src/core/fear.c \
+	src/core/terrains.c \
+	src/core/skills.c \
+	src/core/professions.c \
 	src/core/battle.c \
 	src/core/sync_hash.c \
 	src/core/match_pool.c \
@@ -87,7 +99,8 @@ LIB_SO := $(BUILD_DIR)/libstronghold.so
 ADDON  := $(BUILD_DIR)/stronghold_engine.node
 SERVER := $(BUILD_DIR)/stronghold_server
 CTESTS := $(BUILD_DIR)/test_core $(BUILD_DIR)/test_pool $(BUILD_DIR)/test_lobby \
-          $(BUILD_DIR)/test_net $(BUILD_DIR)/test_match_pool $(BUILD_DIR)/test_bot $(BUILD_DIR)/test_wire
+          $(BUILD_DIR)/test_net $(BUILD_DIR)/test_match_pool $(BUILD_DIR)/test_bot \
+          $(BUILD_DIR)/test_wire $(BUILD_DIR)/test_hooks $(BUILD_DIR)/test_mechanics $(BUILD_DIR)/test_skills
 ifeq ($(UNAME_S),Linux)
   CTESTS += $(BUILD_DIR)/test_server
 endif

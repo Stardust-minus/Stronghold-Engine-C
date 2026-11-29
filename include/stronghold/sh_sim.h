@@ -508,6 +508,8 @@ typedef struct ShBattleResult {
     double shared_boss_hp;
 } ShBattleResult;
 
+struct ShHookBus;
+
 typedef struct ShBattle {
     /* ---- Cache-hot simulation pointers & per-tick state (first cache lines) ---- */
     double dt;
@@ -596,6 +598,10 @@ typedef struct ShBattle {
     int16_t occ[SH_TILES];
     /* 5-bit mask of which orthogonal neighbor (0..4) of tile k holds a live ground blocker */
     uint8_t ground_block_mask[SH_TILES];
+
+    /* Optional hook bus & terrain subsystem (NULL/false on zero-overhead fast path) */
+    struct ShHookBus *hooks;
+    bool terrains_enabled;
 
     ShBattleResult last_result;
 } ShBattle;
@@ -687,6 +693,8 @@ SH_API const ShGrid *sh_battle_grid_ro(const ShBattle *b);
 SH_API ShWaveTemplate *sh_wave_template_create(const ShSpawnEntry *entries, int32_t count);
 SH_API void sh_wave_template_destroy(ShWaveTemplate *wt);
 SH_API void sh_battle_attach_shared_wave(ShBattle *b, const ShWaveTemplate *wt);
+SH_API void sh_battle_attach_hooks(ShBattle *b, struct ShHookBus *hooks);
+SH_API void sh_battle_enable_terrains(ShBattle *b, bool enabled);
 
 /* Zero-malloc battle reset for RL/Bot rehearsal:
  * Resets clock, RNG (new_seed), spawns (spawn_cursor=0), enemies, projectiles, buffs, routes,

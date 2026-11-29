@@ -29,7 +29,10 @@ include/stronghold/
   sh_detmath.h     Bit-exact IEEE-754 math (fdlibm 5.3 + Dekker double-double)
   sh_rng.h         Bit-exact Mulberry32 PRNG, seed derivation, Fisher-Yates shuffle
   sh_grid.h        19x21 Grid, directions, SPFA flow fields, shared prewarm cache
-  sh_sim.h         ShBattle (3.51 KB), ShUnit (832 B), ShRoute (216 B), ShWaveTemplate, syncHash
+  sh_sim.h         ShBattle (3.52 KB), ShUnit (832 B), ShRoute (216 B), ShWaveTemplate, syncHash
+  sh_hooks.h       47-event priority Hook Bus, (due,seq) Timer Scheduler, injury/element/status APIs
+  sh_mechanics.h   Displacement (push/pull/shift), Fear/Attract movement, Portal Pickup, 6 Terrains & Crates
+  sh_skills.h      Full Skill Runtime (duration/ammo/charges/toggle/passive/instant) & 10 Profession Archetypes
   sh_pool.h        NUMA-aware cache-line-padded lock-free work-stealing ShBattlePool
   sh_rl.h          Register-blocked AVX2+FMA SGEMM / LayerNorm / GELU / MHSA kernels
   sh_lobby.h       O(1) Coop Lobby, cap counters, listed room dir, bitset-DP ShMatchmaker, ShClusterDir
@@ -47,7 +50,13 @@ src/
     body.c         Unit body & collider geometry
     buffs.c        Buff & status aggregation
     units.c        Unit defaults, stat aggregation & range bitmaps
-    attack.c       Damage mitigation, shields, healing, elemental burst
+    attack.c       Damage mitigation, reduction_group, loseHp, shields, healing, full elemental bursts
+    hooks.c        47-event priority Hook Bus (MAX_HOOK_DEPTH) & deterministic (due,seq) scheduler
+    displacement.c Bit-exact forceLevel / PUSH_TILES_EFFECT / 0.1-tile passability stepping
+    fear.c         10-tile 90-deg fear away-fan, 5-step BFS & attract movement
+    terrains.c     Portal telin->telout pickup, all 6 stage terrains & destructible crates
+    skills.c       Full duration/ammo/charges/toggle/passive/instant/TAKE_DAMAGE/overdrive runtime
+    professions.c  Boomerang, chain, medic modes, drone ramp, mystic, dollkeeper, musha/reaper, merchant, bard, fortress
     battle.c       Core 15-phase tick loop, AVX2 exact walk, lazy CoW grid, ShWaveTemplate, zero-malloc reset
     sync_hash.c    Murmur3-32 stateHash (bit-exact with server/sim/syncHash.js)
     pool.c         NUMA-aware lock-free work-stealing thread pool + sh_pool_parallel_for
@@ -65,13 +74,15 @@ src/
 
 js/
   index.js, backend.js, native.js, diff.js, wasm.js   Plug-and-play Node.js & Browser WASM adapters
+  adapters/{detmath,grid,stateTransport,lobby}.js     Drop-in Stronghold-Protocol production adapters
 
 python/
   stronghold_engine/__init__.py                       Zero-copy Python ctypes + NumPy wrapper
 
 test/
-  c/               8 pure-C23 unit/integration/E2E test suites
+  c/               11 pure-C23 unit/integration/E2E test suites
   parity/          JS vs C bit-exact Shadow Diff + StateReceiver wire parity + Python parity
+  golden/          Real Stronghold-Protocol 291-scenario Golden Corpus verification harness (`diffs === 0`)
   bench/           JS vs C23 + 3,000-match + lobby + net + 1,000-bot benchmarks
 ```
 

@@ -2,6 +2,8 @@
  * Exact tick-phase ordering and mechanics matching Stronghold-Protocol (c6f76bcd4) */
 
 #include "stronghold/sh_sim.h"
+#include "stronghold/sh_hooks.h"
+#include "stronghold/sh_mechanics.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +72,14 @@ ShGrid *sh_battle_grid_mut(ShBattle *b) {
         b->shared_grid = NULL;
     }
     return b->owned_grid;
+}
+
+void sh_battle_attach_hooks(ShBattle *b, struct ShHookBus *hooks) {
+    if (b) b->hooks = hooks;
+}
+
+void sh_battle_enable_terrains(ShBattle *b, bool enabled) {
+    if (b) b->terrains_enabled = enabled;
 }
 
 void sh_battle_attach_shared_grid(ShBattle *b, const ShGrid *shared_tpl) {
@@ -437,6 +447,8 @@ void sh_battle_init(ShBattle *b, const ShBattleConfig *cfg) {
     b->spawn_cursor = 0;
     b->pending_spawns = 0;
     b->spawns_sorted = false;
+    b->hooks = NULL;
+    b->terrains_enabled = false;
     refresh_clamp_bounds(b);
     memset(&b->last_result, 0, sizeof(b->last_result));
     for (int32_t i = 0; i < SH_TILES; i++) b->occ[i] = -1;
@@ -1184,14 +1196,15 @@ static void tick_buffs(ShBattle *b, double dt) {
 
             if (has_regen || u->buff_count > 0) {
                 const ShUnitStats *s = sh_unit_stats_fast(b, u);
-                if (s->hp_regen > 0.0 && u->hp < s->max_hp && !(s->flags & SH_FLAG_HEAL_FREE)) {
+                if (s->hp_regen > 0.0 && u->hp < s->max_hp) {
                     double nh = u->hp + s->hp_regen * dt;
                     u->hp = nh < s->max_hp ? nh : s->max_hp;
                 }
             }
-            if (!has_regen && rem_buff_units <= 0) return;
+            if (!has_regen && rem_buff_units <= 0) break;
         }
     }
+    if (b->active_buff_units > 0) sh_tick_elem_bursts(b, dt);
 }
 
 static void compact_enemies(ShBattle *b) {
@@ -1852,7 +1865,7 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
     }
 
     bool unbalanced = (e->unbalance_until > 0.0 && b->time < e->unbalance_until - 1e-9);
-    if (unbalanced) e->swing_active = false;
+    if (unbalanced || (eflags & (SH_FLAG_FEAR | SH_FLAG_DISARM))) e->swing_active = false;
 
     bool winding = false;
     const ShAttackProfile *ep = sh_unit_profile_ro(b, e);
@@ -2458,6 +2471,11 @@ static void finish_battle(ShBattle *b, ShEndReason reason) {
     b->reason = (uint8_t)reason;
     b->projectile_count = 0;
     b->last_result = sh_battle_result(b);
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_BATTLE_END)) {
+        ShHookCtx ectx;
+        memset(&ectx, 0, sizeof(ectx));
+        sh_hooks_emit(b->hooks, b, SH_HOOK_BATTLE_END, &ectx);
+    }
 }
 
 static void timeout_battle(ShBattle *b) {
@@ -2491,7 +2509,8 @@ static void check_end(ShBattle *b) {
     if (b->finished) return;
     if (b->cfg.has_shared_boss && b->shared_boss_hp <= 0.0) { finish_battle(b, SH_END_CLEARED); return; }
     bool pool_holds = b->cfg.has_shared_boss && (b->cfg.kind == SH_BATTLE_BOSS || b->cfg.kind == SH_BATTLE_HIDDEN);
-    if (b->cfg.auto_finish && !pool_holds && b->pending_spawns <= 0 && b->started && !any_enemy_alive(b)) {
+    bool sched_holds = b->hooks && sh_sched_holds_battle(b->hooks);
+    if (b->cfg.auto_finish && !pool_holds && !sched_holds && b->pending_spawns <= 0 && b->started && !any_enemy_alive(b)) {
         finish_battle(b, SH_END_CLEARED); return;
     }
     if (b->time >= b->cfg.time_limit - 1e-9 || b->time >= SH_MAX_BATTLE_TIME) timeout_battle(b);
@@ -2665,6 +2684,7 @@ static inline void battle_step_inner(ShBattle *b, ShTickWorkspace *ws) {
     b->stepping = true;
     const double dt = b->dt;
 
+    if (b->hooks && !b->finished && !b->end_req) sh_sched_run(b->hooks, b, b->time);
     if (b->pending_spawns > 0 && !b->finished && !b->end_req) process_spawns(b);
     if (!b->finished && !b->end_req) {
         double gain = b->cfg.dp_per_sec * dt, dp_max = b->cfg.dp_max;
@@ -2775,6 +2795,13 @@ static inline void battle_step_inner(ShBattle *b, ShTickWorkspace *ws) {
     }
     if (b->projectile_count > 0 && !b->finished && !b->end_req) update_projectiles(b, ws, dt);
     if (b->down_op_count > 0 && !b->finished && !b->end_req) check_redeploys(b);
+    if (b->terrains_enabled && !b->finished && !b->end_req) sh_terrains_tick(b, dt);
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_TICK) && !b->finished && !b->end_req) {
+        ShHookCtx tctx;
+        memset(&tctx, 0, sizeof(tctx));
+        tctx.dt = dt;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_TICK, &tctx);
+    }
     if (b->enemies_dirty) compact_enemies(b);
     if (!b->end_req && !b->finished) {
         b->tick_count++;

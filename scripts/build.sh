@@ -64,6 +64,12 @@ CORE_SRCS=(
   src/core/buffs.c
   src/core/units.c
   src/core/attack.c
+  src/core/hooks.c
+  src/core/displacement.c
+  src/core/fear.c
+  src/core/terrains.c
+  src/core/skills.c
+  src/core/professions.c
   src/core/battle.c
   src/core/sync_hash.c
   src/core/pool.c
@@ -108,7 +114,7 @@ if [[ "$OS_NAME" == "Linux" ]]; then
 fi
 
 # Build pure-C unit tests
-for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire; do
+for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire test_hooks test_mechanics test_skills; do
   "$CC" "${DET_FLAGS[@]}" -pthread "test/c/${t}.c" "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/${t}"
 done
 if [[ "$OS_NAME" == "Linux" ]]; then
@@ -120,4 +126,4 @@ for b in bench_throughput bench_lobby bench_net bench_bot; do
   "$CC" "${DET_FLAGS[@]}" -pthread "test/bench/${b}.c" "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/${b}"
 done
 
-echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, stronghold_server, 8 C tests, 4 C benches (arch=$ARCH, isa=$SH_ISA, std=$CSTD)"
+echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, stronghold_server, 11 C tests, 4 C benches (arch=$ARCH, isa=$SH_ISA, std=$CSTD)"

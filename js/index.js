@@ -19,3 +19,7 @@ export {
 } from './backend.js';
 export { createWasmBackend, WasmBattle, WasmGrid } from './wasm.js';
 export { f64Bits, sameF64Bits, runShadowDiff } from './diff.js';
+export * as detmathAdapter from './adapters/detmath.js';
+export * as gridAdapter from './adapters/grid.js';
+export * as stateTransportAdapter from './adapters/stateTransport.js';
+export * as lobbyAdapter from './adapters/lobby.js';

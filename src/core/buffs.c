@@ -1,7 +1,7 @@
 /* src/core/buffs.c — Buff pool, refresh semantics, status catalogue & resistance
  * (exact port of server/sim/buffs.js and server/sim/battle/status.js) */
 
-#include "stronghold/sh_sim.h"
+#include "stronghold/sh_hooks.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +63,24 @@ static bool status_is_resisted(ShStatusId st) {
     }
 }
 
+static bool status_is_valued(ShStatusId st) {
+    switch (st) {
+        case SH_STATUS_SLOW:
+        case SH_STATUS_FRAGILE:
+        case SH_STATUS_ARTS_FRAGILE:
+        case SH_STATUS_PHYS_FRAGILE:
+        case SH_STATUS_ELEM_FRAGILE:
+        case SH_STATUS_WEAKEN:
+        case SH_STATUS_ASPD_DOWN:
+        case SH_STATUS_DEF_DOWN:
+        case SH_STATUS_RES_DOWN:
+        case SH_STATUS_RESIST:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static uint32_t status_immune_bit(ShStatusId st) {
     switch (st) {
         case SH_STATUS_STUN:     return SH_IMMUNE_STUN;
@@ -82,13 +100,21 @@ static double unit_resist_value(const ShBattle *b, const ShUnit *u) {
     double best = 0.0;
     for (int32_t i = 0; i < u->buff_count; i++) {
         const ShBuff *bf = &b->buff_pool[u->buff_ids[i]];
-        if (bf->status == SH_STATUS_RESIST && bf->value > best) best = bf->value;
+        if (bf->status == SH_STATUS_RESIST) {
+            double v = isfinite(bf->value) ? bf->value : SH_RESIST_DEFAULT;
+            if (v > best) best = v;
+        }
     }
-    return clamp01(best);
+    if (best < 0.0) best = 0.0;
+    return best < 0.95 ? best : 0.95;
 }
 
 bool sh_unit_remove_buff_idx(ShBattle *b, ShUnit *u, int32_t idx) {
     if (!u || idx < 0 || idx >= u->buff_count) return false;
+    bool was_burst_lock = false;
+    if (b && b->buff_pool) {
+        was_burst_lock = (b->buff_pool[u->buff_ids[idx]].flags & SH_FLAG_BURST_LOCK) != 0u;
+    }
     if (idx < u->buff_count - 1) {
         memmove(&u->buff_ids[idx], &u->buff_ids[idx + 1], (size_t)(u->buff_count - 1 - idx) * sizeof(u->buff_ids[0]));
     }
@@ -96,6 +122,20 @@ bool sh_unit_remove_buff_idx(ShBattle *b, ShUnit *u, int32_t idx) {
     if (b && u->buff_count == 0 && b->active_buff_units > 0) b->active_buff_units--;
     if (b && u->side == SH_SIDE_ALLY) { b->block_zone_dirty = true; b->block_gen++; }
     u->dirty = true;
+
+    /* Element burst cooldown expiry/removal resets every element gauge of the unit */
+    if (was_burst_lock && b && b->buff_pool) {
+        bool still_locked = false;
+        for (int32_t i = 0; i < u->buff_count; i++) {
+            if (b->buff_pool[u->buff_ids[i]].flags & SH_FLAG_BURST_LOCK) {
+                still_locked = true;
+                break;
+            }
+        }
+        if (!still_locked) {
+            for (int32_t e = 0; e < SH_ELEM_COUNT; e++) u->elem[e] = 0.0;
+        }
+    }
     return true;
 }
 
@@ -113,18 +153,35 @@ bool sh_unit_add_buff(ShBattle *b, ShUnit *u, const ShBuff *in) {
         ShBuff *eb = &b->buff_pool[u->buff_ids[existing]];
         if (nb.refresh == SH_REFRESH_KEEP) return false;
         if (nb.refresh == SH_REFRESH_STACK) {
+            int32_t max_st = eb->max_stacks > nb.max_stacks ? eb->max_stacks : nb.max_stacks;
+            eb->max_stacks = max_st;
             int32_t ns = eb->stacks + nb.stacks;
-            if (ns > eb->max_stacks) ns = eb->max_stacks;
+            if (ns > max_st) ns = max_st;
             eb->stacks = ns;
             eb->time_left = nb.duration;
             eb->duration = nb.duration;
+            if (nb.add_mask) {
+                eb->add_mask = nb.add_mask;
+                memcpy(eb->add_vals, nb.add_vals, sizeof(eb->add_vals));
+            }
+            if (nb.mul_mask) {
+                eb->mul_mask = nb.mul_mask;
+                memcpy(eb->mul_vals, nb.mul_vals, sizeof(eb->mul_vals));
+            }
+            if (nb.flags) eb->flags = nb.flags;
             u->dirty = true;
             return true;
         }
         if (nb.refresh == SH_REFRESH_EXTEND) {
             double tl = eb->time_left > nb.duration ? eb->time_left : nb.duration;
+            double dur = eb->duration > nb.duration ? eb->duration : nb.duration;
+            double sh = eb->shield > nb.shield ? eb->shield : nb.shield;
+            int32_t sh_hits = eb->shield_hits > nb.shield_hits ? eb->shield_hits : nb.shield_hits;
             *eb = nb;
             eb->time_left = tl;
+            eb->duration = dur;
+            eb->shield = sh;
+            eb->shield_hits = sh_hits;
             u->dirty = true;
             return true;
         }
@@ -157,46 +214,125 @@ bool sh_unit_add_buff(ShBattle *b, ShUnit *u, const ShBuff *in) {
     return true;
 }
 
+static inline double buff_strength(const ShBuff *bf) {
+    double v = (bf->value != 0.0) ? bf->value : bf->damage_reduction;
+    return isfinite(v) ? fabs(v) : 0.0;
+}
+
+bool sh_unit_apply_strongest(ShBattle *b, ShUnit *u, const ShBuff *in) {
+    if (!b || !u || !u->alive || !in) return false;
+    double dur = isnan(in->duration) ? INFINITY : in->duration;
+    if (!(dur > 0.0)) return false;
+
+    int32_t existing = sh_unit_find_buff(b, u, in->key_hash);
+    if (existing < 0) {
+        ShBuff nb = *in;
+        nb.duration = dur;
+        nb.refresh = SH_REFRESH_REPLACE;
+        return sh_unit_add_buff(b, u, &nb);
+    }
+
+    ShBuff *eb = &b->buff_pool[u->buff_ids[existing]];
+    double old_s = buff_strength(eb);
+    double new_s = buff_strength(in);
+
+    if (new_s > old_s + 1e-12) {
+        ShBuff nb = *in;
+        nb.seq = ++b->buff_seq;
+        if (nb.stacks < 1) nb.stacks = 1;
+        if (nb.max_stacks < 1) nb.max_stacks = 1;
+        nb.duration = dur;
+        nb.time_left = dur;
+        nb.refresh = SH_REFRESH_REPLACE;
+        *eb = nb;
+        u->dirty = true;
+        return true;
+    }
+    if (new_s < old_s - 1e-12) {
+        /* Weaker application never downgrades the active stronger effect */
+        return true;
+    }
+    /* Equal strength: extend to the longer remaining duration */
+    if (dur > eb->time_left) {
+        eb->time_left = dur;
+        if (dur > eb->duration) eb->duration = dur;
+        u->dirty = true;
+    }
+    return true;
+}
+
 static uint32_t status_key_hash(ShStatusId st) {
     return 0x57A70000u + (uint32_t)st;
 }
 
-bool sh_unit_apply_status(ShBattle *b, ShUnit *u, ShStatusId status, double duration, double value, int32_t source_slot) {
+bool sh_unit_apply_status_ex(ShBattle *b, ShUnit *u, ShStatusId status,
+                             double duration, double value, int32_t source_slot,
+                             bool force, bool resist_applied) {
     if (!b || !u || !u->alive || status <= SH_STATUS_NONE || status >= SH_STATUS_COUNT) return false;
+    if (isnan(duration) || !(duration > 0.0)) return false;
 
     uint32_t imm = status_immune_bit(status);
     const ShUnitBase *ub = sh_unit_base_ro(b, u);
-    if (imm && ub && (ub->immunities & imm)) return false;
+    if (!force && imm && ub && (ub->immunities & imm)) return false;
+
+    /* Levitate is refused on naturally flying units without groundbind, or units already levitated */
+    if (status == SH_STATUS_LEVITATE) {
+        const ShUnitStats *us = sh_unit_stats(b, u);
+        if ((u->motion == SH_MOTION_FLY && !(us->flags & SH_FLAG_GROUNDBIND)) ||
+            (us->flags & SH_FLAG_LEVITATE)) {
+            return false;
+        }
+    }
+
+    if (status_is_resisted(status) && !resist_applied && isfinite(duration)) {
+        double r = unit_resist_value(b, u);
+        if (r > 0.0) duration *= (1.0 - r);
+    }
 
     if ((status == SH_STATUS_LEVITATE || status == SH_STATUS_GROUNDBIND) && isfinite(duration)) {
         const ShUnitStats *us = sh_unit_stats(b, u);
         if (us->mass_level > SH_LEVITATE_HALF_WEIGHT) duration *= 0.5;
     }
 
-    if (status_is_resisted(status) && isfinite(duration)) {
-        double r = unit_resist_value(b, u);
-        if (r > 0.0) duration *= (1.0 - r);
-    }
+    if (!(duration > 0.0)) return false;
 
+    /* COLD + COLD -> FREEZE:
+     *  - Do NOT double-apply RESIST when upgrading (spans are already post-resist).
+     *  - Enemy clears cold upon freezing; ally keeps & extends cold alongside freeze. */
     if (status == SH_STATUS_COLD) {
         int32_t cidx = sh_unit_find_buff(b, u, status_key_hash(SH_STATUS_COLD));
-        if (cidx >= 0) {
+        bool freeze_immune = (!force && ub && (ub->immunities & SH_IMMUNE_FROZEN) != 0u);
+        if (cidx >= 0 && !freeze_immune) {
             double rem = b->buff_pool[u->buff_ids[cidx]].time_left;
-            double fdur = (isfinite(rem) && isfinite(duration)) ? (rem > duration ? rem : duration)
-                        : (isfinite(duration) ? duration : (isfinite(rem) ? rem : SH_COLD_FREEZE_DURATION));
-            sh_unit_remove_buff_idx(b, u, cidx);
-            return sh_unit_apply_status(b, u, SH_STATUS_FREEZE, fdur, 0.0, source_slot);
+            bool has_rem = (!isnan(rem) && rem > 0.0);
+            bool has_dur = (!isnan(duration) && duration > 0.0);
+            bool used_span = (has_rem || has_dur);
+            double fdur;
+            if (has_rem && has_dur) fdur = rem > duration ? rem : duration;
+            else if (has_rem) fdur = rem;
+            else if (has_dur) fdur = duration;
+            else fdur = SH_COLD_FREEZE_DURATION;
+
+            bool froze = sh_unit_apply_status_ex(b, u, SH_STATUS_FREEZE, fdur, 0.0,
+                                                 source_slot, force, used_span);
+            if (!u->alive) return false;
+            if (froze && u->side == SH_SIDE_ENEMY) {
+                int32_t cur_cidx = sh_unit_find_buff(b, u, status_key_hash(SH_STATUS_COLD));
+                if (cur_cidx >= 0) sh_unit_remove_buff_idx(b, u, cur_cidx);
+                return true;
+            }
         }
     }
 
     if (status == SH_STATUS_PALSY) {
-        int32_t stacks = value > 0.0 ? (int32_t)sh_js_round(value) : 1;
+        int32_t stacks = (!isnan(value) && value > 0.0) ? (int32_t)floor(value) : 1;
         if (stacks < 1) stacks = 1;
+        if (stacks > SH_PALSY_MAX) stacks = SH_PALSY_MAX;
         ShBuff pb;
         memset(&pb, 0, sizeof(pb));
         pb.key_hash = status_key_hash(SH_STATUS_PALSY);
         pb.source_uid = source_slot;
-        pb.duration = INFINITY;
+        pb.duration = duration;
         pb.stacks = stacks;
         pb.max_stacks = SH_PALSY_MAX;
         pb.refresh = SH_REFRESH_STACK;
@@ -342,5 +478,17 @@ bool sh_unit_apply_status(ShBattle *b, ShUnit *u, ShStatusId status, double dura
             break;
     }
 
-    return sh_unit_add_buff(b, u, &bf);
+    bool ok = status_is_valued(status) ? sh_unit_apply_strongest(b, u, &bf)
+                                       : sh_unit_add_buff(b, u, &bf);
+    if (ok && status == SH_STATUS_LEVITATE) {
+        /* Levitate entry clears any ongoing unbalance state */
+        u->unbalance_until = 0.0;
+        double mh = u->atk_stand_until > u->pause_until ? u->atk_stand_until : u->pause_until;
+        u->move_hold_until = mh;
+    }
+    return ok;
+}
+
+bool sh_unit_apply_status(ShBattle *b, ShUnit *u, ShStatusId status, double duration, double value, int32_t source_slot) {
+    return sh_unit_apply_status_ex(b, u, status, duration, value, source_slot, false, false);
 }
