@@ -396,4 +396,100 @@ let checks = 0;
   console.log(`[parity] 6. RL AVX2/FMA kernels PASSED (cpuFeatures=0x${cBack.rl.cpuFeatures().toString(16)}, sgemm maxErr=${maxErr.toExponential(2)})`);
 }
 
+// ---------------------------------------------------------------------------
+// 7. Network Stack (AVX2 WS Mask, UTF-8, StateDelta vs shared/stateDelta.js),
+//    Coop Lobby, Combat Wire & Zero-Malloc Reset N-API Parity
+// ---------------------------------------------------------------------------
+{
+  const { pathToFileURL } = await import('node:url');
+  const { StateReceiver } = await import(pathToFileURL(resolve(SP_ROOT, 'shared/stateDelta.js')).href);
+
+  // AVX2 WS Mask round-trip
+  const orig = Buffer.from('{"t":"m.public","round":3,"players":[{"id":"p1","hp":100}]}', 'utf8');
+  const work = Buffer.from(orig);
+  cBack.net.wsMaskInplace(work, 0x37fa213d);
+  assert.notEqual(Buffer.compare(work, orig), 0);
+  cBack.net.wsMaskInplace(work, 0x37fa213d);
+  assert.equal(Buffer.compare(work, orig), 0);
+  assert.equal(cBack.net.utf8Valid(orig), true);
+  assert.equal(cBack.net.utf8Valid(Buffer.from([0xff, 0xfe])), false);
+
+  // Single-pass inspector & serverNow-ignoring hash
+  const ins = cBack.net.inspectFrame(orig);
+  assert.equal(ins.validUtf8, true);
+  assert.equal(ins.validObject, true);
+  assert.equal(ins.type, 'm.public');
+  assert.equal(ins.isCompressible, true);
+  assert.equal(ins.isStateKind, true);
+  const h1 = cBack.net.jsonHashIgnoreServerNow(Buffer.from('{"t":"m.public","serverNow":1000,"hp":50}'));
+  const h2 = cBack.net.jsonHashIgnoreServerNow(Buffer.from('{"t":"m.public","serverNow":9999,"hp":50}'));
+  assert.equal(h1, h2);
+
+  // ShStateDelta vs real Stronghold-Protocol StateReceiver
+  const delta = cBack.createStateDelta(16);
+  delta.enable(1, true);
+  delta.enable(2, true);
+  const s1Obj = { t: 'm.public', round: 1, phase: 'PREP', players: [{ id: 'p1', hp: 100, gold: 10 }, { id: 'p2', hp: 100, gold: 10 }] };
+  const s2Obj = { t: 'm.public', round: 1, phase: 'PREP', players: [{ id: 'p1', hp: 100, gold: 14 }, { id: 'p2', hp: 95, gold: 10 }] };
+  const snap1 = delta.intern('m.public', JSON.stringify(s1Obj));
+  const g1 = delta.prepareBatch('m.public', snap1, [1, 2]);
+  assert.equal(g1.length, 1);
+  assert.equal(g1[0].isFull, true);
+  assert.equal(g1[0].targets.length, 2);
+  const rx1 = new StateReceiver();
+  assert.deepEqual(rx1.receive(JSON.parse(g1[0].wire.toString('utf8'))).message, s1Obj);
+  delta.commit(1, 'm.public', snap1);
+  delta.commit(2, 'm.public', snap1);
+
+  const snap2 = delta.intern('m.public', JSON.stringify(s2Obj));
+  const g2 = delta.prepareBatch('m.public', snap2, [1, 2]);
+  assert.equal(g2.length, 1);
+  assert.equal(g2[0].isDelta, true);
+  assert.equal(g2[0].targets.length, 2);
+  assert.deepEqual(rx1.receive(JSON.parse(g2[0].wire.toString('utf8'))).message, s2Obj);
+  delta.release(snap1);
+  delta.release(snap2);
+
+  // Coop Lobby N-API
+  const lobby = cBack.createLobby(32, 16);
+  const sIdx = lobby.registerSession('p_test000001', 'Doctor', 0, 1000);
+  assert.ok(sIdx >= 0);
+  const cr = lobby.createRoom(sIdx, { mode: 1, difficulty: 1, capacity: 8, listed: true }, 1000);
+  assert.equal(cr.err, 0);
+  assert.equal(cr.code.length, 4);
+  const listObj = JSON.parse(lobby.listRoomsJson());
+  assert.equal(listObj.rooms.length, 1);
+  assert.equal(listObj.rooms[0].code, cr.code);
+  const presObj = JSON.parse(lobby.emitPresenceJson(7, 2000));
+  assert.equal(presObj.t, 'presence.state');
+  assert.equal(presObj.online, 1);
+
+  // Combat Wire + Zero-Malloc Battle Reset + Pool NUMA info
+  const pool = cBack.createPool(2);
+  assert.ok(pool.numaNodes() >= 1);
+  const b = cBack.createBattle({
+    seed: 1234, kind: 0, rect: { r0: 0, r1: 18, c0: 0, c1: 20 },
+    rows: Array(19).fill('.'.repeat(21)),
+    players: [{ id: 1, colOffset: 0, mirror: false, coordsField: false }],
+    allies: [{ playerIdx: 0, kind: 0, boardR: 9, boardC: 5, dir: 'RIGHT', ground: true, base: { maxHp: 2000, atk: 300, def: 100, blockCnt: 2, bat: 1.0 }, profile: { dmgType: 'phys', maxTargets: 1 }, relRange: [[0, 0], [0, 1]] }],
+    spawns: [{ time: 0.5, playerIdx: 0, x: 10, y: 9, base: { maxHp: 500, atk: 50, moveSpeed: 1.0, bat: 1.5 }, profile: { dmgType: 'phys', maxTargets: 1 }, route: { allowDiagonal: true, legs: [{ type: 0, r: 9, c: 2 }] } }],
+  });
+  b.start();
+  b.advance(60);
+  const snapJson = JSON.parse(b.emitSnap('f_test'));
+  assert.equal(snapJson.t, 'b.snap');
+  assert.equal(snapJson.fieldId, 'f_test');
+  const syncJson = JSON.parse(b.emitSync('b_test'));
+  assert.equal(syncJson.t, 'b.sync');
+  assert.equal(syncJson.h, b.stateHash());
+  const dmgJson = JSON.parse(b.emitDamage('f_test', 'normal', 1));
+  assert.equal(dmgJson.t, 'b.damage');
+  const r1 = b.runToEnd(60);
+  b.reset(1234);
+  b.start();
+  const r2 = b.runToEnd(60);
+  assert.equal(r1.stateHash, r2.stateHash);
+  console.log('[parity] 7. Net (WS/UTF-8/StateDelta vs JS StateReceiver), Lobby, Wire & Reset N-API PASSED');
+}
+
 console.log('\nALL JS vs C PARITY CHECKS PASSED!');

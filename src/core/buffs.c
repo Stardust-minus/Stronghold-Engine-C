@@ -21,8 +21,10 @@ static inline double clamp01(double v) {
 }
 
 static int32_t alloc_buff_slot(ShBattle *b) {
+    if (b->buff_pool_count >= 32767) return -1;
     if (b->buff_pool_count >= b->buff_pool_cap) {
-        int32_t ncap = b->buff_pool_cap ? b->buff_pool_cap * 2 : 64;
+        int32_t ncap = b->buff_pool_cap ? b->buff_pool_cap * 2 : 16;
+        if (ncap > 32767) ncap = 32767;
         ShBuff *np = (ShBuff *)realloc(b->buff_pool, (size_t)ncap * sizeof(ShBuff));
         if (!np) return -1;
         b->buff_pool = np;
@@ -88,7 +90,7 @@ static double unit_resist_value(const ShBattle *b, const ShUnit *u) {
 bool sh_unit_remove_buff_idx(ShBattle *b, ShUnit *u, int32_t idx) {
     if (!u || idx < 0 || idx >= u->buff_count) return false;
     if (idx < u->buff_count - 1) {
-        memmove(&u->buff_ids[idx], &u->buff_ids[idx + 1], (size_t)(u->buff_count - 1 - idx) * sizeof(int32_t));
+        memmove(&u->buff_ids[idx], &u->buff_ids[idx + 1], (size_t)(u->buff_count - 1 - idx) * sizeof(u->buff_ids[0]));
     }
     u->buff_count--;
     if (b && u->buff_count == 0 && b->active_buff_units > 0) b->active_buff_units--;
@@ -149,7 +151,7 @@ bool sh_unit_add_buff(ShBattle *b, ShUnit *u, const ShBuff *in) {
     if (bslot < 0) return false;
     if (u->buff_count == 0) b->active_buff_units++;
     b->buff_pool[bslot] = nb;
-    u->buff_ids[u->buff_count++] = bslot;
+    u->buff_ids[u->buff_count++] = (int16_t)bslot;
     if (u->side == SH_SIDE_ALLY) { b->block_zone_dirty = true; b->block_gen++; }
     u->dirty = true;
     return true;
@@ -163,7 +165,8 @@ bool sh_unit_apply_status(ShBattle *b, ShUnit *u, ShStatusId status, double dura
     if (!b || !u || !u->alive || status <= SH_STATUS_NONE || status >= SH_STATUS_COUNT) return false;
 
     uint32_t imm = status_immune_bit(status);
-    if (imm && (u->base.immunities & imm)) return false;
+    const ShUnitBase *ub = sh_unit_base_ro(b, u);
+    if (imm && ub && (ub->immunities & imm)) return false;
 
     if ((status == SH_STATUS_LEVITATE || status == SH_STATUS_GROUNDBIND) && isfinite(duration)) {
         const ShUnitStats *us = sh_unit_stats(b, u);

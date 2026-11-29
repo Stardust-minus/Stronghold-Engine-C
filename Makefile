@@ -41,6 +41,7 @@ NODE_EXEC := $(shell $(NODE) -p "process.execPath" 2>/dev/null)
 NODE_PREFIX := $(shell dirname $$(dirname "$(NODE_EXEC)") 2>/dev/null)
 NODE_INC ?= $(NODE_PREFIX)/include/node
 
+UNAME_S := $(shell uname -s)
 BUILD_DIR := build
 CORE_SRCS := \
 	src/core/detmath.c \
@@ -52,9 +53,29 @@ CORE_SRCS := \
 	src/core/attack.c \
 	src/core/battle.c \
 	src/core/sync_hash.c \
-	src/core/pool.c
+	src/core/pool.c \
+	src/core/lobby.c \
+	src/core/net_stack.c \
+	src/core/match_pool.c \
+	src/core/bot_engine.c \
+	src/core/combat_wire.c
 
-WASM_CORE_SRCS := $(filter-out src/core/pool.c,$(CORE_SRCS))
+ifeq ($(UNAME_S),Linux)
+  CORE_SRCS += src/core/epoll_server.c
+endif
+
+WASM_CORE_SRCS := \
+	src/core/detmath.c \
+	src/core/rng.c \
+	src/core/grid.c \
+	src/core/body.c \
+	src/core/buffs.c \
+	src/core/units.c \
+	src/core/attack.c \
+	src/core/battle.c \
+	src/core/sync_hash.c \
+	src/core/match_pool.c \
+	src/core/combat_wire.c
 
 RL_SRCS := src/core/rl_kernels.c
 
@@ -64,19 +85,27 @@ RL_OBJS   := $(patsubst src/core/%.c,$(BUILD_DIR)/rl_%.o,$(RL_SRCS))
 LIB_A  := $(BUILD_DIR)/libstronghold.a
 LIB_SO := $(BUILD_DIR)/libstronghold.so
 ADDON  := $(BUILD_DIR)/stronghold_engine.node
-CTEST  := $(BUILD_DIR)/test_core
+SERVER := $(BUILD_DIR)/stronghold_server
+CTESTS := $(BUILD_DIR)/test_core $(BUILD_DIR)/test_pool $(BUILD_DIR)/test_lobby \
+          $(BUILD_DIR)/test_net $(BUILD_DIR)/test_match_pool $(BUILD_DIR)/test_bot $(BUILD_DIR)/test_wire
+ifeq ($(UNAME_S),Linux)
+  CTESTS += $(BUILD_DIR)/test_server
+endif
+CBENCHS := $(BUILD_DIR)/bench_throughput $(BUILD_DIR)/bench_lobby $(BUILD_DIR)/bench_net $(BUILD_DIR)/bench_bot
 WASM   := $(BUILD_DIR)/stronghold_engine.wasm
 
-.PHONY: all lib addon ctest test bench wasm clean
+.PHONY: all lib addon server ctest test bench wasm clean
 
-all: $(LIB_A) $(LIB_SO) $(ADDON) $(CTEST)
+all: $(LIB_A) $(LIB_SO) $(ADDON) $(SERVER) $(CTESTS) $(CBENCHS)
 
 lib: $(LIB_A) $(LIB_SO)
 
 addon: $(ADDON)
 
-ctest: $(CTEST)
-	./$(CTEST)
+server: $(SERVER)
+
+ctest: $(CTESTS)
+	for t in $(CTESTS); do ./$$t; done
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -100,11 +129,17 @@ $(ADDON): src/bindings/napi/addon.c $(CORE_OBJS) $(RL_OBJS)
 	fi
 	$(CC) $(DET_FLAGS) -pthread -Wl,-Bsymbolic -I"$(NODE_INC)" -DNAPI_VERSION=8 -shared -o $@ $< $(CORE_OBJS) $(RL_OBJS) -lm
 
-$(CTEST): test/c/test_core.c $(LIB_A)
+$(SERVER): src/server_main.c $(LIB_A)
+	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -o $@
+
+$(BUILD_DIR)/test_%: test/c/test_%.c $(LIB_A)
+	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -o $@
+
+$(BUILD_DIR)/bench_%: test/bench/bench_%.c $(LIB_A)
 	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -o $@
 
 test: all
-	./$(CTEST)
+	for t in $(CTESTS); do ./$$t; done
 	$(NODE) test/parity/run_parity.mjs
 	PYTHONPATH=python $(PYTHON) test/parity/test_python.py
 

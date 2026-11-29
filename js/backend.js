@@ -375,6 +375,15 @@ export class NativeBattle {
   advance(ticks) { return this._n.battleAdvance(this._h, ticks); }
   stateHash() { return this._n.battleStateHash(this._h); }
   attachSharedGrid(grid) { this._n.battleAttachSharedGrid(this._h, grid._h ?? grid); }
+  reserve(units = 0, allies = 0, routes = 0, spawns = 0) {
+    return this._n.battleReserve(this._h, units, allies, routes, spawns);
+  }
+  reset(newSeed) { this._n.battleReset(this._h, newSeed >>> 0); }
+  emitSnap(fieldId = 'f0') { return this._n.battleEmitSnap(this._h, fieldId); }
+  emitSync(battleId = 'b0') { return this._n.battleEmitSync(this._h, battleId); }
+  emitDamage(fieldId = 'f0', kind = 'normal', round = 1) {
+    return this._n.battleEmitDamage(this._h, fieldId, kind, round);
+  }
 
   runToEnd(maxSeconds = 3600) {
     const r = this._n.battleRunToEnd(this._h, maxSeconds);
@@ -387,13 +396,15 @@ export class NativeBattle {
   }
 }
 
-/** Persistent multi-threaded C battle pool for 3,000+ concurrent matches & batch rollouts. */
+/** Persistent multi-threaded NUMA-aware C battle pool for 3,000+ concurrent matches & batch rollouts. */
 export class NativePool {
   constructor(native, numThreads = 4) {
     this._n = native;
     this.numThreads = numThreads;
     this._h = native.poolCreate(numThreads);
   }
+
+  numaNodes() { return this._n.poolNumaNodes(this._h); }
 
   stepBatch(battles, ticks = 1) {
     const handles = battles.map(b => b._h ?? b);
@@ -407,6 +418,44 @@ export class NativePool {
       reasonName: REASON_NAME[r.reason] ?? 'none',
     }));
   }
+}
+
+/** Zero-GC C arena stateTransport / stateDelta batch engine. */
+export class NativeStateDelta {
+  constructor(native, initialCap = 256) {
+    this._n = native;
+    this._h = native.stateDeltaCreate(initialCap);
+  }
+  enable(socketId, enabled = true) { this._n.stateDeltaEnable(this._h, socketId >>> 0, !!enabled); }
+  resetSocket(socketId) { this._n.stateDeltaResetSocket(this._h, socketId >>> 0); }
+  intern(kind, bufOrStr) {
+    const buf = typeof bufOrStr === 'string' ? Buffer.from(bufOrStr, 'utf8') : bufOrStr;
+    return this._n.stateDeltaIntern(this._h, kind === 'm.private' || kind === 1 ? 1 : 0, buf);
+  }
+  release(snapId) { this._n.stateDeltaRelease(this._h, BigInt(snapId)); }
+  prepareBatch(kind, snapId, socketIds) {
+    const u32 = socketIds instanceof Uint32Array ? socketIds : Uint32Array.from(socketIds);
+    return this._n.stateDeltaPrepareBatch(this._h, kind === 'm.private' || kind === 1 ? 1 : 0, BigInt(snapId), u32);
+  }
+  commit(socketId, kind, snapId) {
+    this._n.stateDeltaCommit(this._h, socketId >>> 0, kind === 'm.private' || kind === 1 ? 1 : 0, BigInt(snapId));
+  }
+}
+
+/** O(1) Coop Lobby & Listed Public Room Directory C engine. */
+export class NativeLobby {
+  constructor(native, initialSessions = 256, initialRooms = 64) {
+    this._n = native;
+    this._h = native.lobbyCreate(initialSessions, initialRooms);
+  }
+  registerSession(playerId, name, addrHash = 0, nowMs = Date.now()) {
+    return this._n.lobbyRegisterSession(this._h, playerId, name, addrHash >>> 0, nowMs);
+  }
+  createRoom(hostIdx, { mode = 1, difficulty = 0, capacity = 4, listed = false } = {}, nowMs = Date.now()) {
+    return this._n.lobbyCreateRoom(this._h, hostIdx, mode, difficulty, capacity, !!listed, nowMs);
+  }
+  listRoomsJson() { return this._n.lobbyListRoomsJson(this._h); }
+  emitPresenceJson(seq = 1, nowMs = Date.now()) { return this._n.lobbyEmitPresenceJson(this._h, seq, nowMs); }
 }
 
 /** Thin JS-compatible wrapper around a native ShGrid external handle. */
@@ -519,6 +568,14 @@ export async function createBackend(opts = {}) {
       createGrid: (stage, rect) => new NativeGrid(native, stage, rect),
       createBattle: (spec) => new NativeBattle(native, spec),
       createPool: (numThreads = 4) => new NativePool(native, numThreads),
+      createStateDelta: (cap = 256) => new NativeStateDelta(native, cap),
+      createLobby: (sessions = 256, rooms = 64) => new NativeLobby(native, sessions, rooms),
+      net: {
+        wsMaskInplace: native.wsMaskInplace,
+        utf8Valid: native.utf8Valid,
+        inspectFrame: native.netInspectFrame,
+        jsonHashIgnoreServerNow: native.jsonHashIgnoreServerNow,
+      },
       rl: {
         cpuFeatures: native.rlCpuFeatures,
         sgemmNT: native.rlSgemmNT,

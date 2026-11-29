@@ -5,6 +5,9 @@ export {
   resolveMode,
   NativeBattle,
   NativeGrid,
+  NativePool,
+  NativeStateDelta,
+  NativeLobby,
   DIR_CODE,
   DMG_TYPE_CODE,
   HEIGHT_CODE,
@@ -14,4 +17,5 @@ export {
   SPECIAL_CODE,
   PRIO_CODE,
 } from './backend.js';
+export { createWasmBackend, WasmBattle, WasmGrid } from './wasm.js';
 export { f64Bits, sameF64Bits, runShadowDiff } from './diff.js';

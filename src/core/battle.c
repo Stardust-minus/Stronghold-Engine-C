@@ -20,7 +20,7 @@ typedef struct ShTickWorkspace {
     uint64_t owner_gen;
     uint32_t query_stamp;
     int32_t dirty_tile_count;
-    uint16_t tile_enemy_count[SH_TILES];
+    uint8_t tile_enemy_count[SH_TILES];
     uint16_t dirty_tiles[SH_TILES];
     int16_t tile_enemies[SH_TILES][SH_MAX_TILE_ENEMIES];
     uint32_t unit_seen_stamp[SH_MAX_UNITS];
@@ -37,7 +37,14 @@ static inline void mark_enemy_index_dirty(ShBattle *b) {
 }
 
 static inline const ShGrid *battle_grid_ro_inline(const ShBattle *b) {
-    return b->shared_grid ? b->shared_grid : &b->grid;
+    return b->shared_grid ? b->shared_grid : b->owned_grid;
+}
+
+static inline const ShRouteSpec *battle_route_spec(const ShBattle *b, int32_t sidx) {
+    if (b->shared_wave) {
+        return (sidx >= 0 && sidx < b->shared_wave->count) ? &b->shared_wave->entries[sidx].route : NULL;
+    }
+    return (b->spawns && sidx >= 0 && sidx < b->spawn_count) ? &b->spawns[sidx].route : NULL;
 }
 
 const ShGrid *sh_battle_grid_ro(const ShBattle *b) {
@@ -46,15 +53,32 @@ const ShGrid *sh_battle_grid_ro(const ShBattle *b) {
 
 ShGrid *sh_battle_grid_mut(ShBattle *b) {
     if (!b) return NULL;
-    if (b->shared_grid) {
-        sh_grid_copy(&b->grid, b->shared_grid);
+    if (!b->owned_grid) {
+        b->owned_grid = (ShGrid *)malloc(sizeof(ShGrid));
+        if (!b->owned_grid) return NULL;
+        b->owned_grid->cache_fields = NULL;
+        b->owned_grid->cache_count = 0;
+        b->owned_grid->cache_cap = 0;
+        if (b->shared_grid) {
+            sh_grid_copy(b->owned_grid, b->shared_grid);
+            b->shared_grid = NULL;
+        } else {
+            sh_grid_init(b->owned_grid, b->cfg.rect);
+        }
+    } else if (b->shared_grid) {
+        sh_grid_copy(b->owned_grid, b->shared_grid);
         b->shared_grid = NULL;
     }
-    return &b->grid;
+    return b->owned_grid;
 }
 
 void sh_battle_attach_shared_grid(ShBattle *b, const ShGrid *shared_tpl) {
     if (!b) return;
+    if (shared_tpl && b->owned_grid) {
+        sh_grid_free(b->owned_grid);
+        free(b->owned_grid);
+        b->owned_grid = NULL;
+    }
     b->shared_grid = shared_tpl;
     if (shared_tpl) {
         const ShRect *R = &shared_tpl->rect;
@@ -66,12 +90,21 @@ void sh_battle_attach_shared_grid(ShBattle *b, const ShGrid *shared_tpl) {
     }
 }
 
+static inline void route_pt_xy(const ShRoute *rt, int32_t idx, double *ox, double *oy) {
+    if (idx == rt->pt_count - 1) {
+        *ox = rt->end_x;
+        *oy = rt->end_y;
+    } else {
+        *ox = (double)rt->pts_c[idx];
+        *oy = (double)rt->pts_r[idx];
+    }
+}
+
 static inline void sync_unit_waypoint(ShUnit *e, const ShRoute *rt) {
     e->rem_dist_valid = false;
     if (e->motion != SH_MOTION_FLY && !e->is_ranged_enemy &&
         rt->cur_leg_type == SH_LEG_MOVE && rt->plan_valid && rt->pt_idx < rt->pt_count) {
-        e->cur_tx = rt->pts_x[rt->pt_idx];
-        e->cur_ty = rt->pts_y[rt->pt_idx];
+        route_pt_xy(rt, rt->pt_idx, &e->cur_tx, &e->cur_ty);
         e->plan_grid_ver = rt->plan_version;
         e->fast_walk_ready = true;
     } else {
@@ -109,7 +142,7 @@ static int32_t acquire_targets(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, cons
 
 static bool ensure_unit_cap(ShBattle *b, int32_t needed) {
     if (needed <= b->unit_cap) return true;
-    int32_t ncap = b->unit_cap ? b->unit_cap * 2 : 64;
+    int32_t ncap = b->unit_cap ? b->unit_cap * 2 : 8;
     while (ncap < needed) ncap *= 2;
     if (ncap > SH_MAX_UNITS) ncap = SH_MAX_UNITS;
     if (needed > ncap) return false;
@@ -122,7 +155,7 @@ static bool ensure_unit_cap(ShBattle *b, int32_t needed) {
 
 static bool ensure_ally_range_cap(ShBattle *b, int32_t needed) {
     if (needed <= b->ally_range_cap) return true;
-    int32_t ncap = b->ally_range_cap ? b->ally_range_cap * 2 : 16;
+    int32_t ncap = b->ally_range_cap ? b->ally_range_cap * 2 : 4;
     while (ncap < needed) ncap *= 2;
     if (ncap > SH_MAX_ALLIES) ncap = SH_MAX_ALLIES;
     if (needed > ncap) return false;
@@ -135,7 +168,7 @@ static bool ensure_ally_range_cap(ShBattle *b, int32_t needed) {
 
 static bool ensure_route_cap(ShBattle *b, int32_t needed) {
     if (needed <= b->route_cap) return true;
-    int32_t ncap = b->route_cap ? b->route_cap * 2 : 32;
+    int32_t ncap = b->route_cap ? b->route_cap * 2 : 8;
     while (ncap < needed) ncap *= 2;
     if (ncap > SH_MAX_UNITS) ncap = SH_MAX_UNITS;
     if (needed > ncap) return false;
@@ -148,7 +181,7 @@ static bool ensure_route_cap(ShBattle *b, int32_t needed) {
 
 static bool ensure_spawn_cap(ShBattle *b, int32_t needed) {
     if (needed <= b->spawn_cap) return true;
-    int32_t ncap = b->spawn_cap ? b->spawn_cap * 2 : 64;
+    int32_t ncap = b->spawn_cap ? b->spawn_cap * 2 : 8;
     while (ncap < needed) ncap *= 2;
     if (ncap > SH_MAX_SPAWNS) ncap = SH_MAX_SPAWNS;
     if (needed > ncap) return false;
@@ -167,7 +200,7 @@ static bool ensure_spawn_cap(ShBattle *b, int32_t needed) {
 
 static bool ensure_proj_cap(ShBattle *b, int32_t needed) {
     if (needed <= b->projectile_cap) return true;
-    int32_t ncap = b->projectile_cap ? b->projectile_cap * 2 : 32;
+    int32_t ncap = b->projectile_cap ? b->projectile_cap * 2 : 8;
     while (ncap < needed) ncap *= 2;
     if (ncap > SH_MAX_PROJECTILES) ncap = SH_MAX_PROJECTILES;
     if (needed > ncap) return false;
@@ -178,14 +211,152 @@ static bool ensure_proj_cap(ShBattle *b, int32_t needed) {
     return true;
 }
 
+bool sh_battle_reserve(ShBattle *b, int32_t units, int32_t allies, int32_t routes, int32_t spawns) {
+    if (!b) return false;
+    if (units > b->unit_cap) {
+        if (units > SH_MAX_UNITS) units = SH_MAX_UNITS;
+        ShUnit *nu = (ShUnit *)realloc(b->units, (size_t)units * sizeof(ShUnit));
+        if (!nu) return false;
+        b->units = nu;
+        b->unit_cap = units;
+    }
+    if (allies > b->ally_range_cap) {
+        if (allies > SH_MAX_ALLIES) allies = SH_MAX_ALLIES;
+        ShAllyRange *nr = (ShAllyRange *)realloc(b->ally_ranges, (size_t)allies * sizeof(ShAllyRange));
+        if (!nr) return false;
+        b->ally_ranges = nr;
+        b->ally_range_cap = allies;
+    }
+    if (routes > b->route_cap) {
+        if (routes > SH_MAX_UNITS) routes = SH_MAX_UNITS;
+        ShRoute *nr = (ShRoute *)realloc(b->routes, (size_t)routes * sizeof(ShRoute));
+        if (!nr) return false;
+        b->routes = nr;
+        b->route_cap = routes;
+    }
+    if (spawns > b->spawn_cap) {
+        if (spawns > SH_MAX_SPAWNS) spawns = SH_MAX_SPAWNS;
+        ShSpawnEntry *ns = (ShSpawnEntry *)realloc(b->spawns, (size_t)spawns * sizeof(ShSpawnEntry));
+        if (!ns) return false;
+        b->spawns = ns;
+        int32_t *no = (int32_t *)realloc(b->spawn_order, (size_t)spawns * sizeof(int32_t));
+        if (!no) return false;
+        b->spawn_order = no;
+        double *nt = (double *)realloc(b->spawn_times, (size_t)spawns * sizeof(double));
+        if (!nt) return false;
+        b->spawn_times = nt;
+        b->spawn_cap = spawns;
+    }
+    return true;
+}
+
+static inline int32_t alloc_route_slot(ShBattle *b) {
+    if (b->route_free_head >= 0) {
+        int32_t idx = b->route_free_head;
+        b->route_free_head = b->routes[idx].leg_idx;
+        return idx;
+    }
+    if (!ensure_route_cap(b, b->route_count + 1)) return -1;
+    return b->route_count++;
+}
+
+static inline void free_route_slot(ShBattle *b, ShUnit *e) {
+    int32_t ridx = e->route_idx;
+    if (ridx >= 0 && b->routes) {
+        b->routes[ridx].leg_idx = b->route_free_head;
+        b->route_free_head = (int16_t)ridx;
+        e->route_idx = -1;
+        e->fast_walk_ready = false;
+    }
+}
+
 static inline void refresh_clamp_bounds(ShBattle *b) {
     const ShGrid *g = battle_grid_ro_inline(b);
-    const ShRect *R = &g->rect;
+    const ShRect *R = g ? &g->rect : &b->cfg.rect;
     b->clamp_x0 = (double)R->c0 - 0.5 + SH_FIELD_EDGE_INSET;
     b->clamp_x1 = (double)R->c1 + 0.5 - SH_FIELD_EDGE_INSET;
     b->clamp_y0 = (double)R->r0 - 0.5 + SH_FIELD_EDGE_INSET;
     b->clamp_y1 = (double)R->r1 + 0.5 - SH_FIELD_EDGE_INSET;
-    b->clamp_grid_ver = g->version;
+    b->clamp_grid_ver = g ? g->version : 0u;
+}
+
+ShWaveTemplate *sh_wave_template_create(const ShSpawnEntry *entries, int32_t count) {
+    if (count < 0) count = 0;
+    if (count > SH_MAX_SPAWNS) count = SH_MAX_SPAWNS;
+    ShWaveTemplate *wt = (ShWaveTemplate *)calloc(1, sizeof(ShWaveTemplate));
+    if (!wt) return NULL;
+    if (count == 0 || !entries) return wt;
+
+    wt->entries = (ShSpawnEntry *)malloc((size_t)count * sizeof(ShSpawnEntry));
+    wt->order = (int32_t *)malloc((size_t)count * sizeof(int32_t));
+    wt->times = (double *)malloc((size_t)count * sizeof(double));
+    if (!wt->entries || !wt->order || !wt->times) {
+        sh_wave_template_destroy(wt);
+        return NULL;
+    }
+    memcpy(wt->entries, entries, (size_t)count * sizeof(ShSpawnEntry));
+    int32_t pre = 0;
+    for (int32_t i = 0; i < count; i++) {
+        wt->entries[i].spawned = false;
+        wt->order[i] = i;
+        wt->times[i] = wt->entries[i].time;
+        if (wt->entries[i].precounted) pre++;
+    }
+    /* Stable insertion sort by spawn time (exact match to build_spawn_schedule) */
+    for (int32_t i = 1; i < count; i++) {
+        int32_t ord = wt->order[i];
+        double t = wt->times[i];
+        int32_t j = i - 1;
+        while (j >= 0 && wt->times[j] > t) {
+            wt->order[j + 1] = wt->order[j];
+            wt->times[j + 1] = wt->times[j];
+            j--;
+        }
+        wt->order[j + 1] = ord;
+        wt->times[j + 1] = t;
+    }
+    wt->count = count;
+    wt->precounted_total = pre;
+    return wt;
+}
+
+void sh_wave_template_destroy(ShWaveTemplate *wt) {
+    if (!wt) return;
+    free(wt->entries);
+    free(wt->order);
+    free(wt->times);
+    free(wt);
+}
+
+void sh_battle_attach_shared_wave(ShBattle *b, const ShWaveTemplate *wt) {
+    if (!b) return;
+    if (b->shared_wave) {
+        b->total -= b->shared_wave->precounted_total;
+        if (b->total < 0) b->total = 0;
+        b->shared_wave = NULL;
+    }
+    if (b->spawns) {
+        for (int32_t i = 0; i < b->spawn_count; i++) {
+            if (b->spawns[i].precounted) b->total--;
+        }
+        if (b->total < 0) b->total = 0;
+        free(b->spawns); b->spawns = NULL;
+        free(b->spawn_order); b->spawn_order = NULL;
+        free(b->spawn_times); b->spawn_times = NULL;
+        b->spawn_cap = 0;
+    }
+    b->shared_wave = wt;
+    b->spawn_cursor = 0;
+    if (wt) {
+        b->spawn_count = wt->count;
+        b->pending_spawns = wt->count;
+        b->total += wt->precounted_total;
+        b->spawns_sorted = true;
+    } else {
+        b->spawn_count = 0;
+        b->pending_spawns = 0;
+        b->spawns_sorted = false;
+    }
 }
 
 void sh_battle_config_default(ShBattleConfig *cfg) {
@@ -208,7 +379,8 @@ void sh_battle_init(ShBattle *b, const ShBattleConfig *cfg) {
     if (cfg) b->cfg = *cfg;
     else sh_battle_config_default(&b->cfg);
     b->shared_grid = NULL;
-    sh_grid_init(&b->grid, b->cfg.rect);
+    b->owned_grid = NULL;
+    b->shared_wave = NULL;
     sh_rng_init(&b->rng, b->cfg.seed);
 
     b->dt = SH_TICK;
@@ -244,6 +416,7 @@ void sh_battle_init(ShBattle *b, const ShBattleConfig *cfg) {
     b->routes = NULL;
     b->route_cap = 0;
     b->route_count = 0;
+    b->route_free_head = -1;
     b->enemies_dirty = false;
     b->enemy_index_dirty = true;
     b->block_zone_dirty = true;
@@ -251,6 +424,7 @@ void sh_battle_init(ShBattle *b, const ShBattleConfig *cfg) {
     b->ws_gen = 1u;
     b->active_buff_units = 0;
     b->active_regen_units = 0;
+    b->active_skill_allies = 0;
     b->down_op_count = 0;
     b->projectiles = NULL;
     b->projectile_cap = 0;
@@ -273,7 +447,12 @@ void sh_battle_free_pools(ShBattle *b) {
     if (!b) return;
     if (g_tick_ws.owner == b) g_tick_ws.owner = NULL;
     b->shared_grid = NULL;
-    sh_grid_free(&b->grid);
+    b->shared_wave = NULL;
+    if (b->owned_grid) {
+        sh_grid_free(b->owned_grid);
+        free(b->owned_grid);
+        b->owned_grid = NULL;
+    }
     free(b->units);
     free(b->ally_ranges);
     free(b->routes);
@@ -291,6 +470,162 @@ void sh_battle_free_pools(ShBattle *b) {
     b->spawn_order = NULL;
     b->spawn_times = NULL;
     b->unit_cap = b->ally_range_cap = b->route_cap = b->buff_pool_cap = b->projectile_cap = b->spawn_cap = 0;
+    b->route_free_head = -1;
+}
+
+void sh_battle_reset(ShBattle *b, uint32_t new_seed) {
+    if (!b) return;
+    if (g_tick_ws.owner == b) g_tick_ws.owner = NULL;
+
+    b->cfg.seed = new_seed;
+    sh_rng_init(&b->rng, new_seed);
+
+    b->time = 0.0;
+    b->tick_count = 0;
+    b->started = false;
+    b->finished = false;
+    b->stepping = false;
+    b->reason = SH_END_NONE;
+    b->end_req = SH_END_NONE;
+
+    b->deploy_seq = 0;
+    b->spawn_seq = 0;
+    b->buff_seq = 0;
+    b->proj_seq = 0;
+
+    b->killed = 0;
+    b->leaked_count = 0;
+    b->unspawned_count = 0;
+    b->shared_boss_hp = b->cfg.shared_boss_hp;
+    b->shared_boss_max_hp = b->cfg.shared_boss_max_hp;
+
+    for (int32_t i = 0; i < b->player_count; i++) {
+        ShPlayerState *ps = &b->players[i];
+        ps->dp = b->cfg.dp_init;
+        ps->leaked = 0;
+        ps->leak_lpr = 0;
+        ps->killed = 0;
+        ps->boss_dmg = 0.0;
+    }
+
+    b->enemy_count = 0;
+    b->route_count = 0;
+    b->route_free_head = -1;
+    b->buff_pool_count = 0;
+    b->projectile_count = 0;
+    b->enemies_dirty = false;
+    b->enemy_index_dirty = true;
+    b->block_zone_dirty = true;
+    b->block_gen = 1u;
+    b->ws_gen++;
+    b->active_buff_units = 0;
+    b->active_regen_units = 0;
+    b->active_skill_allies = 0;
+    b->down_op_count = 0;
+
+    /* Reset initial allies in-place (0 malloc/free) */
+    b->unit_count = b->ally_count;
+    b->next_unit_id = b->ally_count;
+    for (int32_t i = 0; i < b->ally_count; i++) {
+        int32_t slot = b->ally_slots[i];
+        ShUnit *u = &b->units[slot];
+        u->tile_r = u->home_r;
+        u->tile_c = u->home_c;
+        u->x = (double)u->home_c;
+        u->y = (double)u->home_r;
+        u->cur_tx = 0.0;
+        u->cur_ty = 0.0;
+        const ShUnitBase *ub = sh_unit_base_ro(b, u);
+        u->hp = ub ? ub->max_hp : 1.0;
+        u->atk_cd = 0.0;
+        u->move_hold_until = 0.0;
+        u->cached_rem_dist = 0.0;
+        u->last_block_gen = 0u;
+        u->plan_grid_ver = 0u;
+        u->blocked_by = -1;
+        u->route_idx = -1;
+        u->block_used = 0;
+        u->blocking_count = 0;
+        u->buff_count = 0;
+        u->commit_target_count = 0;
+        u->swing_target_count = 0;
+        u->alive = true;
+        u->deployed = false;
+        u->removed = false;
+        u->hidden = false;
+        u->moving = false;
+        u->dirty = true;
+        u->has_stats = false;
+        u->fast_walk_ready = false;
+        u->rem_dist_valid = false;
+        u->swing_active = false;
+        u->swing_ranged = false;
+        u->had_target = false;
+        u->has_body = false;
+        u->body_r = 0;
+        u->body_c = 0;
+        u->deploy_seq = 0;
+        u->aggro_seq = 0;
+        u->spawn_seq = 0;
+        u->last_attack_at = -INFINITY;
+        u->last_hit_at = -INFINITY;
+        u->deployed_at = -INFINITY;
+        u->death_at = -INFINITY;
+        u->respawn_at = INFINITY;
+        u->pause_until = 0.0;
+        u->atk_stand_until = 0.0;
+        u->unbalance_until = 0.0;
+        u->regen_acc = 0.0;
+        u->persist_redeploy_mul = 1.0;
+        u->persist_free_redeploys = 0;
+        u->swing_strike_at = 0.0;
+        memset(u->elem, 0, sizeof(u->elem));
+        u->burst_pending_mask = 0u;
+        u->stat_dmg = 0.0;
+        u->stat_kills = 0;
+        u->stat_heal = 0.0;
+        u->stat_taken = 0.0;
+        u->stat_attacks = 0;
+        if (ub && ub->hp_recovery_per_sec > 0.0) b->active_regen_units++;
+        if (u->ally_idx >= 0 && b->ally_ranges) {
+            ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+            ar->cached_range_extend = -1;
+            ar->cached_base_extend = -1;
+            ar->skill.sp = 0.0;
+            ar->skill.active = false;
+            ar->skill.active_left = 0.0;
+            ar->skill.op_ready_at = 0.0;
+            if (ar->skill.enabled) {
+                u->has_skill = true;
+                b->active_skill_allies++;
+            } else {
+                u->has_skill = false;
+            }
+        }
+    }
+
+    /* Reset spawn schedule without freeing spawn buffers */
+    b->spawn_cursor = 0;
+    if (b->shared_wave) {
+        b->spawn_count = b->shared_wave->count;
+        b->pending_spawns = b->shared_wave->count;
+        b->total = b->shared_wave->precounted_total;
+        b->spawns_sorted = true;
+    } else {
+        int32_t pre = 0;
+        for (int32_t i = 0; i < b->spawn_count; i++) {
+            b->spawns[i].spawned = false;
+            if (b->spawns[i].precounted) pre++;
+        }
+        b->pending_spawns = b->spawn_count;
+        b->total = pre;
+        b->spawns_sorted = false;
+    }
+
+    refresh_clamp_bounds(b);
+    memset(&b->last_result, 0, sizeof(b->last_result));
+    for (int32_t i = 0; i < SH_TILES; i++) b->occ[i] = -1;
+    memset(b->ground_block_mask, 0, sizeof(b->ground_block_mask));
 }
 
 ShBattle *sh_battle_create(const ShBattleConfig *cfg) {
@@ -332,11 +667,11 @@ int32_t sh_battle_add_ally(ShBattle *b, int32_t player_idx, ShUnitKind kind,
     ShUnit *u = &b->units[slot];
     sh_unit_init_defaults(u);
     u->id = ++b->next_unit_id;
-    u->slot = slot;
-    u->ally_idx = aidx;
+    u->slot = (int16_t)slot;
+    u->ally_idx = (int16_t)aidx;
     u->side = SH_SIDE_ALLY;
     u->kind = (uint8_t)kind;
-    u->player_idx = player_idx;
+    u->player_idx = (int16_t)player_idx;
     u->ground = ground;
 
     const ShPlayerState *ps = &b->players[player_idx];
@@ -353,36 +688,66 @@ int32_t sh_battle_add_ally(ShBattle *b, int32_t player_idx, ShUnitKind kind,
             fc += ps->col_offset;
         }
     }
-    u->tile_r = fr;
-    u->tile_c = fc;
-    u->home_r = fr;
-    u->home_c = fc;
+    u->tile_r = (int16_t)fr;
+    u->tile_c = (int16_t)fc;
+    u->home_r = (int16_t)fr;
+    u->home_c = (int16_t)fc;
     u->x = (double)fc;
     u->y = (double)fr;
     u->dir = (uint8_t)fdir;
-
-    if (base) u->base = *base;
-    if (profile) u->profile = *profile;
-    if (skill) u->skill = *skill;
-    if (u->base.hp_recovery_per_sec > 0.0) b->active_regen_units++;
 
     ShAllyRange *ar = &b->ally_ranges[aidx];
     memset(ar, 0, sizeof(*ar));
     ar->cached_range_extend = -1;
     ar->cached_base_extend = -1;
+    ar->base.max_hp = 1.0;
+    ar->base.aspd = 100.0;
+    ar->base.bat = 1.0;
+    ar->base.sp_recovery = 1.0;
+    ar->profile.max_targets = 1;
+    ar->profile.multi_hit = 1;
+    ar->profile.dmg_mul = 1.0;
+    ar->profile.splash_mul = 1.0;
+    ar->profile.elem_id = -1;
+    ar->skill.dmg_type_override = -1;
+    if (base) ar->base = *base;
+    if (profile) ar->profile = *profile;
+    if (ar->base.hp_recovery_per_sec > 0.0) b->active_regen_units++;
+    if (skill) {
+        ar->skill = *skill;
+        if (ar->skill.enabled) {
+            u->has_skill = true;
+            b->active_skill_allies++;
+        }
+    }
     if (rel_range_rc && rel_range_count > 0) {
         int32_t cnt = rel_range_count < SH_MAX_RANGE_CELLS ? rel_range_count : SH_MAX_RANGE_CELLS;
-        memcpy(ar->rel_range_rc, rel_range_rc, (size_t)(cnt * 2) * sizeof(int32_t));
-        ar->rel_range_count = cnt;
+        for (int32_t i = 0; i < cnt * 2; i++) ar->rel_range_rc[i] = (int8_t)rel_range_rc[i];
+        ar->rel_range_count = (int16_t)cnt;
     }
 
-    u->hp = u->base.max_hp;
+    u->hp = ar->base.max_hp;
     b->ally_slots[aidx] = (int16_t)slot;
     return slot;
 }
 
 int32_t sh_battle_add_spawn(ShBattle *b, const ShSpawnEntry *entry) {
-    if (!b || !entry || !ensure_spawn_cap(b, b->spawn_count + 1)) return -1;
+    if (!b || !entry) return -1;
+    if (b->shared_wave) {
+        /* Copy-on-Write materialize shared wave into owned spawn table */
+        const ShWaveTemplate *wt = b->shared_wave;
+        if (!ensure_spawn_cap(b, wt->count + 1)) return -1;
+        if (wt->count > 0) {
+            memcpy(b->spawns, wt->entries, (size_t)wt->count * sizeof(ShSpawnEntry));
+            for (int32_t i = 0; i < b->spawn_cursor && i < wt->count; i++) {
+                b->spawns[wt->order[i]].spawned = true;
+            }
+        }
+        b->spawn_count = wt->count;
+        b->shared_wave = NULL;
+        b->spawns_sorted = false;
+    }
+    if (!ensure_spawn_cap(b, b->spawn_count + 1)) return -1;
     int32_t idx = b->spawn_count++;
     b->spawns[idx] = *entry;
     b->spawns[idx].spawned = false;
@@ -436,11 +801,14 @@ static void deploy_unit(ShBattle *b, ShUnit *u, bool initial) {
 
     const ShUnitStats *s = sh_unit_stats(b, u);
     u->hp = s->max_hp;
-    if (u->skill.enabled) {
-        u->skill.sp = u->skill.init_sp;
-        u->skill.active = false;
-        u->skill.active_left = 0.0;
-        if (initial) u->skill.op_ready_at = b->time + b->cfg.start_op_cooldown;
+    if (u->has_skill && u->ally_idx >= 0 && b->ally_ranges) {
+        ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
+        if (sk->enabled) {
+            sk->sp = sk->init_sp;
+            sk->active = false;
+            sk->active_left = 0.0;
+            if (initial) sk->op_ready_at = b->time + b->cfg.start_op_cooldown;
+        }
     }
     if (u->side == SH_SIDE_ALLY && sh_grid_in_bounds(u->tile_r, u->tile_c)) {
         b->occ[u->tile_r * SH_COLS + u->tile_c] = (int16_t)u->slot;
@@ -453,15 +821,18 @@ static void deploy_unit(ShBattle *b, ShUnit *u, bool initial) {
 static void battle_unblock_enemy(ShBattle *b, ShUnit *e) {
     if (!e || e->blocked_by < 0) return;
     ShUnit *bl = &b->units[e->blocked_by];
-    for (int32_t i = 0; i < bl->blocking_count; i++) {
-        if (bl->blocking[i] == e->slot) {
-            for (int32_t j = i; j < bl->blocking_count - 1; j++) bl->blocking[j] = bl->blocking[j + 1];
-            bl->blocking_count--;
-            bl->block_used -= e->block_weight;
-            if (bl->block_used < 0) bl->block_used = 0;
-            b->block_zone_dirty = true;
-            b->block_gen++;
-            break;
+    if (bl->ally_idx >= 0 && b->ally_ranges) {
+        int16_t *blk = b->ally_ranges[bl->ally_idx].blocking;
+        for (int32_t i = 0; i < bl->blocking_count; i++) {
+            if (blk[i] == e->slot) {
+                for (int32_t j = i; j < bl->blocking_count - 1; j++) blk[j] = blk[j + 1];
+                bl->blocking_count--;
+                bl->block_used = (int16_t)(bl->block_used - e->block_weight);
+                if (bl->block_used < 0) bl->block_used = 0;
+                b->block_zone_dirty = true;
+                b->block_gen++;
+                break;
+            }
         }
     }
     e->blocked_by = -1;
@@ -472,11 +843,16 @@ static void battle_release_all_blocked(ShBattle *b, ShUnit *u) {
         b->block_zone_dirty = true;
         b->block_gen++;
     }
-    while (u->blocking_count > 0) {
-        int32_t eslot = u->blocking[--u->blocking_count];
-        if (eslot >= 0 && eslot < b->unit_count && b->units[eslot].blocked_by == u->slot) {
-            b->units[eslot].blocked_by = -1;
+    if (u->ally_idx >= 0 && b->ally_ranges) {
+        int16_t *blk = b->ally_ranges[u->ally_idx].blocking;
+        while (u->blocking_count > 0) {
+            int32_t eslot = blk[--u->blocking_count];
+            if (eslot >= 0 && eslot < b->unit_count && b->units[eslot].blocked_by == u->slot) {
+                b->units[eslot].blocked_by = -1;
+            }
         }
+    } else {
+        u->blocking_count = 0;
     }
     u->block_used = 0;
 }
@@ -495,6 +871,7 @@ void sh_battle_kill_unit(ShBattle *b, int32_t unit_slot, int32_t killer_slot) {
 
     if (u->side == SH_SIDE_ENEMY) {
         battle_unblock_enemy(b, u);
+        free_route_slot(b, u);
         u->removed = true;
         b->enemies_dirty = true;
         mark_enemy_index_dirty(b);
@@ -517,7 +894,8 @@ void sh_battle_kill_unit(ShBattle *b, int32_t unit_slot, int32_t killer_slot) {
             u->body_r = u->down_at_home ? u->home_r : u->tile_r;
             u->body_c = u->down_at_home ? u->home_c : u->tile_c;
             const ShUnitStats *s = sh_unit_stats_fast(b, u);
-            double rt = u->base.respawn_time * u->persist_redeploy_mul * s->redeploy_mul;
+            const ShUnitBase *ub = sh_unit_base_ro(b, u);
+            double rt = (ub ? ub->respawn_time : 0.0) * u->persist_redeploy_mul * s->redeploy_mul;
             if (rt < 0.0) rt = 0.0;
             u->respawn_at = b->time + rt;
             bool had_buffs = (u->buff_count > 0);
@@ -527,7 +905,7 @@ void sh_battle_kill_unit(ShBattle *b, int32_t unit_slot, int32_t killer_slot) {
                     if (b->buff_pool[u->buff_ids[i]].persist) u->buff_ids[w++] = u->buff_ids[i];
                 }
             }
-            u->buff_count = w;
+            u->buff_count = (int16_t)w;
             if (had_buffs && w == 0 && b->active_buff_units > 0) b->active_buff_units--;
             u->dirty = true;
         } else {
@@ -539,6 +917,7 @@ void sh_battle_kill_unit(ShBattle *b, int32_t unit_slot, int32_t killer_slot) {
 static void record_leak(ShBattle *b, ShUnit *e) {
     if (!e || !e->alive) return;
     battle_unblock_enemy(b, e);
+    free_route_slot(b, e);
     e->alive = false;
     e->deployed = false;
     e->removed = true;
@@ -557,6 +936,9 @@ static void record_leak(ShBattle *b, ShUnit *e) {
 
 void sh_battle_start(ShBattle *b) {
     if (!b || b->started) return;
+    if (!b->shared_grid && !b->owned_grid) {
+        if (!sh_battle_grid_mut(b)) return;
+    }
     b->started = true;
 
     int32_t seq0 = b->deploy_seq;
@@ -664,54 +1046,82 @@ static void build_spawn_schedule(ShBattle *b) {
 
 static void process_spawns(ShBattle *b) {
     if (b->pending_spawns <= 0) return;
-    if (!b->spawns_sorted) build_spawn_schedule(b);
     double tlim = b->time + 1e-9;
-    /* O(1) early exit on 95%+ of ticks without touching 1.6KB ShSpawnEntry structs! */
-    if (b->spawn_times[b->spawn_cursor] > tlim) return;
 
-    int32_t rem_end = b->spawn_cursor + b->pending_spawns;
-    while (b->spawn_cursor < rem_end && b->spawn_times[b->spawn_cursor] <= tlim) {
-        int32_t sidx = b->spawn_order[b->spawn_cursor++];
-        ShSpawnEntry *sp = &b->spawns[sidx];
-        if (sp->spawned) continue;
-        sp->spawned = true;
+    const double *times;
+    const int32_t *order;
+    int32_t rem_end;
+    const ShWaveTemplate *wt = b->shared_wave;
+    if (wt) {
+        times = wt->times;
+        order = wt->order;
+        rem_end = wt->count;
+    } else {
+        if (!b->spawns_sorted) build_spawn_schedule(b);
+        times = b->spawn_times;
+        order = b->spawn_order;
+        rem_end = b->spawn_cursor + b->pending_spawns;
+    }
+
+    /* O(1) early exit on 95%+ of ticks without touching ShSpawnEntry structs! */
+    if (b->spawn_cursor >= rem_end || times[b->spawn_cursor] > tlim) return;
+
+    while (b->spawn_cursor < rem_end && times[b->spawn_cursor] <= tlim) {
+        int32_t sidx = order[b->spawn_cursor++];
+        const ShSpawnEntry *sp;
+        if (wt) {
+            sp = &wt->entries[sidx];
+        } else {
+            ShSpawnEntry *msp = &b->spawns[sidx];
+            if (msp->spawned) continue;
+            msp->spawned = true;
+            sp = msp;
+        }
         b->pending_spawns--;
-        if (b->enemy_count >= SH_MAX_ENEMIES || !ensure_unit_cap(b, b->unit_count + 1) || !ensure_route_cap(b, b->route_count + 1)) continue;
+        if (b->enemy_count >= SH_MAX_ENEMIES || !ensure_unit_cap(b, b->unit_count + 1)) continue;
+        int32_t ridx = alloc_route_slot(b);
+        if (ridx < 0) continue;
 
         int32_t slot = b->unit_count++;
-        int32_t ridx = b->route_count++;
         ShUnit *e = &b->units[slot];
         sh_unit_init_defaults(e);
         e->id = ++b->next_unit_id;
-        e->slot = slot;
-        e->route_idx = ridx;
+        e->slot = (int16_t)slot;
+        e->route_idx = (int16_t)ridx;
+        e->spawn_idx = (int16_t)sidx;
         e->side = SH_SIDE_ENEMY;
         e->kind = SH_KIND_ENEMY;
-        e->player_idx = sp->player_idx;
+        e->player_idx = (int16_t)sp->player_idx;
         e->def_id = sp->def_id;
         e->motion = sp->motion;
         e->is_boss = sp->is_boss;
         e->in_total = sp->precounted;
-        e->block_weight = sp->block_weight > 0 ? sp->block_weight : 1;
-        e->lpr = sp->lpr > 0 ? sp->lpr : 1;
+        e->block_weight = (int16_t)(sp->block_weight > 0 ? sp->block_weight : 1);
+        e->lpr = (int16_t)(sp->lpr > 0 ? sp->lpr : 1);
         e->x = sp->x;
         e->y = sp->y;
-        e->tile_r = sh_round_half_even_i32(sp->y);
-        e->tile_c = sh_round_half_even_i32(sp->x);
+        e->tile_r = (int16_t)sh_round_half_even_i32(sp->y);
+        e->tile_c = (int16_t)sh_round_half_even_i32(sp->x);
         e->home_r = e->tile_r;
         e->home_c = e->tile_c;
-        e->base = sp->base;
-        e->profile = sp->profile;
         e->hit_area = sp->hit_area;
-        e->is_ranged_enemy = (e->base.range_radius > 0.0 && !e->base.melee_apply);
-        if (e->base.hp_recovery_per_sec > 0.0) b->active_regen_units++;
+        e->is_ranged_enemy = (sp->base.range_radius > 0.0 && !sp->base.melee_apply);
+        if (sp->base.hp_recovery_per_sec > 0.0) b->active_regen_units++;
 
         ShRoute *rt = &b->routes[ridx];
-        *rt = sp->route;
-        rt->leg_idx = 0;
-        rt->cur_leg_type = rt->leg_count > 0 ? rt->legs[0].type : SH_LEG_MOVE;
         rt->plan_valid = false;
         rt->finished = false;
+        rt->allow_diagonal = sp->route.allow_diagonal;
+        rt->spawn_idx = (int16_t)sidx;
+        rt->leg_count = (int16_t)sp->route.leg_count;
+        rt->leg_idx = 0;
+        rt->pt_count = 0;
+        rt->pt_idx = 0;
+        rt->plan_dest = -1;
+        rt->plan_version = 0u;
+        rt->tail_version = 0u;
+        rt->wait_left = 0.0;
+        rt->cur_leg_type = (sp->route.leg_count > 0) ? sp->route.legs[0].type : SH_LEG_MOVE;
 
         e->alive = true;
         e->deployed = true;
@@ -733,14 +1143,19 @@ static void tick_buffs(ShBattle *b, double dt) {
     if (b->active_buff_units <= 0 && b->active_regen_units <= 0) return;
 
     bool has_pool = (b->active_buff_units > 0 && b->buff_pool_count > 0);
+    bool has_regen = (b->active_regen_units > 0);
+    int32_t rem_buff_units = b->active_buff_units;
+
     for (int32_t pass = 0; pass < 2; pass++) {
         const int16_t *slots = pass == 0 ? b->ally_slots : b->enemy_slots;
         int32_t n = pass == 0 ? b->ally_count : b->enemy_count;
         for (int32_t i = 0; i < n; i++) {
             ShUnit *u = &b->units[slots[i]];
             if (!u->alive || !u->deployed) continue;
+            if (!has_regen && u->buff_count == 0) continue;
 
             if (has_pool && u->buff_count > 0) {
+                rem_buff_units--;
                 for (int32_t j = u->buff_count - 1; j >= 0; j--) {
                     ShBuff *bf = &b->buff_pool[u->buff_ids[j]];
                     if (isfinite(bf->time_left)) {
@@ -767,13 +1182,14 @@ static void tick_buffs(ShBattle *b, double dt) {
                 }
             }
 
-            if (b->active_regen_units > 0 || u->buff_count > 0) {
+            if (has_regen || u->buff_count > 0) {
                 const ShUnitStats *s = sh_unit_stats_fast(b, u);
                 if (s->hp_regen > 0.0 && u->hp < s->max_hp && !(s->flags & SH_FLAG_HEAL_FREE)) {
                     double nh = u->hp + s->hp_regen * dt;
                     u->hp = nh < s->max_hp ? nh : s->max_hp;
                 }
             }
+            if (!has_regen && rem_buff_units <= 0) return;
         }
     }
 }
@@ -790,11 +1206,11 @@ static void compact_enemies(ShBattle *b) {
 }
 
 static inline void index_add_tile(ShTickWorkspace *ws, int32_t k, int16_t slot) {
-    uint16_t cnt = ws->tile_enemy_count[k];
+    uint8_t cnt = ws->tile_enemy_count[k];
     if (cnt == 0) ws->dirty_tiles[ws->dirty_tile_count++] = (uint16_t)k;
     if (cnt < SH_MAX_TILE_ENEMIES) {
         ws->tile_enemies[k][cnt] = slot;
-        ws->tile_enemy_count[k] = (uint16_t)(cnt + 1);
+        ws->tile_enemy_count[k] = (uint8_t)(cnt + 1);
     }
 }
 
@@ -902,10 +1318,10 @@ static bool check_block(ShBattle *b, ShUnit *e) {
         }
         if (best_slot < 0) return false;
         ShUnit *u = &b->units[best_slot];
-        if (u->blocking_count >= SH_MAX_BLOCKING) return false;
-        e->blocked_by = best_slot;
-        u->blocking[u->blocking_count++] = e->slot;
-        u->block_used += w;
+        if (u->blocking_count >= SH_MAX_BLOCKING || u->ally_idx < 0 || !b->ally_ranges) return false;
+        e->blocked_by = (int16_t)best_slot;
+        b->ally_ranges[u->ally_idx].blocking[u->blocking_count++] = (int16_t)e->slot;
+        u->block_used = (int16_t)(u->block_used + w);
         if (u->block_used >= sh_unit_stats_fast(b, u)->block_cnt) b->block_zone_dirty = true;
         e->moving = false;
         return true;
@@ -931,10 +1347,10 @@ static bool check_block(ShBattle *b, ShUnit *e) {
     }
     if (best_slot < 0) return false;
     ShUnit *u = &b->units[best_slot];
-    if (u->blocking_count >= SH_MAX_BLOCKING) return false;
-    e->blocked_by = best_slot;
-    u->blocking[u->blocking_count++] = e->slot;
-    u->block_used += w;
+    if (u->blocking_count >= SH_MAX_BLOCKING || u->ally_idx < 0 || !b->ally_ranges) return false;
+    e->blocked_by = (int16_t)best_slot;
+    b->ally_ranges[u->ally_idx].blocking[u->blocking_count++] = (int16_t)e->slot;
+    u->block_used = (int16_t)(u->block_used + w);
     if (u->block_used >= sh_unit_stats_fast(b, u)->block_cnt) b->block_zone_dirty = true;
     e->moving = false;
     return true;
@@ -943,11 +1359,14 @@ static bool check_block(ShBattle *b, ShUnit *e) {
 static void enforce_block_capacity(ShBattle *b, ShUnit *u) {
     int32_t cap = (u->alive && u->deployed) ? sh_unit_stats_fast(b, u)->block_cnt : 0;
     if (u->block_used <= cap) return;
-    while (u->block_used > cap && u->blocking_count > 0) {
-        int32_t eslot = u->blocking[--u->blocking_count];
-        ShUnit *e = &b->units[eslot];
-        if (e->blocked_by == u->slot) e->blocked_by = -1;
-        u->block_used -= e->block_weight;
+    if (u->ally_idx >= 0 && b->ally_ranges) {
+        int16_t *blk = b->ally_ranges[u->ally_idx].blocking;
+        while (u->block_used > cap && u->blocking_count > 0) {
+            int32_t eslot = blk[--u->blocking_count];
+            ShUnit *e = &b->units[eslot];
+            if (e->blocked_by == u->slot) e->blocked_by = -1;
+            u->block_used = (int16_t)(u->block_used - e->block_weight);
+        }
     }
     if (u->block_used < 0) u->block_used = 0;
     b->block_zone_dirty = true;
@@ -960,8 +1379,52 @@ static inline void clamp_pos(ShBattle *b, ShUnit *e) {
     else if (e->x > b->clamp_x1) e->x = b->clamp_x1;
     if (e->y < b->clamp_y0) e->y = b->clamp_y0;
     else if (e->y > b->clamp_y1) e->y = b->clamp_y1;
-    e->tile_r = sh_round_half_even_i32(e->y);
-    e->tile_c = sh_round_half_even_i32(e->x);
+    e->tile_r = (int16_t)sh_round_half_even_i32(e->y);
+    e->tile_c = (int16_t)sh_round_half_even_i32(e->x);
+}
+
+static const ShFlowField *battle_flow_field_ro(const ShGrid *g, int32_t er, int32_t ec,
+                                               bool allow_diagonal, bool ignore_obstacles) {
+    if (!g || !g->cache_fields || g->cache_count <= 0 || !sh_grid_in_bounds(er, ec)) return NULL;
+    int32_t dest = er * SH_COLS + ec;
+    int32_t key = (dest << 2) | ((allow_diagonal ? 1 : 0) << 1) | (ignore_obstacles ? 1 : 0);
+    for (int32_t i = 0; i < g->cache_count; i++) {
+        if (g->cache_keys[i] == key && g->cache_fields[i].version == g->version) {
+            return &g->cache_fields[i];
+        }
+    }
+    return NULL;
+}
+
+static int32_t battle_waypoints_ro(const ShGrid *g, int32_t sr, int32_t sc, int32_t er, int32_t ec,
+                                   bool allow_diagonal, bool ignore_obstacles,
+                                   int32_t *out_rc, int32_t max_pts, bool *out_cache_hit) {
+    if (out_cache_hit) *out_cache_hit = false;
+    if (!sh_grid_in_bounds(sr, sc) || !sh_grid_in_bounds(er, ec) || max_pts <= 0) return -1;
+    int32_t start = sr * SH_COLS + sc;
+    int32_t goal = er * SH_COLS + ec;
+    if (start == goal) {
+        if (out_cache_hit) *out_cache_hit = true;
+        out_rc[0] = sr; out_rc[1] = sc;
+        return 1;
+    }
+    const ShFlowField *f = battle_flow_field_ro(g, er, ec, allow_diagonal, ignore_obstacles);
+    if (!f) return -1;
+    if (out_cache_hit) *out_cache_hit = true;
+    if (f->dist[start] < 0) return -1;
+    int32_t n = 0;
+    out_rc[n * 2] = sr; out_rc[n * 2 + 1] = sc; n++;
+    int32_t k = start, guard = SH_TILES;
+    while (k != goal && guard-- > 0) {
+        k = f->next[k];
+        if (k < 0) return -1;
+        if (n < max_pts) {
+            out_rc[n * 2] = k / SH_COLS;
+            out_rc[n * 2 + 1] = k % SH_COLS;
+            n++;
+        }
+    }
+    return n;
 }
 
 static void plan_walk_leg(ShBattle *b, ShUnit *e, ShRoute *rt, const ShRouteLeg *leg) {
@@ -971,14 +1434,14 @@ static void plan_walk_leg(ShBattle *b, ShUnit *e, ShRoute *rt, const ShRouteLeg 
     int32_t dest = er * SH_COLS + ec;
 
     rt->plan_version = gro->version;
-    rt->plan_dest = dest;
+    rt->plan_dest = (int16_t)dest;
     rt->plan_valid = true;
     rt->pt_count = 0;
     rt->pt_idx = 0;
 
     int32_t wp[SH_MAX_ROUTE_PTS * 2];
     bool hit = false;
-    int32_t wn = sh_grid_waypoints_ro(gro, sr, sc, er, ec, rt->allow_diagonal, false, wp, SH_MAX_ROUTE_PTS, &hit);
+    int32_t wn = battle_waypoints_ro(gro, sr, sc, er, ec, rt->allow_diagonal, false, wp, SH_MAX_ROUTE_PTS, &hit);
     if (!hit) {
         ShGrid *gm = sh_battle_grid_mut(b);
         wn = sh_grid_waypoints(gm, sr, sc, er, ec, rt->allow_diagonal, false, wp, SH_MAX_ROUTE_PTS);
@@ -986,7 +1449,7 @@ static void plan_walk_leg(ShBattle *b, ShUnit *e, ShRoute *rt, const ShRouteLeg 
     }
     if (wn <= 0) {
         bool hit2 = false;
-        wn = sh_grid_waypoints_ro(gro, sr, sc, er, ec, rt->allow_diagonal, true, wp, SH_MAX_ROUTE_PTS, &hit2);
+        wn = battle_waypoints_ro(gro, sr, sc, er, ec, rt->allow_diagonal, true, wp, SH_MAX_ROUTE_PTS, &hit2);
         if (!hit2) {
             ShGrid *gm = sh_battle_grid_mut(b);
             wn = sh_grid_waypoints(gm, sr, sc, er, ec, rt->allow_diagonal, true, wp, SH_MAX_ROUTE_PTS);
@@ -994,9 +1457,8 @@ static void plan_walk_leg(ShBattle *b, ShUnit *e, ShRoute *rt, const ShRouteLeg 
         }
     }
     if (wn <= 0) {
-        rt->pts_x[0] = (double)ec + leg->reach_offset_x;
-        rt->pts_y[0] = (double)er + leg->reach_offset_y;
-        rt->pts_suffix[0] = 0.0;
+        rt->end_x = (double)ec + leg->reach_offset_x;
+        rt->end_y = (double)er + leg->reach_offset_y;
         rt->pt_count = 1;
         sync_unit_waypoint(e, rt);
         return;
@@ -1005,18 +1467,18 @@ static void plan_walk_leg(ShBattle *b, ShUnit *e, ShRoute *rt, const ShRouteLeg 
     int32_t start_i = 0;
     if (wn >= 2 && sh_grid_straight_clear(gro, e->x, e->y, wp[2], wp[3])) start_i = 1;
     for (int32_t i = start_i; i < wn && rt->pt_count < SH_MAX_ROUTE_PTS; i++) {
-        double px = (double)wp[i * 2 + 1];
-        double py = (double)wp[i * 2];
-        if (i == wn - 1) { px += leg->reach_offset_x; py += leg->reach_offset_y; }
-        rt->pts_x[rt->pt_count] = px;
-        rt->pts_y[rt->pt_count] = py;
-        rt->pt_count++;
+        int32_t pi = rt->pt_count++;
+        rt->pts_c[pi] = (uint8_t)wp[i * 2 + 1];
+        rt->pts_r[pi] = (uint8_t)wp[i * 2];
     }
 
     if (rt->pt_count > 0) {
-        rt->pts_suffix[rt->pt_count - 1] = 0.0;
-        for (int32_t i = rt->pt_count - 2; i >= 0; i--) {
-            rt->pts_suffix[i] = rt->pts_suffix[i + 1] + sh_hypot_fast(rt->pts_x[i + 1] - rt->pts_x[i], rt->pts_y[i + 1] - rt->pts_y[i]);
+        int32_t last = rt->pt_count - 1;
+        rt->end_x = (double)rt->pts_c[last];
+        rt->end_y = (double)rt->pts_r[last];
+        if (start_i + last == wn - 1) {
+            rt->end_x += leg->reach_offset_x;
+            rt->end_y += leg->reach_offset_y;
         }
     }
     sync_unit_waypoint(e, rt);
@@ -1024,6 +1486,8 @@ static void plan_walk_leg(ShBattle *b, ShUnit *e, ShRoute *rt, const ShRouteLeg 
 
 static double route_tail_length(ShBattle *b, ShUnit *e, ShRoute *rt, int32_t idx) {
     if (idx >= rt->leg_count) return 0.0;
+    const ShRouteSpec *rs = battle_route_spec(b, rt->spawn_idx);
+    if (!rs) return 0.0;
     const ShGrid *gro = battle_grid_ro_inline(b);
     if (rt->tail_version != gro->version) {
         rt->leg_tail[rt->leg_count] = 0.0;
@@ -1031,17 +1495,17 @@ static double route_tail_length(ShBattle *b, ShUnit *e, ShRoute *rt, int32_t idx
         int32_t start_r[SH_MAX_ROUTE_LEGS], start_c[SH_MAX_ROUTE_LEGS];
         for (int32_t i = 0; i < rt->leg_count; i++) {
             start_r[i] = pr; start_c[i] = pc;
-            if (rt->legs[i].type == SH_LEG_MOVE || rt->legs[i].type == SH_LEG_APPEAR) {
-                pr = rt->legs[i].r; pc = rt->legs[i].c;
+            if (rs->legs[i].type == SH_LEG_MOVE || rs->legs[i].type == SH_LEG_APPEAR) {
+                pr = rs->legs[i].r; pc = rs->legs[i].c;
             }
         }
         for (int32_t i = rt->leg_count - 1; i >= 0; i--) {
-            const ShRouteLeg *L = &rt->legs[i];
+            const ShRouteLeg *L = &rs->legs[i];
             double len = 0.0;
             if (L->type == SH_LEG_MOVE) {
                 len = sh_hypot_fast((double)(L->r - start_r[i]), (double)(L->c - start_c[i]));
                 if (e->motion != SH_MOTION_FLY && sh_grid_in_bounds(start_r[i], start_c[i]) && sh_grid_in_bounds(L->r, L->c)) {
-                    const ShFlowField *fro = sh_grid_flow_field_ro(gro, L->r, L->c, rt->allow_diagonal, false);
+                    const ShFlowField *fro = battle_flow_field_ro(gro, L->r, L->c, rt->allow_diagonal, false);
                     double fl;
                     if (fro) {
                         fl = sh_grid_field_length_ro(fro, start_r[i] * SH_COLS + start_c[i]);
@@ -1067,10 +1531,22 @@ static inline double enemy_remaining_distance(ShBattle *b, ShUnit *e) {
     if (e->route_idx < 0 || !b->routes) return 0.0;
     ShRoute *rt = &b->routes[e->route_idx];
     if (rt->finished || rt->leg_idx >= rt->leg_count) return 0.0;
+    const ShRouteSpec *rs = battle_route_spec(b, rt->spawn_idx);
+    if (!rs) return 0.0;
     double d = (rt->leg_idx + 1 < rt->leg_count) ? route_tail_length(b, e, rt, rt->leg_idx + 1) : 0.0;
-    const ShRouteLeg *leg = &rt->legs[rt->leg_idx];
+    const ShRouteLeg *leg = &rs->legs[rt->leg_idx];
     if (leg->type == SH_LEG_MOVE && rt->plan_valid && rt->pt_idx < rt->pt_count) {
-        d += sh_hypot_fast(rt->pts_x[rt->pt_idx] - e->x, rt->pts_y[rt->pt_idx] - e->y) + rt->pts_suffix[rt->pt_idx];
+        double tx, ty;
+        route_pt_xy(rt, rt->pt_idx, &tx, &ty);
+        /* Exact reverse-order suffix sum: bit-identical to precomputed pts_suffix[rt->pt_idx] */
+        double suf = 0.0;
+        double nx = rt->end_x, ny = rt->end_y;
+        for (int32_t i = rt->pt_count - 2; i >= rt->pt_idx; i--) {
+            double cx = (double)rt->pts_c[i], cy = (double)rt->pts_r[i];
+            suf += sh_hypot_fast(nx - cx, ny - cy);
+            nx = cx; ny = cy;
+        }
+        d += sh_hypot_fast(tx - e->x, ty - e->y) + suf;
     } else if (leg->type == SH_LEG_MOVE) {
         d += sh_hypot_fast((double)leg->c + leg->reach_offset_x - e->x, (double)leg->r + leg->reach_offset_y - e->y);
     }
@@ -1104,12 +1580,16 @@ static void advance_route(ShBattle *b, ShUnit *e, const ShUnitStats *es, double 
     if (step_left <= 0.0) return;
 
     uint32_t gver = battle_grid_ro_inline(b)->version;
+    const ShRouteSpec *rs = battle_route_spec(b, rt->spawn_idx);
+    if (!rs) { record_leak(b, e); return; }
+    const ShRouteLeg *legs = rs->legs;
 
     /* Ultra-hot path: ground enemy walking along already-planned straight/diagonal segment */
     if (e->motion != SH_MOTION_FLY && rt->cur_leg_type == SH_LEG_MOVE &&
         rt->plan_valid && rt->plan_version == gver && rt->pt_idx < rt->pt_count) {
         while (rt->pt_idx < rt->pt_count && step_left > 1e-9) {
-            double tx = rt->pts_x[rt->pt_idx], ty = rt->pts_y[rt->pt_idx];
+            double tx, ty;
+            route_pt_xy(rt, rt->pt_idx, &tx, &ty);
             double dx = tx - e->x, dy = ty - e->y;
             if (dy == 0.0) {
                 double d = fabs(dx);
@@ -1133,7 +1613,7 @@ static void advance_route(ShBattle *b, ShUnit *e, const ShUnitStats *es, double 
         rt->leg_idx++;
         rt->plan_valid = false;
         e->fast_walk_ready = false;
-        if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = rt->legs[rt->leg_idx].type;
+        if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = legs[rt->leg_idx].type;
         if (rt->leg_idx >= rt->leg_count) {
             rt->finished = true;
             record_leak(b, e);
@@ -1143,7 +1623,7 @@ static void advance_route(ShBattle *b, ShUnit *e, const ShUnitStats *es, double 
     }
 
     for (int32_t guard = 0; guard < 16 && e->alive && rt->leg_idx < rt->leg_count; guard++) {
-        const ShRouteLeg *leg = &rt->legs[rt->leg_idx];
+        const ShRouteLeg *leg = &legs[rt->leg_idx];
         rt->cur_leg_type = leg->type;
         if (leg->type == SH_LEG_WAIT) {
             e->fast_walk_ready = false;
@@ -1151,7 +1631,7 @@ static void advance_route(ShBattle *b, ShUnit *e, const ShUnitStats *es, double 
             rt->wait_left -= dt;
             if (rt->wait_left <= 1e-9) {
                 rt->wait_left = 0.0; rt->leg_idx++; rt->plan_valid = false;
-                if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = rt->legs[rt->leg_idx].type;
+                if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = legs[rt->leg_idx].type;
             }
             return;
         }
@@ -1162,7 +1642,7 @@ static void advance_route(ShBattle *b, ShUnit *e, const ShUnitStats *es, double 
             battle_unblock_enemy(b, e);
             mark_enemy_index_dirty(b);
             rt->leg_idx++; rt->plan_valid = false;
-            if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = rt->legs[rt->leg_idx].type;
+            if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = legs[rt->leg_idx].type;
             continue;
         }
         if (leg->type == SH_LEG_APPEAR) {
@@ -1172,7 +1652,7 @@ static void advance_route(ShBattle *b, ShUnit *e, const ShUnitStats *es, double 
             e->x = (double)leg->c; e->y = (double)leg->r;
             mark_enemy_index_dirty(b);
             rt->leg_idx++; rt->plan_valid = false;
-            if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = rt->legs[rt->leg_idx].type;
+            if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = legs[rt->leg_idx].type;
             continue;
         }
 
@@ -1188,7 +1668,7 @@ static void advance_route(ShBattle *b, ShUnit *e, const ShUnitStats *es, double 
                 mark_enemy_index_dirty(b);
                 step_left -= d;
                 rt->leg_idx++; rt->plan_valid = false;
-                if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = rt->legs[rt->leg_idx].type;
+                if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = legs[rt->leg_idx].type;
                 if (post_move_check_block(b, e, eflags)) return;
                 if (step_left <= 1e-9) break;
             } else {
@@ -1208,7 +1688,8 @@ static void advance_route(ShBattle *b, ShUnit *e, const ShUnitStats *es, double 
                 plan_walk_leg(b, e, rt, leg);
             }
             while (rt->pt_idx < rt->pt_count && step_left > 1e-9) {
-                double tx = rt->pts_x[rt->pt_idx], ty = rt->pts_y[rt->pt_idx];
+                double tx, ty;
+                route_pt_xy(rt, rt->pt_idx, &tx, &ty);
                 double dx = tx - e->x, dy = ty - e->y;
                 if (dy == 0.0) {
                     double d = fabs(dx);
@@ -1231,7 +1712,7 @@ static void advance_route(ShBattle *b, ShUnit *e, const ShUnitStats *es, double 
             if (rt->pt_idx >= rt->pt_count) {
                 rt->leg_idx++; rt->plan_valid = false;
                 e->fast_walk_ready = false;
-                if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = rt->legs[rt->leg_idx].type;
+                if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = legs[rt->leg_idx].type;
             }
             if (step_left <= 1e-9) break;
         }
@@ -1261,8 +1742,9 @@ static inline bool can_target_ally(const ShBattle *b, ShUnit *e, ShUnit *a, bool
     if (!a->alive || !a->deployed || a->hidden || a->kind == SH_KIND_DEVICE) return false;
     const ShUnitStats *as = sh_unit_stats_fast(b, a);
     if (as->flags & (SH_FLAG_UNTARGETABLE | SH_FLAG_SLEEP)) return false;
-    if (ranged && (as->flags & (SH_FLAG_STEALTH | SH_FLAG_CAMOU)) && (e->blocked_by != a->slot || e->profile.block_free)) {
-        return false;
+    if (ranged && (as->flags & (SH_FLAG_STEALTH | SH_FLAG_CAMOU))) {
+        const ShAttackProfile *ep = sh_unit_profile_ro(b, e);
+        if (e->blocked_by != a->slot || (ep && ep->block_free)) return false;
     }
     if ((as->flags & SH_FLAG_LIFTOFF) && !sh_unit_is_flying_fast(b, e)) return false;
     return true;
@@ -1373,39 +1855,41 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
     if (unbalanced) e->swing_active = false;
 
     bool winding = false;
+    const ShAttackProfile *ep = sh_unit_profile_ro(b, e);
+    const ShUnitBase *eb = sh_unit_base_ro(b, e);
     if (!unbalanced && e->swing_active) {
         winding = true;
         if (b->time + 1e-9 >= e->swing_strike_at) {
             e->swing_active = false;
             winding = false;
-            double dmg_amt = es->atk * es->atk_scale_mul * e->profile.dmg_mul;
-            ShDmgType dt_type = (ShDmgType)e->profile.dmg_type;
+            double dmg_amt = es->atk * es->atk_scale_mul * ep->dmg_mul;
+            ShDmgType dt_type = (ShDmgType)ep->dmg_type;
             for (int32_t i = 0; i < e->swing_target_count; i++) {
                 int32_t aslot = e->swing_targets[i];
                 if (aslot < 0 || aslot >= b->unit_count) continue;
                 ShUnit *a = &b->units[aslot];
                 if (!a->alive || !a->deployed) continue;
-                if (e->swing_ranged && e->profile.projectile_speed > 0.0) {
-                    spawn_projectile(b, e->slot, aslot, e->profile.projectile_speed, dt_type, dmg_amt, 1.0,
-                                     e->profile.def_ignore_flat, e->profile.def_ignore_pct,
-                                     e->profile.res_ignore_flat, e->profile.res_ignore_pct, 0.0, 1.0, -1, 0.0);
+                if (e->swing_ranged && ep->projectile_speed > 0.0) {
+                    spawn_projectile(b, e->slot, aslot, ep->projectile_speed, dt_type, dmg_amt, 1.0,
+                                     ep->def_ignore_flat, ep->def_ignore_pct,
+                                     ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
                 } else {
                     resolve_hit(b, e->slot, aslot, a->x, a->y, dt_type, dmg_amt, 1.0,
-                                e->profile.def_ignore_flat, e->profile.def_ignore_pct,
-                                e->profile.res_ignore_flat, e->profile.res_ignore_pct, 0.0, 1.0, -1, 0.0);
+                                ep->def_ignore_flat, ep->def_ignore_pct,
+                                ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
                 }
             }
             e->last_attack_at = b->time;
             e->stat_attacks++;
         }
     } else if (!unbalanced && (e->blocked_by >= 0 || e->is_ranged_enemy) &&
-               e->atk_cd <= 0.0 && es->atk > 0.0 && !e->profile.no_attack && !(eflags & SH_FLAG_DISARM)) {
+               e->atk_cd <= 0.0 && es->atk > 0.0 && ep && !ep->no_attack && !(eflags & SH_FLAG_DISARM)) {
         bool ranged_enemy = e->is_ranged_enemy;
         if (!(e->blocked_by >= 0 && (eflags & SH_FLAG_TREMBLE))) {
             int32_t cands[SH_MAX_ALLIES];
             int32_t cn = 0;
             if (ranged_enemy) {
-                double reach = e->base.range_radius + SH_ALLY_COLLIDER_RADIUS;
+                double reach = (eb ? eb->range_radius : 0.0) + SH_ALLY_COLLIDER_RADIUS;
                 for (int32_t i = 0; i < b->ally_count; i++) {
                     int32_t aslot = b->ally_slots[i];
                     ShUnit *a = &b->units[aslot];
@@ -1423,13 +1907,13 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
                     if (--pb->stacks <= 0) sh_unit_remove_buff_idx(b, e, pidx);
                     else e->dirty = true;
                     e->atk_cd = es->interval;
-                    if (ranged_enemy && !e->profile.no_stop_move) {
+                    if (ranged_enemy && !ep->no_stop_move) {
                         e->atk_stand_until = b->time + SH_ATTACK_PAUSE;
                         if (e->atk_stand_until > e->move_hold_until) e->move_hold_until = e->atk_stand_until;
                     }
                 } else {
                     if (cn > 1) {
-                        int32_t bl_slot = e->profile.block_free ? -1 : e->blocked_by;
+                        int32_t bl_slot = ep->block_free ? -1 : e->blocked_by;
                         for (int32_t i = 1; i < cn; i++) {
                             int32_t key = cands[i];
                             int32_t j = i - 1;
@@ -1443,12 +1927,12 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
                             cands[j + 1] = key;
                         }
                     }
-                    int32_t max_t = e->profile.max_targets > 0 ? e->profile.max_targets : 1;
+                    int32_t max_t = ep->max_targets > 0 ? ep->max_targets : 1;
                     if (max_t > cn) max_t = cn;
                     if (max_t > SH_MAX_BLOCKING) max_t = SH_MAX_BLOCKING;
-                    double windup = e->base.attack_windup > 0.0 ? e->base.attack_windup : 0.0;
-                    double stand = e->base.attack_clip > 0.0 ? e->base.attack_clip : SH_ATTACK_PAUSE;
-                    if (ranged_enemy && !e->profile.no_stop_move && b->time + stand > e->atk_stand_until) {
+                    double windup = (eb && eb->attack_windup > 0.0) ? eb->attack_windup : 0.0;
+                    double stand = (eb && eb->attack_clip > 0.0) ? eb->attack_clip : SH_ATTACK_PAUSE;
+                    if (ranged_enemy && !ep->no_stop_move && b->time + stand > e->atk_stand_until) {
                         e->atk_stand_until = b->time + stand;
                         if (e->atk_stand_until > e->move_hold_until) e->move_hold_until = e->atk_stand_until;
                     }
@@ -1456,23 +1940,23 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
                     if (windup > 1e-9) {
                         e->swing_active = true;
                         e->swing_strike_at = b->time + windup;
-                        e->swing_target_count = max_t;
+                        e->swing_target_count = (int16_t)max_t;
                         e->swing_ranged = ranged_enemy;
-                        for (int32_t i = 0; i < max_t; i++) e->swing_targets[i] = cands[i];
+                        for (int32_t i = 0; i < max_t; i++) e->swing_targets[i] = (int16_t)cands[i];
                         winding = true;
                     } else {
-                        double dmg_amt = es->atk * es->atk_scale_mul * e->profile.dmg_mul;
-                        ShDmgType dt_type = (ShDmgType)e->profile.dmg_type;
+                        double dmg_amt = es->atk * es->atk_scale_mul * ep->dmg_mul;
+                        ShDmgType dt_type = (ShDmgType)ep->dmg_type;
                         for (int32_t i = 0; i < max_t; i++) {
                             ShUnit *a = &b->units[cands[i]];
-                            if (ranged_enemy && e->profile.projectile_speed > 0.0) {
-                                spawn_projectile(b, e->slot, a->slot, e->profile.projectile_speed, dt_type, dmg_amt, 1.0,
-                                                 e->profile.def_ignore_flat, e->profile.def_ignore_pct,
-                                                 e->profile.res_ignore_flat, e->profile.res_ignore_pct, 0.0, 1.0, -1, 0.0);
+                            if (ranged_enemy && ep->projectile_speed > 0.0) {
+                                spawn_projectile(b, e->slot, a->slot, ep->projectile_speed, dt_type, dmg_amt, 1.0,
+                                                 ep->def_ignore_flat, ep->def_ignore_pct,
+                                                 ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
                             } else {
                                 resolve_hit(b, e->slot, a->slot, a->x, a->y, dt_type, dmg_amt, 1.0,
-                                            e->profile.def_ignore_flat, e->profile.def_ignore_pct,
-                                            e->profile.res_ignore_flat, e->profile.res_ignore_pct, 0.0, 1.0, -1, 0.0);
+                                            ep->def_ignore_flat, ep->def_ignore_pct,
+                                            ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
                             }
                         }
                         e->last_attack_at = b->time;
@@ -1495,14 +1979,17 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
     advance_route(b, e, es, dt);
 }
 
-static inline ShAttackProfile effective_profile(const ShUnit *u) {
-    ShAttackProfile p = u->profile;
-    if (!u->skill.enabled || !u->skill.active) return p;
-    if (u->skill.dmg_mul_override > 0.0) p.dmg_mul *= u->skill.dmg_mul_override;
-    if (u->skill.dmg_type_override >= 0) p.dmg_type = (uint8_t)u->skill.dmg_type_override;
-    if (u->skill.max_targets_override > 0) p.max_targets = u->skill.max_targets_override;
-    if (u->skill.has_can_hit_fly_override) p.can_hit_fly = u->skill.can_hit_fly_override;
-    return p;
+static inline const ShAttackProfile *effective_profile_ptr(const ShBattle *b, const ShUnit *u, ShAttackProfile *buf) {
+    const ShAttackProfile *up = sh_unit_profile_ro(b, u);
+    if (!u->has_skill || u->ally_idx < 0 || !b->ally_ranges) return up;
+    const ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
+    if (!sk->enabled || !sk->active) return up;
+    *buf = *up;
+    if (sk->dmg_mul_override > 0.0) buf->dmg_mul *= sk->dmg_mul_override;
+    if (sk->dmg_type_override >= 0) buf->dmg_type = (uint8_t)sk->dmg_type_override;
+    if (sk->max_targets_override > 0) buf->max_targets = sk->max_targets_override;
+    if (sk->has_can_hit_fly_override) buf->can_hit_fly = sk->can_hit_fly_override;
+    return buf;
 }
 
 typedef struct TargetKey {
@@ -1519,13 +2006,13 @@ static double compute_priority_key(const ShBattle *b, ShUnit *attacker, ShUnit *
         case SH_PRIO_FLY:             return sh_unit_is_flying_fast(b, e) ? 0.0 : 1.0;
         case SH_PRIO_LOW_DEF:         return sh_unit_stats_fast(b, e)->def;
         case SH_PRIO_HIGH_DEF:        return -sh_unit_stats_fast(b, e)->def;
-        case SH_PRIO_RANGED:          return (e->base.range_radius > 0.0 && !e->base.melee_apply) ? 0.0 : 1.0;
+        case SH_PRIO_RANGED:          return e->is_ranged_enemy ? 0.0 : 1.0;
         case SH_PRIO_LOWEST_HP:       return e->hp;
         case SH_PRIO_HIGHEST_HP:      return -e->hp;
         case SH_PRIO_LOWEST_HP_RATIO: { double mh = sh_unit_stats_fast(b, e)->max_hp; return mh > 0.0 ? (e->hp / mh) : 0.0; }
         case SH_PRIO_HIGHEST_ATK:     return -sh_unit_stats_fast(b, e)->atk;
         case SH_PRIO_BOSS:            return e->is_boss ? 0.0 : 1.0;
-        case SH_PRIO_ELITE:           return (e->is_boss || e->base.rank != SH_RANK_NORMAL) ? 0.0 : 1.0;
+        case SH_PRIO_ELITE:           { const ShUnitBase *eb = sh_unit_base_ro(b, e); return (e->is_boss || (eb && eb->rank != SH_RANK_NORMAL)) ? 0.0 : 1.0; }
         case SH_PRIO_NOT_BURST:       return (sh_unit_stats_fast(b, e)->flags & SH_FLAG_BURST_LOCK) ? 1.0 : 0.0;
         case SH_PRIO_GROUND:          return sh_unit_is_flying_fast(b, e) ? 1.0 : 0.0;
         case SH_PRIO_HEAVIEST:        return -sh_unit_stats_fast(b, e)->mass_level;
@@ -1547,7 +2034,7 @@ static int32_t acquire_targets(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, cons
             ShUnit *a = &b->units[aslot];
             if (!a->alive || !a->deployed || a->hidden || a->kind == SH_KIND_DEVICE) continue;
             int32_t ak = a->tile_r * SH_COLS + a->tile_c;
-            if (ak < 0 || ak >= SH_TILES || !ar->range_key_bitmap[ak]) continue;
+            if (ak < 0 || ak >= SH_TILES || !(ar->range_key_bits[ak >> 6] & (UINT64_C(1) << (ak & 63)))) continue;
             const ShUnitStats *as = sh_unit_stats_fast(b, a);
             if ((as->flags & SH_FLAG_HEAL_FREE) || ((as->flags & SH_FLAG_NO_HEAL) && aslot != u->slot)) continue;
             if (a->hp >= as->max_hp - 1e-9) continue;
@@ -1585,12 +2072,15 @@ static int32_t acquire_targets(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, cons
     int32_t *cands = ws->scratch_cands;
     int32_t cn = 0;
 
-    for (int32_t i = 0; i < u->blocking_count; i++) {
-        int32_t eslot = u->blocking[i];
-        ShUnit *e = &b->units[eslot];
-        if (e->blocked_by == u->slot && can_target_enemy(b, u, e, prof)) {
-            ws->unit_seen_stamp[eslot] = stamp;
-            cands[cn++] = eslot;
+    if (ar && u->blocking_count > 0) {
+        const int16_t *blk = ar->blocking;
+        for (int32_t i = 0; i < u->blocking_count; i++) {
+            int32_t eslot = blk[i];
+            ShUnit *e = &b->units[eslot];
+            if (e->blocked_by == u->slot && can_target_enemy(b, u, e, prof)) {
+                ws->unit_seen_stamp[eslot] = stamp;
+                cands[cn++] = eslot;
+            }
         }
     }
 
@@ -1600,11 +2090,15 @@ static int32_t acquire_targets(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, cons
         if (b->enemy_index_dirty || ws->owner != b || ws->owner_gen != b->ws_gen) {
             build_enemy_index(b, ws);
         }
-        for (int32_t i = 0; i < ar->range_key_count; i++) {
-            int32_t k = ar->range_keys[i];
-            uint16_t cnt = ws->tile_enemy_count[k];
-            for (uint16_t j = 0; j < cnt; j++) {
-                int32_t eslot = ws->tile_enemies[k][j];
+        const uint16_t *rkeys = ar->range_keys;
+        int32_t rkn = ar->range_key_count;
+        for (int32_t i = 0; i < rkn; i++) {
+            int32_t k = rkeys[i];
+            uint8_t cnt = ws->tile_enemy_count[k];
+            if (cnt == 0) continue;
+            const int16_t *te = ws->tile_enemies[k];
+            for (uint8_t j = 0; j < cnt; j++) {
+                int32_t eslot = te[j];
                 if (ws->unit_seen_stamp[eslot] == stamp) continue;
                 ws->unit_seen_stamp[eslot] = stamp;
                 ShUnit *e = &b->units[eslot];
@@ -1719,7 +2213,8 @@ static int32_t acquire_targets(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, cons
 }
 
 static void tick_skill(ShBattle *b, ShUnit *u, double dt) {
-    ShSkill *sk = &u->skill;
+    if (!u->has_skill || u->ally_idx < 0 || !b->ally_ranges) return;
+    ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
     if (!sk->enabled) return;
     const ShUnitStats *us = sh_unit_stats_fast(b, u);
     if (sk->active) {
@@ -1744,7 +2239,8 @@ static void tick_skill(ShBattle *b, ShUnit *u, double dt) {
 }
 
 static bool try_cast_skill(ShBattle *b, ShUnit *u) {
-    ShSkill *sk = &u->skill;
+    if (!u->has_skill || u->ally_idx < 0 || !b->ally_ranges) return false;
+    ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
     if (!sk->enabled || sk->active) return false;
     const ShUnitStats *us = sh_unit_stats_fast(b, u);
     if (us->flags & SH_FLAG_STUN) return false;
@@ -1788,9 +2284,15 @@ static void note_attack_commit(ShBattle *b, ShTickWorkspace *ws, double dt) {
         if (u->atk_cd <= 0.0 && !u->had_target) continue;
         const ShUnitStats *us = sh_unit_stats_fast(b, u);
         if (us->flags & (SH_FLAG_STUN | SH_FLAG_DISARM)) continue;
-        ShAttackProfile prof = effective_profile(u);
-        if (prof.no_attack || prof.is_heal || prof.dmg_type == SH_DMG_HEAL || prof.all_in_range || prof.range_aoe) continue;
-        u->commit_target_count = acquire_targets(b, ws, u, &prof, u->commit_targets, SH_MAX_BLOCKING);
+        ShAttackProfile prof_buf;
+        const ShAttackProfile *prof = effective_profile_ptr(b, u, &prof_buf);
+        if (prof->no_attack || prof->is_heal || prof->dmg_type == SH_DMG_HEAL || prof->all_in_range || prof->range_aoe) continue;
+        int32_t tn = acquire_targets(b, ws, u, prof, ws->scratch_targets, SH_MAX_BLOCKING);
+        u->commit_target_count = (int16_t)tn;
+        if (tn > 0 && u->ally_idx >= 0 && b->ally_ranges) {
+            int16_t *ct = b->ally_ranges[u->ally_idx].commit_targets;
+            for (int32_t k = 0; k < tn; k++) ct[k] = (int16_t)ws->scratch_targets[k];
+        }
     }
 }
 
@@ -1804,69 +2306,76 @@ static void update_ally(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, double dt) 
         us = sh_unit_stats_fast(b, u);
     }
     if (!u->alive || !u->deployed || u->hidden || (us->flags & SH_FLAG_STUN)) return;
+    if (u->atk_cd > 0.0) return;
+
     if (u->ally_idx >= 0 && b->ally_ranges) {
         ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
         if (ar->cached_range_extend != us->range_extend || ar->cached_base_extend != us->base_range_extend) {
             sh_unit_refresh_range(b, u);
         }
     }
-    if (u->atk_cd > 0.0) return;
 
-    ShAttackProfile prof = effective_profile(u);
-    if (prof.no_attack || (prof.no_attack_unless_skill && !u->skill.active) || (us->flags & SH_FLAG_DISARM)) return;
+    ShAttackProfile prof_buf;
+    const ShAttackProfile *prof = effective_profile_ptr(b, u, &prof_buf);
+    bool sk_active = (u->has_skill && u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].skill.active);
+    if (prof->no_attack || (prof->no_attack_unless_skill && !sk_active) || (us->flags & SH_FLAG_DISARM)) return;
 
     int32_t *targets = ws->scratch_targets;
-    int32_t tn = acquire_targets(b, ws, u, &prof, targets, SH_MAX_ENEMIES);
-    if (tn == 0 && u->commit_target_count > 0) {
+    int32_t tn = acquire_targets(b, ws, u, prof, targets, SH_MAX_ENEMIES);
+    if (tn == 0 && u->commit_target_count > 0 && u->ally_idx >= 0 && b->ally_ranges) {
+        const int16_t *ct = b->ally_ranges[u->ally_idx].commit_targets;
         for (int32_t i = 0; i < u->commit_target_count; i++) {
-            ShUnit *e = &b->units[u->commit_targets[i]];
-            if (can_target_enemy(b, u, e, &prof)) targets[tn++] = e->slot;
+            ShUnit *e = &b->units[ct[i]];
+            if (can_target_enemy(b, u, e, prof)) targets[tn++] = e->slot;
         }
     }
     if (tn == 0) { u->had_target = false; return; }
     u->had_target = true;
 
-    if (try_cast_skill(b, u)) {
+    if (u->has_skill && try_cast_skill(b, u)) {
         us = sh_unit_stats_fast(b, u);
         if (u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].cached_range_extend != us->range_extend) {
             sh_unit_refresh_range(b, u);
         }
-        prof = effective_profile(u);
-        if (prof.no_attack || !u->alive) return;
-        tn = acquire_targets(b, ws, u, &prof, targets, SH_MAX_ENEMIES);
+        prof = effective_profile_ptr(b, u, &prof_buf);
+        if (prof->no_attack || !u->alive) return;
+        tn = acquire_targets(b, ws, u, prof, targets, SH_MAX_ENEMIES);
         if (tn == 0) return;
     }
 
-    double amt = us->atk * us->atk_scale_mul * prof.dmg_mul;
-    ShDmgType dtype = prof.is_heal ? SH_DMG_HEAL : (ShDmgType)prof.dmg_type;
-    int32_t hits = prof.multi_hit > 0 ? prof.multi_hit : 1;
-    double elem_amt = (prof.elem_id >= 0 && prof.elem_ratio > 0.0) ? (amt * prof.elem_ratio) : 0.0;
+    double amt = us->atk * us->atk_scale_mul * prof->dmg_mul;
+    ShDmgType dtype = prof->is_heal ? SH_DMG_HEAL : (ShDmgType)prof->dmg_type;
+    int32_t hits = prof->multi_hit > 0 ? prof->multi_hit : 1;
+    double elem_amt = (prof->elem_id >= 0 && prof->elem_ratio > 0.0) ? (amt * prof->elem_ratio) : 0.0;
 
     for (int32_t i = 0; i < tn; i++) {
         int32_t tslot = targets[i];
         ShUnit *tgt = &b->units[tslot];
         for (int32_t h = 0; h < hits; h++) {
-            if (prof.ranged && prof.projectile_speed > 0.0 && dtype != SH_DMG_HEAL) {
-                spawn_projectile(b, u->slot, tslot, prof.projectile_speed, dtype, amt, 1.0,
-                                 prof.def_ignore_flat, prof.def_ignore_pct,
-                                 prof.res_ignore_flat, prof.res_ignore_pct,
-                                 prof.splash_radius, prof.splash_mul, prof.elem_id, elem_amt);
+            if (prof->ranged && prof->projectile_speed > 0.0 && dtype != SH_DMG_HEAL) {
+                spawn_projectile(b, u->slot, tslot, prof->projectile_speed, dtype, amt, 1.0,
+                                 prof->def_ignore_flat, prof->def_ignore_pct,
+                                 prof->res_ignore_flat, prof->res_ignore_pct,
+                                 prof->splash_radius, prof->splash_mul, prof->elem_id, elem_amt);
             } else {
                 resolve_hit(b, u->slot, tslot, tgt->x, tgt->y, dtype, amt, 1.0,
-                            prof.def_ignore_flat, prof.def_ignore_pct,
-                            prof.res_ignore_flat, prof.res_ignore_pct,
-                            prof.splash_radius, prof.splash_mul, prof.elem_id, elem_amt);
+                            prof->def_ignore_flat, prof->def_ignore_pct,
+                            prof->res_ignore_flat, prof->res_ignore_pct,
+                            prof->splash_radius, prof->splash_mul, prof->elem_id, elem_amt);
             }
         }
     }
 
     u->last_attack_at = b->time;
     u->stat_attacks++;
-    if (u->skill.enabled && u->skill.sp_type == 1 && !u->skill.active && !(us->flags & SH_FLAG_NO_SP)) {
-        double cost = u->skill.sp_cost + us->sp_cost_flat;
-        if (cost < 1.0) cost = 1.0;
-        u->skill.sp += 1.0;
-        if (u->skill.sp > cost) u->skill.sp = cost;
+    if (u->has_skill && u->ally_idx >= 0 && b->ally_ranges) {
+        ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
+        if (sk->enabled && sk->sp_type == 1 && !sk->active && !(us->flags & SH_FLAG_NO_SP)) {
+            double cost = sk->sp_cost + us->sp_cost_flat;
+            if (cost < 1.0) cost = 1.0;
+            sk->sp += 1.0;
+            if (sk->sp > cost) sk->sp = cost;
+        }
     }
 
     double iv = sh_unit_stats_fast(b, u)->interval;
@@ -1921,7 +2430,8 @@ static void check_redeploys(ShBattle *b) {
         if (b->time + 1e-9 < u->respawn_at) continue;
         if (u->player_idx < 0 || u->player_idx >= b->player_count) continue;
         ShPlayerState *ps = &b->players[u->player_idx];
-        double cost = u->base.cost * sh_unit_stats_fast(b, u)->cost_mul;
+        const ShUnitBase *ub = sh_unit_base_ro(b, u);
+        double cost = (ub ? ub->cost : 0.0) * sh_unit_stats_fast(b, u)->cost_mul;
         if (u->persist_free_redeploys > 0) cost = 0.0;
         if (ps->dp + 1e-9 < cost) continue;
         if (!sh_grid_in_bounds(u->body_r, u->body_c)) continue;
@@ -1956,10 +2466,21 @@ static void timeout_battle(ShBattle *b) {
         if (!e->alive || e->is_boss || e->no_leak) continue;
         record_leak(b, e);
     }
-    for (int32_t i = 0; i < b->spawn_count; i++) {
-        if (!b->spawns[i].spawned && b->spawns[i].precounted) {
-            b->unspawned_count++;
-            b->total--;
+    if (b->shared_wave) {
+        const ShWaveTemplate *wt = b->shared_wave;
+        for (int32_t i = b->spawn_cursor; i < wt->count; i++) {
+            if (wt->entries[wt->order[i]].precounted) {
+                b->unspawned_count++;
+                b->total--;
+            }
+        }
+        b->spawn_cursor = wt->count;
+    } else {
+        for (int32_t i = 0; i < b->spawn_count; i++) {
+            if (!b->spawns[i].spawned && b->spawns[i].precounted) {
+                b->unspawned_count++;
+                b->total--;
+            }
         }
     }
     b->pending_spawns = 0;
@@ -2040,7 +2561,7 @@ static inline void flush_walk_batch8(ShBattle *b, ShUnit *const u[8], uint32_t g
         for (int32_t k = 0; k < accept; k++) {
             ShUnit *e = u[k];
             e->x = nx_a[k]; e->y = ny_a[k];
-            e->tile_r = tr_a[k]; e->tile_c = tc_a[k];
+            e->tile_r = (int16_t)tr_a[k]; e->tile_c = (int16_t)tc_a[k];
             e->moving = true; e->rem_dist_valid = false;
         }
         mark_enemy_index_dirty(b);
@@ -2110,7 +2631,7 @@ static inline void flush_walk_batch4(ShBattle *b, ShUnit *const u[4], uint32_t g
         for (int32_t k = 0; k < accept; k++) {
             ShUnit *e = u[k];
             e->x = nx_a[k]; e->y = ny_a[k];
-            e->tile_r = tr_a[k]; e->tile_c = tc_a[k];
+            e->tile_r = (int16_t)tr_a[k]; e->tile_c = (int16_t)tc_a[k];
             e->moving = true; e->rem_dist_valid = false;
         }
         mark_enemy_index_dirty(b);
@@ -2163,6 +2684,7 @@ static inline void battle_step_inner(ShBattle *b, ShTickWorkspace *ws) {
         const uint64_t BAD_BLK_FLAGS = SH_FLAG_STUN | SH_FLAG_UNBLOCKABLE | SH_FLAG_LEVITATE |
                                        SH_FLAG_FEAR | SH_FLAG_SLEEP;
         const uint32_t gver = battle_grid_ro_inline(b)->version;
+        if (b->clamp_grid_ver != gver) refresh_clamp_bounds(b);
         const uint32_t bgen = b->block_gen;
         const double now = b->time;
         const double cd_lim = dt + 1e-9;
@@ -2200,6 +2722,7 @@ static inline void battle_step_inner(ShBattle *b, ShTickWorkspace *ws) {
         const uint64_t BAD_BLK_FLAGS = SH_FLAG_STUN | SH_FLAG_UNBLOCKABLE | SH_FLAG_LEVITATE |
                                        SH_FLAG_FEAR | SH_FLAG_SLEEP;
         const uint32_t gver = battle_grid_ro_inline(b)->version;
+        if (b->clamp_grid_ver != gver) refresh_clamp_bounds(b);
         const uint32_t bgen = b->block_gen;
         const double now = b->time;
         const double cd_lim = dt + 1e-9;
@@ -2242,10 +2765,11 @@ static inline void battle_step_inner(ShBattle *b, ShTickWorkspace *ws) {
     if (b->enemies_dirty) compact_enemies(b);
     /* Spatial enemy index is built lazily inside acquire_targets() only when an ally actually queries range tiles */
     if (!b->finished && !b->end_req) {
+        const bool any_skill = (b->active_skill_allies > 0);
         for (int32_t i = 0; i < b->ally_count && !b->end_req; i++) {
             ShUnit *u = &b->units[b->ally_slots[i]];
             if (!u->alive || !u->deployed) continue;
-            if (u->skill.enabled) tick_skill(b, u, dt);
+            if (any_skill && u->has_skill) tick_skill(b, u, dt);
             if (u->alive && u->kind != SH_KIND_DEVICE) update_ally(b, ws, u, dt);
         }
     }

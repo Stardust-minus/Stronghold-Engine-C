@@ -256,65 +256,80 @@ typedef enum ShLegType {
 
 typedef struct ShRouteLeg {
     uint8_t type;                /* ShLegType */
-    int32_t r;
-    int32_t c;
+    int16_t r;
+    int16_t c;
     double wait_time;
     double reach_offset_x;
     double reach_offset_y;
 } ShRouteLeg;
 
+typedef struct ShRouteSpec {
+    bool allow_diagonal;
+    int32_t leg_count;
+    ShRouteLeg legs[SH_MAX_ROUTE_LEGS];
+} ShRouteSpec;
+
 typedef struct ShRoute {
-    /* Cache line 0: everything touched during normal waypoint walking */
+    /* Compact active route (~216 B): integer tile waypoints + exact FP64 final waypoint */
     bool plan_valid;
     bool finished;
     bool allow_diagonal;
     uint8_t cur_leg_type;
-    int32_t leg_count;
-    int32_t leg_idx;
-    int32_t pt_count;
-    int32_t pt_idx;
+    int16_t spawn_idx;           /* index into shared_wave->entries[] or battle->spawns[] */
+    int16_t leg_count;
+    int16_t leg_idx;             /* also intrusive free-list next index when freed */
+    int16_t pt_count;
+    int16_t pt_idx;
+    int16_t plan_dest;
     uint32_t plan_version;
-    int32_t plan_dest;
-    double wait_left;
-    /* Waypoints immediately follow header */
-    double pts_x[SH_MAX_ROUTE_PTS];
-    double pts_y[SH_MAX_ROUTE_PTS];
-    double pts_suffix[SH_MAX_ROUTE_PTS];
     uint32_t tail_version;
+    double wait_left;
+    double end_x;                /* exact FP64 coordinates of final waypoint (includes reach_offset) */
+    double end_y;
+    uint8_t pts_c[SH_MAX_ROUTE_PTS];
+    uint8_t pts_r[SH_MAX_ROUTE_PTS];
     double leg_tail[SH_MAX_ROUTE_LEGS + 1];
-    ShRouteLeg legs[SH_MAX_ROUTE_LEGS];
 } ShRoute;
 
 typedef struct ShAllyRange {
-    int32_t rel_range_rc[SH_MAX_RANGE_CELLS * 2];
-    int32_t rel_range_count;
-    int32_t range_keys[SH_MAX_RANGE_CELLS];
-    int32_t range_key_count;
-    uint8_t range_key_bitmap[SH_TILES];
-    int32_t cached_range_extend;
-    int32_t cached_base_extend;
+    int8_t rel_range_rc[SH_MAX_RANGE_CELLS * 2];
+    uint16_t range_keys[SH_MAX_RANGE_CELLS];
+    uint64_t range_key_bits[(SH_TILES + 63) / 64];
+    int16_t rel_range_count;
+    int16_t range_key_count;
+    int16_t cached_range_extend;
+    int16_t cached_base_extend;
+    int16_t blocking[SH_MAX_BLOCKING];
+    int16_t commit_targets[SH_MAX_BLOCKING];
+    ShUnitBase base;
+    ShAttackProfile profile;
+    ShSkill skill;
 } ShAllyRange;
 
 typedef struct ShUnit {
-    /* ---- Cache-hot fields (first 2 cache lines: touched every tick) ---- */
+    /* ---- Cache line 0 (64 B): ultra-hot movement, HP & cooldown fields ---- */
     double x;
     double y;
-    double cur_tx;               /* mirrored from routes[route_idx].pts_x[pt_idx] (avoids touching ShRoute!) */
-    double cur_ty;               /* mirrored from routes[route_idx].pts_y[pt_idx] */
+    double cur_tx;               /* mirrored from routes[route_idx] current waypoint (avoids touching ShRoute!) */
+    double cur_ty;               /* mirrored from routes[route_idx] current waypoint */
     double hp;
     double atk_cd;
     double move_hold_until;      /* max(unbalance_until, atk_stand_until, pause_until) for 1-cmp check */
     double cached_rem_dist;      /* cached enemy_remaining_distance for stationary/blocked enemies */
-    int32_t id;                  /* 1-based monotonic unit id (matches JS u.id) */
-    int32_t slot;                /* index in battle->units[] */
-    int32_t blocked_by;          /* ally slot or -1 */
-    int32_t ally_idx;            /* index into battle->ally_ranges[] or -1 */
-    int32_t route_idx;           /* index into battle->routes[] or -1 */
-    int32_t tile_r;
-    int32_t tile_c;
+
+    /* ---- Cache line 1 (64 B): hot indices, state flags & walk validation ---- */
     uint32_t last_block_gen;     /* skips redundant pre-move check_block when blockers unchanged */
     uint32_t plan_grid_ver;      /* mirrored grid version for fast SIMD walk validation */
-    int32_t block_used;          /* sum of block_weight of currently blocked enemies (O(1) capacity check) */
+    int16_t slot;                /* index in battle->units[] */
+    int16_t blocked_by;          /* ally slot or -1 */
+    int16_t ally_idx;            /* index into battle->ally_ranges[] or -1 */
+    int16_t route_idx;           /* index into battle->routes[] or -1 */
+    int16_t tile_r;
+    int16_t tile_c;
+    int16_t block_used;          /* sum of block_weight of currently blocked enemies (O(1) capacity check) */
+    int16_t blocking_count;
+    int16_t buff_count;
+    int16_t commit_target_count;
     uint8_t side;                /* ShSide */
     uint8_t kind;                /* ShUnitKind */
     uint8_t dir;                 /* ShDir */
@@ -330,45 +345,45 @@ typedef struct ShUnit {
     bool is_ranged_enemy;        /* precomputed: base.range_radius > 0 && !base.melee_apply */
     bool fast_walk_ready;        /* true when ground enemy has valid MOVE plan with active waypoint */
     bool rem_dist_valid;         /* true when cached_rem_dist is up to date */
+    bool has_skill;              /* true when ally_ranges[ally_idx].skill.enabled */
+    bool swing_active;
+    bool swing_ranged;
+    bool had_target;
     bool is_boss;
+    int32_t id;                  /* 1-based monotonic unit id (matches JS u.id) */
+    int32_t spawn_seq;
+    int16_t player_idx;          /* index in battle->players[], or -1 */
+    int16_t block_weight;        /* default 1 */
+    int16_t lpr;                 /* life point reduction on leak (default 1) */
+    int16_t swing_target_count;
+
+    /* ---- Cache line 2+: aggregated stats (flags & move_speed right at offset 128!) ---- */
+    ShUnitStats s;
+    ShHitArea hit_area;
+
+    double cult_atk;             /* 1.0 default */
+    double cult_def;
+    double cult_hp;
+    double move_speed_floor;
+
+    int16_t buff_ids[SH_MAX_BUFFS_PER_UNIT];
+    int16_t swing_targets[SH_MAX_BLOCKING];
+
+    int32_t def_id;              /* integer def registry id */
+    int32_t deploy_seq;
+    int32_t aggro_seq;
+    int16_t spawn_idx;           /* index into shared_wave/spawns for enemies, or -1 */
+    int16_t owner_slot;          /* summoner slot for tokens, or -1 */
+    int16_t home_r;
+    int16_t home_c;
+    int16_t body_r;
+    int16_t body_c;
     bool in_total;
     bool counted;
     bool no_leak;
     bool defer_deploy;
     bool down_at_home;
     bool has_body;
-    bool had_target;
-    bool swing_active;
-    bool swing_ranged;
-    int32_t buff_count;
-    int32_t blocking_count;
-    int32_t commit_target_count;
-    int32_t block_weight;        /* default 1 */
-    int32_t lpr;                 /* life point reduction on leak (default 1) */
-    int32_t player_idx;          /* index in battle->players[], or -1 */
-    int32_t owner_slot;          /* summoner slot for tokens, or -1 */
-    int32_t def_id;              /* integer def registry id */
-    int32_t home_r;
-    int32_t home_c;
-    int32_t body_r;
-    int32_t body_c;
-    int32_t deploy_seq;
-    int32_t aggro_seq;
-    int32_t spawn_seq;
-    ShHitArea hit_area;
-
-    ShUnitStats s;
-    ShUnitBase base;
-    double cult_atk;             /* 1.0 default */
-    double cult_def;
-    double cult_hp;
-    double move_speed_floor;
-
-    int32_t buff_ids[SH_MAX_BUFFS_PER_UNIT];
-    int32_t blocking[SH_MAX_BLOCKING];
-
-    ShAttackProfile profile;
-    ShSkill skill;
 
     double last_attack_at;
     double last_hit_at;
@@ -383,10 +398,6 @@ typedef struct ShUnit {
     int32_t persist_free_redeploys;
 
     double swing_strike_at;
-    int32_t swing_targets[SH_MAX_BLOCKING];
-    int32_t swing_target_count;
-
-    int32_t commit_targets[SH_MAX_BLOCKING];
 
     double elem[SH_ELEM_COUNT];
     uint8_t burst_pending_mask;
@@ -442,8 +453,17 @@ typedef struct ShSpawnEntry {
     ShUnitBase base;
     ShAttackProfile profile;
     ShHitArea hit_area;
-    ShRoute route;
+    ShRouteSpec route;
 } ShSpawnEntry;
+
+/* Immutable, thread-safe shared enemy wave template (0 B per-battle spawn allocation!) */
+typedef struct ShWaveTemplate {
+    ShSpawnEntry *entries;       /* immutable spawn definitions */
+    int32_t *order;              /* stable time-sorted indices into entries[] */
+    double *times;               /* sorted spawn times (parallel to order[]) */
+    int32_t count;
+    int32_t precounted_total;    /* count of entries with precounted == true */
+} ShWaveTemplate;
 
 typedef struct ShPlayerState {
     int32_t id;
@@ -489,11 +509,7 @@ typedef struct ShBattleResult {
 } ShBattleResult;
 
 typedef struct ShBattle {
-    ShBattleConfig cfg;
-    ShGrid grid;
-    const ShGrid *shared_grid;   /* optional lock-free shared prewarmed stage grid (Copy-on-Write on mutation) */
-    ShRng rng;
-
+    /* ---- Cache-hot simulation pointers & per-tick state (first cache lines) ---- */
     double dt;
     double time;
     int32_t tick_count;
@@ -502,6 +518,44 @@ typedef struct ShBattle {
     bool stepping;
     uint8_t reason;              /* ShEndReason */
     uint8_t end_req;             /* deferred ShEndReason */
+    bool enemies_dirty;
+    bool enemy_index_dirty;
+    bool block_zone_dirty;
+    bool spawns_sorted;
+
+    const ShGrid *shared_grid;   /* optional lock-free shared prewarmed stage grid (Copy-on-Write on mutation) */
+    ShGrid *owned_grid;          /* lazily allocated only on grid mutation or when no shared_grid is attached */
+    const ShWaveTemplate *shared_wave; /* optional lock-free shared immutable wave template (CoW on add_spawn) */
+
+    ShUnit *units;
+    ShAllyRange *ally_ranges;    /* allocated lazily per ally (keeps ShUnit compact for enemies!) */
+    ShRoute *routes;             /* recycled via route_free_head (only simultaneously alive enemies hold one) */
+    ShBuff *buff_pool;
+    ShProjectile *projectiles;
+
+    uint32_t block_gen;          /* bumped on any blocker deploy/death/capacity-free */
+    uint32_t clamp_grid_ver;
+    uint64_t ws_gen;             /* bumped on any enemy index invalidation (syncs thread-local workspace) */
+
+    int32_t ally_count;
+    int32_t enemy_count;
+    int32_t pending_spawns;
+    int32_t spawn_cursor;
+    int32_t active_buff_units;   /* units currently holding >= 1 buff */
+    int32_t active_regen_units;  /* units with hp_regen > 0 */
+    int32_t active_skill_allies; /* allies with skill.enabled == true */
+    int32_t down_op_count;
+    int32_t projectile_count;
+    int32_t player_count;
+
+    /* Precomputed field clamp bounds (avoids int->double & adds per enemy per tick) */
+    double clamp_x0;
+    double clamp_x1;
+    double clamp_y0;
+    double clamp_y1;
+
+    ShRng rng;
+    ShBattleConfig cfg;
 
     int32_t next_unit_id;
     int32_t deploy_seq;
@@ -516,63 +570,32 @@ typedef struct ShBattle {
     double shared_boss_hp;
     double shared_boss_max_hp;
 
-    ShPlayerState players[SH_MAX_PLAYERS];
-    int32_t player_count;
-
-    /* Dynamically grown pools — keeps per-battle footprint tiny (~7.5 KB struct) for 3,000+ live matches */
-    ShUnit *units;
     int32_t unit_cap;
     int32_t unit_count;
-
-    ShBuff *buff_pool;
     int32_t buff_pool_cap;
     int32_t buff_pool_count;
-
-    int16_t ally_slots[SH_MAX_ALLIES];
-    int32_t ally_count;
-    ShAllyRange *ally_ranges;    /* allocated lazily per ally (keeps ShUnit compact for enemies!) */
     int32_t ally_range_cap;
-
-    int16_t enemy_slots[SH_MAX_ENEMIES];
-    int32_t enemy_count;
-    ShRoute *routes;             /* allocated lazily per enemy (keeps ShUnit compact & L1-hot) */
     int32_t route_cap;
     int32_t route_count;
-    bool enemies_dirty;
-    bool enemy_index_dirty;
-    bool block_zone_dirty;
-    uint32_t block_gen;          /* bumped on any blocker deploy/death/capacity-free */
-    uint64_t ws_gen;             /* bumped on any enemy index invalidation (syncs thread-local workspace) */
-    int32_t active_buff_units;   /* units currently holding >= 1 buff */
-    int32_t active_regen_units;  /* units with hp_regen > 0 */
-    int32_t down_op_count;
-
-    /* Precomputed field clamp bounds (avoids int->double & adds per enemy per tick) */
-    double clamp_x0;
-    double clamp_x1;
-    double clamp_y0;
-    double clamp_y1;
-    uint32_t clamp_grid_ver;
-
-    /* Per-tile occupant slot for allies/devices (-1 = empty) */
-    int16_t occ[SH_TILES];
-    /* 5-bit mask of which orthogonal neighbor (0..4) of tile k holds a live ground blocker */
-    uint8_t ground_block_mask[SH_TILES];
-
-    /* Dynamically grown projectile pool (scratch_arrived lives in thread-local ShTickWorkspace) */
-    ShProjectile *projectiles;
     int32_t projectile_cap;
-    int32_t projectile_count;
+    int16_t route_free_head;     /* head of intrusive ShRoute free-list (-1 = empty) */
 
-    /* Spawn table + sorted O(1) schedule */
+    /* Owned spawn table (NULL when using shared_wave; CoW-materialized if sh_battle_add_spawn is called) */
     ShSpawnEntry *spawns;
     int32_t *spawn_order;
     double *spawn_times;
     int32_t spawn_cap;
     int32_t spawn_count;
-    int32_t spawn_cursor;
-    int32_t pending_spawns;
-    bool spawns_sorted;
+
+    ShPlayerState players[SH_MAX_PLAYERS];
+
+    int16_t ally_slots[SH_MAX_ALLIES];
+    int16_t enemy_slots[SH_MAX_ENEMIES];
+
+    /* Per-tile occupant slot for allies/devices (-1 = empty) */
+    int16_t occ[SH_TILES];
+    /* 5-bit mask of which orthogonal neighbor (0..4) of tile k holds a live ground blocker */
+    uint8_t ground_block_mask[SH_TILES];
 
     ShBattleResult last_result;
 } ShBattle;
@@ -586,6 +609,30 @@ SH_API uint32_t sh_state_hash(const ShBattle *b);
 SH_API bool sh_is_sync_tick(const ShBattle *b);
 
 /* Unit & Buff operations */
+static inline const ShUnitBase *sh_unit_base_ro(const ShBattle *b, const ShUnit *u) {
+    if (!b || !u) return NULL;
+    if (u->ally_idx >= 0 && b->ally_ranges) return &b->ally_ranges[u->ally_idx].base;
+    if (u->spawn_idx >= 0) {
+        if (b->shared_wave && u->spawn_idx < b->shared_wave->count)
+            return &b->shared_wave->entries[u->spawn_idx].base;
+        if (b->spawns && u->spawn_idx < b->spawn_count)
+            return &b->spawns[u->spawn_idx].base;
+    }
+    return NULL;
+}
+
+static inline const ShAttackProfile *sh_unit_profile_ro(const ShBattle *b, const ShUnit *u) {
+    if (!b || !u) return NULL;
+    if (u->ally_idx >= 0 && b->ally_ranges) return &b->ally_ranges[u->ally_idx].profile;
+    if (u->spawn_idx >= 0) {
+        if (b->shared_wave && u->spawn_idx < b->shared_wave->count)
+            return &b->shared_wave->entries[u->spawn_idx].profile;
+        if (b->spawns && u->spawn_idx < b->spawn_count)
+            return &b->spawns[u->spawn_idx].profile;
+    }
+    return NULL;
+}
+
 SH_API void sh_unit_init_defaults(ShUnit *u);
 SH_API const ShUnitStats *sh_unit_stats(const ShBattle *b, ShUnit *u);
 static inline const ShUnitStats *sh_unit_stats_fast(const ShBattle *b, ShUnit *u) {
@@ -631,9 +678,23 @@ SH_API void sh_battle_config_default(ShBattleConfig *cfg);
 SH_API ShBattle *sh_battle_create(const ShBattleConfig *cfg);
 SH_API void sh_battle_destroy(ShBattle *b);
 SH_API void sh_battle_init(ShBattle *b, const ShBattleConfig *cfg);
+SH_API bool sh_battle_reserve(ShBattle *b, int32_t units, int32_t allies, int32_t routes, int32_t spawns);
 SH_API void sh_battle_attach_shared_grid(ShBattle *b, const ShGrid *shared_tpl);
 SH_API ShGrid *sh_battle_grid_mut(ShBattle *b);
 SH_API const ShGrid *sh_battle_grid_ro(const ShBattle *b);
+
+/* Shared immutable enemy wave templates (zero per-battle spawn allocation, lock-free across threads) */
+SH_API ShWaveTemplate *sh_wave_template_create(const ShSpawnEntry *entries, int32_t count);
+SH_API void sh_wave_template_destroy(ShWaveTemplate *wt);
+SH_API void sh_battle_attach_shared_wave(ShBattle *b, const ShWaveTemplate *wt);
+
+/* Zero-malloc battle reset for RL/Bot rehearsal:
+ * Resets clock, RNG (new_seed), spawns (spawn_cursor=0), enemies, projectiles, buffs, routes,
+ * tile occupancy, player DP/counters, and ally HP/CD/SP/stats back to post-config pre-start state
+ * while preserving shared_grid/owned_grid, shared_wave/spawns, players, initial allies, and all
+ * previously allocated pool buffers without calling malloc/free. */
+SH_API void sh_battle_reset(ShBattle *b, uint32_t new_seed);
+
 SH_API int32_t sh_battle_add_player(ShBattle *b, int32_t player_id, int32_t col_offset, bool mirror, bool coords_field);
 SH_API int32_t sh_battle_add_ally(ShBattle *b, int32_t player_idx, ShUnitKind kind,
                                   int32_t board_r, int32_t board_c, ShDir dir, bool ground,

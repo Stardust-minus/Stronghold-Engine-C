@@ -106,12 +106,18 @@ class StrongholdC:
         L.sh_battle_create.restype = ctypes.c_void_p
         L.sh_battle_destroy.argtypes = [ctypes.c_void_p]
         L.sh_battle_destroy.restype = None
+        L.sh_battle_reset.argtypes = [ctypes.c_void_p, c_u32]
+        L.sh_battle_reset.restype = None
         L.sh_battle_advance.argtypes = [ctypes.c_void_p, c_i32]
         L.sh_battle_advance.restype = c_i32
         L.sh_battle_result.argtypes = [ctypes.c_void_p]
         L.sh_battle_result.restype = ShBattleResult
         L.sh_state_hash.argtypes = [ctypes.c_void_p]
         L.sh_state_hash.restype = c_u32
+        L.sh_wire_emit_snap.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+        L.sh_wire_emit_snap.restype = ctypes.c_size_t
+        L.sh_wire_emit_sync.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+        L.sh_wire_emit_sync.restype = ctypes.c_size_t
 
         L.sh_pool_create.argtypes = [c_i32]
         L.sh_pool_create.restype = ctypes.c_void_p
@@ -119,6 +125,12 @@ class StrongholdC:
         L.sh_pool_destroy.restype = None
         L.sh_pool_threads.argtypes = [ctypes.c_void_p]
         L.sh_pool_threads.restype = c_i32
+        L.sh_pool_numa_nodes.argtypes = [ctypes.c_void_p]
+        L.sh_pool_numa_nodes.restype = c_i32
+        L.sh_ws_mask_inplace.argtypes = [c_u8_p, ctypes.c_size_t, c_u32]
+        L.sh_ws_mask_inplace.restype = None
+        L.sh_utf8_valid.argtypes = [c_u8_p, ctypes.c_size_t]
+        L.sh_utf8_valid.restype = ctypes.c_bool
         L.sh_pool_step_batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), c_i32, c_i32]
         L.sh_pool_step_batch.restype = None
         L.sh_pool_run_batch.argtypes = [

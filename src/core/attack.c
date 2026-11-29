@@ -60,13 +60,15 @@ double sh_deal_damage(ShBattle *b, int32_t src_slot, int32_t dst_slot,
     if (!ignore_select && (ts->flags & SH_FLAG_LIFTOFF) && src && src->side == SH_SIDE_ENEMY && !sh_unit_is_flying_fast(b, src)) {
         return 0.0;
     }
-    if ((ts->flags & SH_FLAG_INVULNERABLE) || ((ts->flags & SH_FLAG_SLEEP) && !(src && src->profile.hit_sleep))) {
+    const ShAttackProfile *src_prof = src ? sh_unit_profile_ro(b, src) : NULL;
+    if ((ts->flags & SH_FLAG_INVULNERABLE) || ((ts->flags & SH_FLAG_SLEEP) && !(src_prof && src_prof->hit_sleep))) {
         return 0.0;
     }
 
     if (type == SH_DMG_PHYS && ts->dodge_phys > 0.0 && sh_rng_chance(&b->rng, ts->dodge_phys)) return 0.0;
     if (type == SH_DMG_ARTS && ts->dodge_arts > 0.0 && sh_rng_chance(&b->rng, ts->dodge_arts)) return 0.0;
 
+    const ShUnitBase *dst_base = (type == SH_DMG_ELEMENTAL) ? sh_unit_base_ro(b, dst) : NULL;
     double in_amt = amount + (type == SH_DMG_ARTS && isfinite(ts->arts_attack_addition) ? ts->arts_attack_addition : 0.0);
     double base = sh_mitigate(
         in_amt, type, ts->def, ts->res,
@@ -74,7 +76,7 @@ double sh_deal_damage(ShBattle *b, int32_t src_slot, int32_t dst_slot,
         def_ign_pct + (ss ? ss->def_ignore_pct : 0.0),
         res_ign_flat + (ss ? ss->res_ignore_flat : 0.0),
         res_ign_pct + (ss ? ss->res_ignore_pct : 0.0),
-        type == SH_DMG_ELEMENTAL ? dst->base.ep_damage_resistance : 0.0);
+        dst_base ? dst_base->ep_damage_resistance : 0.0);
 
     double m = isfinite(mul) ? mul : 1.0;
     if (ss) {
@@ -167,9 +169,12 @@ double sh_deal_damage(ShBattle *b, int32_t src_slot, int32_t dst_slot,
     dst->stat_taken += dealt;
     if (src) src->stat_dmg += dealt;
 
-    if (dst->alive && dst->skill.enabled && dst->skill.sp_type == 2 && !dst->skill.active && !(ts->flags & SH_FLAG_NO_SP)) {
-        dst->skill.sp += 1.0;
-        if (dst->skill.sp > dst->skill.sp_cost) dst->skill.sp = dst->skill.sp_cost;
+    if (dst->alive && dst->has_skill && dst->ally_idx >= 0 && b->ally_ranges) {
+        ShSkill *sk = &b->ally_ranges[dst->ally_idx].skill;
+        if (sk->enabled && sk->sp_type == 2 && !sk->active && !(ts->flags & SH_FLAG_NO_SP)) {
+            sk->sp += 1.0;
+            if (sk->sp > sk->sp_cost) sk->sp = sk->sp_cost;
+        }
     }
 
     if (dst->hp <= 0.0) {
@@ -216,7 +221,8 @@ void sh_apply_element(ShBattle *b, int32_t src_slot, int32_t dst_slot, ShElemId 
     double gain = amount * ts->elem_taken_mul;
     if (!(gain > 0.0) || !isfinite(gain)) return;
 
-    double cap = (dst->kind == SH_KIND_ENEMY && (dst->is_boss || dst->base.rank == SH_RANK_BOSS))
+    const ShUnitBase *dst_base = sh_unit_base_ro(b, dst);
+    double cap = (dst->kind == SH_KIND_ENEMY && (dst->is_boss || (dst_base && dst_base->rank == SH_RANK_BOSS)))
                  ? SH_ELEMENT_GAUGE_MAX_LEADER : SH_ELEMENT_GAUGE_MAX;
     dst->elem[elem] += gain;
     if (dst->elem[elem] < cap) return;

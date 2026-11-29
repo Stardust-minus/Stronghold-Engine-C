@@ -67,7 +67,17 @@ CORE_SRCS=(
   src/core/battle.c
   src/core/sync_hash.c
   src/core/pool.c
+  src/core/lobby.c
+  src/core/net_stack.c
+  src/core/match_pool.c
+  src/core/bot_engine.c
+  src/core/combat_wire.c
 )
+
+OS_NAME="$(uname -s)"
+if [[ "$OS_NAME" == "Linux" ]]; then
+  CORE_SRCS+=(src/core/epoll_server.c)
+fi
 
 CORE_OBJS=()
 for src in "${CORE_SRCS[@]}"; do
@@ -93,6 +103,21 @@ fi
 "$CC" "${DET_FLAGS[@]}" -pthread -Wl,-Bsymbolic -I"$NODE_INC" -DNAPI_VERSION=8 -shared \
   -o "$BUILD_DIR/stronghold_engine.node" src/bindings/napi/addon.c "${CORE_OBJS[@]}" "$RL_OBJ" -lm
 
-"$CC" "${DET_FLAGS[@]}" -pthread test/c/test_core.c "${CORE_OBJS[@]}" "$RL_OBJ" -lm -o "$BUILD_DIR/test_core"
+if [[ "$OS_NAME" == "Linux" ]]; then
+  "$CC" "${DET_FLAGS[@]}" -pthread src/server_main.c "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/stronghold_server"
+fi
 
-echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, test_core (arch=$ARCH, isa=$SH_ISA, std=$CSTD)"
+# Build pure-C unit tests
+for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire; do
+  "$CC" "${DET_FLAGS[@]}" -pthread "test/c/${t}.c" "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/${t}"
+done
+if [[ "$OS_NAME" == "Linux" ]]; then
+  "$CC" "${DET_FLAGS[@]}" -pthread test/c/test_server.c "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/test_server"
+fi
+
+# Build pure-C benchmarks
+for b in bench_throughput bench_lobby bench_net bench_bot; do
+  "$CC" "${DET_FLAGS[@]}" -pthread "test/bench/${b}.c" "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/${b}"
+done
+
+echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, stronghold_server, 8 C tests, 4 C benches (arch=$ARCH, isa=$SH_ISA, std=$CSTD)"

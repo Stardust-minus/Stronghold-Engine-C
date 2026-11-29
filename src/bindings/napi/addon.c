@@ -5,6 +5,9 @@
 #include "stronghold/sh_sim.h"
 #include "stronghold/sh_pool.h"
 #include "stronghold/sh_rl.h"
+#include "stronghold/sh_wire.h"
+#include "stronghold/sh_net.h"
+#include "stronghold/sh_lobby.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -619,8 +622,8 @@ static napi_value fn_battle_add_spawn(napi_env env, napi_callback_info info) {
                 napi_get_element(env, vl, i, &lo);
                 ShRouteLeg *leg = &sp.route.legs[sp.route.leg_count++];
                 leg->type = (uint8_t)prop_i32(env, lo, "type", SH_LEG_MOVE);
-                leg->r = prop_i32(env, lo, "r", 9);
-                leg->c = prop_i32(env, lo, "c", 2);
+                leg->r = (int16_t)prop_i32(env, lo, "r", 9);
+                leg->c = (int16_t)prop_i32(env, lo, "c", 2);
                 leg->wait_time = prop_f64(env, lo, "waitTime", 0.0);
                 leg->reach_offset_x = prop_f64(env, lo, "ox", 0.0);
                 leg->reach_offset_y = prop_f64(env, lo, "oy", 0.0);
@@ -831,6 +834,7 @@ static napi_value fn_battle_create_packed(napi_env env, napi_callback_info info)
 
     ShBattle *b = sh_battle_create(&cfg);
     if (!b) { napi_throw_error(env, NULL, "OOM"); return NULL; }
+    sh_battle_reserve(b, n_allies + n_spawns, n_allies, n_spawns < 12 ? n_spawns : 12, n_spawns);
 
     if (has_rows && argc >= 5) {
         napi_typedarray_type utype;
@@ -846,7 +850,7 @@ static napi_value fn_battle_create_packed(napi_env env, napi_callback_info info)
                 rbuf[r][SH_COLS] = '\0';
                 ptrs[r] = rbuf[r];
             }
-            sh_grid_load_default_rows(&b->grid, ptrs, SH_ROWS);
+            sh_grid_load_default_rows(sh_battle_grid_mut(b), ptrs, SH_ROWS);
         }
     }
 
@@ -857,14 +861,14 @@ static napi_value fn_battle_create_packed(napi_env env, napi_callback_info info)
             (uint8_t)iv[ii++], (uint8_t)iv[ii++], (uint8_t)iv[ii++],
             (uint8_t)iv[ii++], (uint8_t)iv[ii++], 0
         };
-        sh_grid_set_tile(&b->grid, r, c, t);
+        sh_grid_set_tile(sh_battle_grid_mut(b), r, c, t);
     }
-    if (n_tiles > 0) sh_grid_finalize_tiles(&b->grid);
+    if (n_tiles > 0) sh_grid_finalize_tiles(sh_battle_grid_mut(b));
 
     for (int32_t i = 0; i < n_obstacles; i++) {
         if (ii + 3 > ilen) { sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated obstacles"); return NULL; }
         int32_t r = iv[ii++], c = iv[ii++], is_crate = iv[ii++];
-        sh_grid_set_obstacle(&b->grid, r, c, true, is_crate != 0);
+        sh_grid_set_obstacle(sh_battle_grid_mut(b), r, c, true, is_crate != 0);
     }
 
     for (int32_t i = 0; i < n_players; i++) {
@@ -946,8 +950,8 @@ static napi_value fn_battle_create_packed(napi_env env, napi_callback_info info)
             if (sp.route.leg_count < SH_MAX_ROUTE_LEGS) {
                 ShRouteLeg *leg = &sp.route.legs[sp.route.leg_count++];
                 leg->type = (uint8_t)lt;
-                leg->r = lr;
-                leg->c = lc;
+                leg->r = (int16_t)lr;
+                leg->c = (int16_t)lc;
                 leg->wait_time = wt;
                 leg->reach_offset_x = ox;
                 leg->reach_offset_y = oy;
@@ -992,6 +996,33 @@ static napi_value fn_battle_attach_shared_grid(napi_env env, napi_callback_info 
     CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
     CHECK_NAPI(env, napi_get_value_external(env, argv[1], (void **)&g));
     sh_battle_attach_shared_grid(b, g);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_battle_reserve(napi_env env, napi_callback_info info) {
+    size_t argc = 5; napi_value argv[5];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    bool ok = sh_battle_reserve(
+        b,
+        argc > 1 ? get_i32(env, argv[1], 0) : 0,
+        argc > 2 ? get_i32(env, argv[2], 0) : 0,
+        argc > 3 ? get_i32(env, argv[3], 0) : 0,
+        argc > 4 ? get_i32(env, argv[4], 0) : 0);
+    napi_value out;
+    CHECK_NAPI(env, napi_get_boolean(env, ok, &out));
+    return out;
+}
+
+static napi_value fn_battle_reset(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    uint32_t seed = argc > 1 ? get_u32(env, argv[1], b->cfg.seed) : b->cfg.seed;
+    sh_battle_reset(b, seed);
     napi_value undef; napi_get_undefined(env, &undef);
     return undef;
 }
@@ -1138,6 +1169,381 @@ static napi_value fn_rl_gelu_inplace(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+/* =========================================================================
+ * Combat Wire, Pool Topology, Network Packet Stack & Coop Lobby Bindings
+ * ========================================================================= */
+
+static bool get_bytes_arg(napi_env env, napi_value v, uint8_t **out_ptr, size_t *out_len) {
+    bool is_buf = false;
+    if (napi_is_buffer(env, v, &is_buf) == napi_ok && is_buf) {
+        void *p = NULL; size_t n = 0;
+        if (napi_get_buffer_info(env, v, &p, &n) == napi_ok) {
+            *out_ptr = (uint8_t *)p; *out_len = n; return true;
+        }
+    }
+    bool is_ta = false;
+    if (napi_is_typedarray(env, v, &is_ta) == napi_ok && is_ta) {
+        napi_typedarray_type tt; size_t len = 0; void *data = NULL;
+        if (napi_get_typedarray_info(env, v, &tt, &len, &data, NULL, NULL) == napi_ok &&
+            (tt == napi_uint8_array || tt == napi_uint8_clamped_array)) {
+            *out_ptr = (uint8_t *)data; *out_len = len; return true;
+        }
+    }
+    return false;
+}
+
+static napi_value fn_pool_numa_nodes(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattlePool *p = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&p));
+    napi_value out; napi_create_int32(env, sh_pool_numa_nodes(p), &out);
+    return out;
+}
+
+static napi_value fn_battle_emit_snap(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    char fid[64] = "f0"; size_t fid_len = 0;
+    if (argc > 1) napi_get_value_string_utf8(env, argv[1], fid, sizeof(fid), &fid_len);
+    char stack_buf[8192];
+    size_t need = sh_wire_emit_snap(b, fid, stack_buf, sizeof(stack_buf));
+    if (need < sizeof(stack_buf)) {
+        napi_value out; napi_create_string_utf8(env, stack_buf, need, &out);
+        return out;
+    }
+    char *heap = (char *)malloc(need + 1);
+    if (!heap) return NULL;
+    size_t actual = sh_wire_emit_snap(b, fid, heap, need + 1);
+    napi_value out; napi_create_string_utf8(env, heap, actual, &out);
+    free(heap);
+    return out;
+}
+
+static napi_value fn_battle_emit_sync(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    char bid[64] = "b0"; size_t bid_len = 0;
+    if (argc > 1) napi_get_value_string_utf8(env, argv[1], bid, sizeof(bid), &bid_len);
+    char buf[256];
+    size_t n = sh_wire_emit_sync(b, bid, buf, sizeof(buf));
+    napi_value out; napi_create_string_utf8(env, buf, n, &out);
+    return out;
+}
+
+static napi_value fn_battle_emit_damage(napi_env env, napi_callback_info info) {
+    size_t argc = 4; napi_value argv[4];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShBattle *b = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&b));
+    char fid[64] = "f0", kind[32] = "normal"; size_t l = 0;
+    if (argc > 1) napi_get_value_string_utf8(env, argv[1], fid, sizeof(fid), &l);
+    if (argc > 2) napi_get_value_string_utf8(env, argv[2], kind, sizeof(kind), &l);
+    int32_t rnd = argc > 3 ? get_i32(env, argv[3], 1) : 1;
+    char stack_buf[4096];
+    size_t need = sh_wire_emit_damage(b, fid, kind, rnd, NULL, stack_buf, sizeof(stack_buf));
+    if (need < sizeof(stack_buf)) {
+        napi_value out; napi_create_string_utf8(env, stack_buf, need, &out);
+        return out;
+    }
+    char *heap = (char *)malloc(need + 1);
+    if (!heap) return NULL;
+    size_t actual = sh_wire_emit_damage(b, fid, kind, rnd, NULL, heap, need + 1);
+    napi_value out; napi_create_string_utf8(env, heap, actual, &out);
+    free(heap);
+    return out;
+}
+
+static napi_value fn_ws_mask_inplace(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    uint8_t *ptr = NULL; size_t len = 0;
+    if (!get_bytes_arg(env, argv[0], &ptr, &len)) {
+        napi_throw_type_error(env, NULL, "Expected Buffer or Uint8Array");
+        return NULL;
+    }
+    uint32_t key = argc > 1 ? get_u32(env, argv[1], 0u) : 0u;
+    sh_ws_mask_inplace(ptr, len, key);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_utf8_valid(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    uint8_t *ptr = NULL; size_t len = 0;
+    if (!get_bytes_arg(env, argv[0], &ptr, &len)) {
+        napi_throw_type_error(env, NULL, "Expected Buffer or Uint8Array");
+        return NULL;
+    }
+    napi_value out; napi_get_boolean(env, sh_utf8_valid(ptr, len), &out);
+    return out;
+}
+
+static napi_value fn_net_inspect_frame(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    uint8_t *ptr = NULL; size_t len = 0;
+    if (!get_bytes_arg(env, argv[0], &ptr, &len)) {
+        napi_throw_type_error(env, NULL, "Expected Buffer or Uint8Array");
+        return NULL;
+    }
+    ShFrameInspect ins;
+    sh_net_inspect_frame(ptr, len, &ins);
+    napi_value obj, v;
+    napi_create_object(env, &obj);
+    napi_get_boolean(env, ins.valid_utf8, &v); napi_set_named_property(env, obj, "validUtf8", v);
+    napi_get_boolean(env, ins.valid_object, &v); napi_set_named_property(env, obj, "validObject", v);
+    if (ins.has_type && ins.type_ptr) {
+        napi_create_string_utf8(env, (const char *)ins.type_ptr, ins.type_len, &v);
+    } else {
+        napi_get_null(env, &v);
+    }
+    napi_set_named_property(env, obj, "type", v);
+    napi_get_boolean(env, ins.is_compressible, &v); napi_set_named_property(env, obj, "isCompressible", v);
+    napi_get_boolean(env, ins.is_heavy, &v); napi_set_named_property(env, obj, "isHeavy", v);
+    napi_get_boolean(env, ins.is_state_kind, &v); napi_set_named_property(env, obj, "isStateKind", v);
+    napi_get_boolean(env, ins.is_terminal_public, &v); napi_set_named_property(env, obj, "isTerminalPublic", v);
+    return obj;
+}
+
+static napi_value fn_json_hash_ignore_server_now(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    uint8_t *ptr = NULL; size_t len = 0;
+    if (!get_bytes_arg(env, argv[0], &ptr, &len)) {
+        napi_throw_type_error(env, NULL, "Expected Buffer or Uint8Array");
+        return NULL;
+    }
+    uint64_t h = sh_json_hash_ignore_server_now(ptr, len);
+    napi_value out; napi_create_bigint_uint64(env, h, &out);
+    return out;
+}
+
+static void delta_finalizer(napi_env env, void *data, void *hint) {
+    (void)env; (void)hint;
+    sh_delta_destroy((ShStateDelta *)data);
+}
+
+static napi_value fn_state_delta_create(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    uint32_t cap = argc > 0 ? get_u32(env, argv[0], 256u) : 256u;
+    ShStateDelta *eng = sh_delta_create(cap);
+    if (!eng) return NULL;
+    napi_value ext;
+    CHECK_NAPI(env, napi_create_external(env, eng, delta_finalizer, NULL, &ext));
+    return ext;
+}
+
+static napi_value fn_state_delta_enable(napi_env env, napi_callback_info info) {
+    size_t argc = 3; napi_value argv[3];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShStateDelta *eng = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&eng));
+    uint32_t sid = get_u32(env, argv[1], 0u);
+    bool en = get_bool(env, argv[2], true);
+    sh_delta_socket_enable(eng, sid, en);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_state_delta_reset_socket(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShStateDelta *eng = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&eng));
+    sh_delta_socket_reset(eng, get_u32(env, argv[1], 0u));
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_state_delta_intern(napi_env env, napi_callback_info info) {
+    size_t argc = 3; napi_value argv[3];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShStateDelta *eng = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&eng));
+    ShStateKind kind = (ShStateKind)get_i32(env, argv[1], 0);
+    uint8_t *ptr = NULL; size_t len = 0;
+    if (!get_bytes_arg(env, argv[2], &ptr, &len)) {
+        napi_throw_type_error(env, NULL, "Expected Buffer or Uint8Array");
+        return NULL;
+    }
+    uint64_t sid = sh_delta_intern_snap(eng, kind, ptr, len);
+    napi_value out; napi_create_bigint_uint64(env, sid, &out);
+    return out;
+}
+
+static napi_value fn_state_delta_release(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShStateDelta *eng = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&eng));
+    uint64_t snap_id = 0; bool lossless = false;
+    CHECK_NAPI(env, napi_get_value_bigint_uint64(env, argv[1], &snap_id, &lossless));
+    sh_delta_release_snap(eng, snap_id);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static napi_value fn_state_delta_prepare_batch(napi_env env, napi_callback_info info) {
+    size_t argc = 4; napi_value argv[4];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShStateDelta *eng = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&eng));
+    ShStateKind kind = (ShStateKind)get_i32(env, argv[1], 0);
+    uint64_t snap_id = 0; bool lossless = false;
+    CHECK_NAPI(env, napi_get_value_bigint_uint64(env, argv[2], &snap_id, &lossless));
+    napi_typedarray_type tt; size_t scount = 0; void *sdata = NULL;
+    CHECK_NAPI(env, napi_get_typedarray_info(env, argv[3], &tt, &scount, &sdata, NULL, NULL));
+    if (tt != napi_uint32_array) {
+        napi_throw_type_error(env, NULL, "Expected Uint32Array of socket IDs");
+        return NULL;
+    }
+    uint32_t max_g = (uint32_t)(scount > 0 ? scount : 1);
+    ShDeltaGroup stack_g[64];
+    uint32_t stack_s[64];
+    ShDeltaGroup *groups = max_g <= 64 ? stack_g : (ShDeltaGroup *)malloc(max_g * sizeof(ShDeltaGroup));
+    uint32_t *scratch = max_g <= 64 ? stack_s : (uint32_t *)malloc(max_g * sizeof(uint32_t));
+    uint32_t gcount = 0;
+    ShDeltaStatus st = sh_delta_prepare_batch(eng, kind, snap_id, (const uint32_t *)sdata,
+                                              (uint32_t)scount, groups, max_g, &gcount, scratch);
+    napi_value arr;
+    napi_create_array_with_length(env, st == SH_DELTA_OK ? gcount : 0, &arr);
+    if (st == SH_DELTA_OK) {
+        for (uint32_t i = 0; i < gcount; i++) {
+            napi_value item, wbuf, tbuf, v;
+            napi_create_object(env, &item);
+            void *cp = NULL;
+            napi_create_buffer_copy(env, groups[i].wire_len, groups[i].wire_ptr, &cp, &wbuf);
+            napi_set_named_property(env, item, "wire", wbuf);
+            napi_get_boolean(env, groups[i].is_delta, &v); napi_set_named_property(env, item, "isDelta", v);
+            napi_get_boolean(env, groups[i].is_plain, &v); napi_set_named_property(env, item, "isPlain", v);
+            napi_get_boolean(env, !groups[i].is_delta && !groups[i].is_plain, &v); napi_set_named_property(env, item, "isFull", v);
+            napi_value ab; void *abp = NULL;
+            napi_create_arraybuffer(env, groups[i].socket_count * sizeof(uint32_t), &abp, &ab);
+            if (groups[i].socket_count > 0) {
+                memcpy(abp, groups[i].socket_ids, groups[i].socket_count * sizeof(uint32_t));
+            }
+            napi_create_typedarray(env, napi_uint32_array, groups[i].socket_count, ab, 0, &tbuf);
+            napi_set_named_property(env, item, "targets", tbuf);
+            napi_set_element(env, arr, i, item);
+        }
+    }
+    if (groups != stack_g) free(groups);
+    if (scratch != stack_s) free(scratch);
+    return arr;
+}
+
+static napi_value fn_state_delta_commit(napi_env env, napi_callback_info info) {
+    size_t argc = 4; napi_value argv[4];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShStateDelta *eng = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&eng));
+    uint32_t sock_id = get_u32(env, argv[1], 0u);
+    ShStateKind kind = (ShStateKind)get_i32(env, argv[2], 0);
+    uint64_t snap_id = 0; bool lossless = false;
+    CHECK_NAPI(env, napi_get_value_bigint_uint64(env, argv[3], &snap_id, &lossless));
+    sh_delta_commit(eng, sock_id, kind, snap_id);
+    napi_value undef; napi_get_undefined(env, &undef);
+    return undef;
+}
+
+static void lobby_finalizer(napi_env env, void *data, void *hint) {
+    (void)env; (void)hint;
+    sh_lobby_destroy((ShLobby *)data);
+}
+
+static napi_value fn_lobby_create(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    uint32_t isess = argc > 0 ? get_u32(env, argv[0], 256u) : 256u;
+    uint32_t iroom = argc > 1 ? get_u32(env, argv[1], 64u) : 64u;
+    ShLobby *l = sh_lobby_create(isess, iroom);
+    if (!l) return NULL;
+    napi_value ext;
+    CHECK_NAPI(env, napi_create_external(env, l, lobby_finalizer, NULL, &ext));
+    return ext;
+}
+
+static napi_value fn_lobby_register_session(napi_env env, napi_callback_info info) {
+    size_t argc = 5; napi_value argv[5];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShLobby *l = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&l));
+    char pid[32] = "", name[48] = ""; size_t ln = 0;
+    napi_get_value_string_utf8(env, argv[1], pid, sizeof(pid), &ln);
+    napi_get_value_string_utf8(env, argv[2], name, sizeof(name), &ln);
+    uint64_t addr = (uint64_t)get_u32(env, argv[3], 0u);
+    int64_t now_ms = (int64_t)get_f64(env, argv[4], 0.0);
+    ShLobbyErr err = SH_LOBBY_OK;
+    int32_t idx = sh_lobby_register_session(l, pid, name, addr, false, now_ms, &err);
+    napi_value out; napi_create_int32(env, idx, &out);
+    return out;
+}
+
+static napi_value fn_lobby_create_room(napi_env env, napi_callback_info info) {
+    size_t argc = 7; napi_value argv[7];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShLobby *l = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&l));
+    int32_t host_idx = get_i32(env, argv[1], -1);
+    ShLobbyRoomCreateOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.mode = (uint8_t)get_i32(env, argv[2], SH_ROOM_COOP);
+    opts.difficulty = (uint8_t)get_i32(env, argv[3], SH_DIFF_FUNNY);
+    opts.capacity = (uint8_t)get_i32(env, argv[4], 4);
+    opts.listed = get_bool(env, argv[5], false);
+    opts.enemy_hp_mul_x100 = 100;
+    opts.enemy_atk_mul_x100 = 100;
+    int64_t now_ms = (int64_t)get_f64(env, argv[6], 0.0);
+    ShLobbyErr err = SH_LOBBY_OK;
+    int32_t ridx = sh_lobby_create_room(l, host_idx, &opts, now_ms, &err);
+    napi_value obj, v;
+    napi_create_object(env, &obj);
+    napi_create_int32(env, ridx, &v); napi_set_named_property(env, obj, "roomIdx", v);
+    napi_create_int32(env, (int32_t)err, &v); napi_set_named_property(env, obj, "err", v);
+    const ShRoom *r = ridx >= 0 ? sh_lobby_get_room(l, ridx) : NULL;
+    if (r) {
+        char code[5]; sh_room_code_unpack(r->code_key, code);
+        napi_create_string_utf8(env, code, 4, &v);
+    } else {
+        napi_get_null(env, &v);
+    }
+    napi_set_named_property(env, obj, "code", v);
+    return obj;
+}
+
+static napi_value fn_lobby_list_rooms_json(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShLobby *l = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&l));
+    char buf[32768];
+    int32_t n = sh_lobby_emit_room_list_json(l, buf, sizeof(buf));
+    if (n < 0) n = 0;
+    napi_value out; napi_create_string_utf8(env, buf, (size_t)n, &out);
+    return out;
+}
+
+static napi_value fn_lobby_emit_presence_json(napi_env env, napi_callback_info info) {
+    size_t argc = 3; napi_value argv[3];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    ShLobby *l = NULL;
+    CHECK_NAPI(env, napi_get_value_external(env, argv[0], (void **)&l));
+    uint64_t seq = (uint64_t)get_f64(env, argv[1], 1.0);
+    int64_t now_ms = (int64_t)get_f64(env, argv[2], 0.0);
+    char buf[256];
+    int32_t n = sh_lobby_emit_presence_json(l, seq, now_ms, buf, sizeof(buf));
+    if (n < 0) n = 0;
+    napi_value out; napi_create_string_utf8(env, buf, (size_t)n, &out);
+    return out;
+}
+
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor props[] = {
         { "hypot", NULL, fn_hypot, NULL, NULL, NULL, napi_default, NULL },
@@ -1161,7 +1567,13 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "battleCreate", NULL, fn_battle_create, NULL, NULL, NULL, napi_default, NULL },
         { "battleCreatePacked", NULL, fn_battle_create_packed, NULL, NULL, NULL, napi_default, NULL },
         { "battleAttachSharedGrid", NULL, fn_battle_attach_shared_grid, NULL, NULL, NULL, napi_default, NULL },
+        { "battleReserve", NULL, fn_battle_reserve, NULL, NULL, NULL, napi_default, NULL },
+        { "battleReset", NULL, fn_battle_reset, NULL, NULL, NULL, napi_default, NULL },
+        { "battleEmitSnap", NULL, fn_battle_emit_snap, NULL, NULL, NULL, napi_default, NULL },
+        { "battleEmitSync", NULL, fn_battle_emit_sync, NULL, NULL, NULL, napi_default, NULL },
+        { "battleEmitDamage", NULL, fn_battle_emit_damage, NULL, NULL, NULL, napi_default, NULL },
         { "poolCreate", NULL, fn_pool_create, NULL, NULL, NULL, napi_default, NULL },
+        { "poolNumaNodes", NULL, fn_pool_numa_nodes, NULL, NULL, NULL, napi_default, NULL },
         { "poolStepBatch", NULL, fn_pool_step_batch, NULL, NULL, NULL, napi_default, NULL },
         { "poolRunBatch", NULL, fn_pool_run_batch, NULL, NULL, NULL, napi_default, NULL },
         { "battleLoadRows", NULL, fn_battle_load_rows, NULL, NULL, NULL, napi_default, NULL },
@@ -1176,6 +1588,22 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "battleRunToEnd", NULL, fn_battle_run_to_end, NULL, NULL, NULL, napi_default, NULL },
         { "battleResult", NULL, fn_battle_result, NULL, NULL, NULL, napi_default, NULL },
         { "battleStateHash", NULL, fn_battle_state_hash, NULL, NULL, NULL, napi_default, NULL },
+        { "wsMaskInplace", NULL, fn_ws_mask_inplace, NULL, NULL, NULL, napi_default, NULL },
+        { "utf8Valid", NULL, fn_utf8_valid, NULL, NULL, NULL, napi_default, NULL },
+        { "netInspectFrame", NULL, fn_net_inspect_frame, NULL, NULL, NULL, napi_default, NULL },
+        { "jsonHashIgnoreServerNow", NULL, fn_json_hash_ignore_server_now, NULL, NULL, NULL, napi_default, NULL },
+        { "stateDeltaCreate", NULL, fn_state_delta_create, NULL, NULL, NULL, napi_default, NULL },
+        { "stateDeltaEnable", NULL, fn_state_delta_enable, NULL, NULL, NULL, napi_default, NULL },
+        { "stateDeltaResetSocket", NULL, fn_state_delta_reset_socket, NULL, NULL, NULL, napi_default, NULL },
+        { "stateDeltaIntern", NULL, fn_state_delta_intern, NULL, NULL, NULL, napi_default, NULL },
+        { "stateDeltaRelease", NULL, fn_state_delta_release, NULL, NULL, NULL, napi_default, NULL },
+        { "stateDeltaPrepareBatch", NULL, fn_state_delta_prepare_batch, NULL, NULL, NULL, napi_default, NULL },
+        { "stateDeltaCommit", NULL, fn_state_delta_commit, NULL, NULL, NULL, napi_default, NULL },
+        { "lobbyCreate", NULL, fn_lobby_create, NULL, NULL, NULL, napi_default, NULL },
+        { "lobbyRegisterSession", NULL, fn_lobby_register_session, NULL, NULL, NULL, napi_default, NULL },
+        { "lobbyCreateRoom", NULL, fn_lobby_create_room, NULL, NULL, NULL, napi_default, NULL },
+        { "lobbyListRoomsJson", NULL, fn_lobby_list_rooms_json, NULL, NULL, NULL, napi_default, NULL },
+        { "lobbyEmitPresenceJson", NULL, fn_lobby_emit_presence_json, NULL, NULL, NULL, napi_default, NULL },
         { "rlCpuFeatures", NULL, fn_rl_cpu_features, NULL, NULL, NULL, napi_default, NULL },
         { "rlSgemmNT", NULL, fn_rl_sgemm_nt, NULL, NULL, NULL, napi_default, NULL },
         { "rlLayerNorm", NULL, fn_rl_layernorm, NULL, NULL, NULL, napi_default, NULL },

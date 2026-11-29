@@ -46,7 +46,8 @@ uint32_t sh_state_hash(const ShBattle *b) {
         h = mix_f64(h, u->hp);
         h = mix_f64(h, u->x);
         h = mix_f64(h, u->y);
-        h = mix_f64(h, u->skill.enabled ? u->skill.sp : 0.0);
+        double sp = (u->has_skill && u->ally_idx >= 0 && b->ally_ranges) ? b->ally_ranges[u->ally_idx].skill.sp : 0.0;
+        h = mix_f64(h, sp);
     }
     h ^= h >> 16;
     h = (uint32_t)(h * 0x85ebca6bu);

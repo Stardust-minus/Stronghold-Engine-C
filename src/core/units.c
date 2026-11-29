@@ -13,6 +13,13 @@ static inline double fin_d(double v, double d) {
     return isfinite(v) ? v : d;
 }
 
+static const ShUnitBase DEFAULT_UNIT_BASE = {
+    .max_hp = 1.0,
+    .aspd = 100.0,
+    .bat = 1.0,
+    .sp_recovery = 1.0
+};
+
 void sh_unit_init_defaults(ShUnit *u) {
     memset(u, 0, sizeof(*u));
     u->player_idx = -1;
@@ -20,12 +27,9 @@ void sh_unit_init_defaults(ShUnit *u) {
     u->blocked_by = -1;
     u->ally_idx = -1;
     u->route_idx = -1;
+    u->spawn_idx = -1;
     u->dir = SH_DIR_RIGHT;
     u->motion = SH_MOTION_GROUND;
-    u->base.max_hp = 1.0;
-    u->base.aspd = 100.0;
-    u->base.bat = 1.0;
-    u->base.sp_recovery = 1.0;
     u->cult_atk = 1.0;
     u->cult_def = 1.0;
     u->cult_hp = 1.0;
@@ -39,12 +43,6 @@ void sh_unit_init_defaults(ShUnit *u) {
     u->death_at = -INFINITY;
     u->respawn_at = INFINITY;
     u->persist_redeploy_mul = 1.0;
-    u->profile.max_targets = 1;
-    u->profile.multi_hit = 1;
-    u->profile.dmg_mul = 1.0;
-    u->profile.splash_mul = 1.0;
-    u->profile.elem_id = -1;
-    u->skill.dmg_type_override = -1;
 }
 
 void sh_unit_mark_dirty(ShUnit *u) {
@@ -52,7 +50,9 @@ void sh_unit_mark_dirty(ShUnit *u) {
 }
 
 static void unit_recalc(const ShBattle *bat_ctx, ShUnit *u) {
-    double prev_max = u->has_stats ? u->s.max_hp : u->base.max_hp;
+    const ShUnitBase *b = sh_unit_base_ro(bat_ctx, u);
+    if (!b) b = &DEFAULT_UNIT_BASE;
+    double prev_max = u->has_stats ? u->s.max_hp : b->max_hp;
 
     double add[SH_ADD_COUNT];
     double mul[SH_MUL_COUNT];
@@ -109,7 +109,6 @@ static void unit_recalc(const ShBattle *bat_ctx, ShUnit *u) {
     if (dp_n) add[SH_ADD_DODGE_PHYS] += (dp_n == 1) ? dp_p : (1.0 - dp_miss);
     if (da_n) add[SH_ADD_DODGE_ARTS] += (da_n == 1) ? da_p : (1.0 - da_miss);
 
-    const ShUnitBase *b = &u->base;
     double b_hp = fin_d(b->max_hp, 1.0);
     if (b_hp <= 0.0) b_hp = 1.0;
     double hp_pct = 1.0 + add[SH_ADD_HP_PCT];
@@ -221,15 +220,21 @@ void sh_unit_refresh_range(ShBattle *b, ShUnit *u) {
     ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
     const ShUnitStats *s = sh_unit_stats(b, u);
     int32_t ext = s->range_extend;
-    ar->range_key_count = sh_absolute_range_keys(
-        ar->rel_range_rc, ar->rel_range_count,
+    int32_t rel_tmp[SH_MAX_RANGE_CELLS * 2];
+    int32_t key_tmp[SH_MAX_RANGE_CELLS];
+    int32_t rcnt = ar->rel_range_count;
+    for (int32_t i = 0; i < rcnt * 2; i++) rel_tmp[i] = (int32_t)ar->rel_range_rc[i];
+    int32_t kn = sh_absolute_range_keys(
+        rel_tmp, rcnt,
         u->tile_r, u->tile_c, (ShDir)u->dir, ext,
-        ar->range_keys, SH_MAX_RANGE_CELLS);
-    memset(ar->range_key_bitmap, 0, sizeof(ar->range_key_bitmap));
-    for (int32_t i = 0; i < ar->range_key_count; i++) {
-        int32_t k = ar->range_keys[i];
-        if (k >= 0 && k < SH_TILES) ar->range_key_bitmap[k] = 1u;
+        key_tmp, SH_MAX_RANGE_CELLS);
+    ar->range_key_count = (int16_t)kn;
+    memset(ar->range_key_bits, 0, sizeof(ar->range_key_bits));
+    for (int32_t i = 0; i < kn; i++) {
+        int32_t k = key_tmp[i];
+        ar->range_keys[i] = (uint16_t)k;
+        if (k >= 0 && k < SH_TILES) ar->range_key_bits[k >> 6] |= (UINT64_C(1) << (k & 63));
     }
-    ar->cached_range_extend = ext;
-    ar->cached_base_extend = s->base_range_extend;
+    ar->cached_range_extend = (int16_t)ext;
+    ar->cached_base_extend = (int16_t)s->base_range_extend;
 }
