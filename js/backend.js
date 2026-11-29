@@ -22,6 +22,269 @@ export const PRIO_CODE = Object.freeze({
 
 const REASON_NAME = ['none', 'cleared', 'timeout', 'forced'];
 
+/* Reusable zero-allocation scratch buffers for single-call packed N-API battle creation */
+let packI32 = new Int32Array(4096);
+let packF64 = new Float64Array(4096);
+let packIi = 0;
+let packFi = 0;
+const rowsCache = new WeakMap();
+
+function ensurePackCap(needI32, needF64) {
+  if (needI32 > packI32.length) {
+    let n = packI32.length;
+    while (n < needI32) n *= 2;
+    const next = new Int32Array(n);
+    next.set(packI32);
+    packI32 = next;
+  }
+  if (needF64 > packF64.length) {
+    let n = packF64.length;
+    while (n < needF64) n *= 2;
+    const next = new Float64Array(n);
+    next.set(packF64);
+    packF64 = next;
+  }
+}
+
+function encodeRows(rows) {
+  let u8 = rowsCache.get(rows);
+  if (u8) return u8;
+  u8 = new Uint8Array(19 * 21);
+  u8.fill(88); // 'X'
+  const rlen = rows.length < 19 ? rows.length : 19;
+  for (let r = 0; r < rlen; r++) {
+    const s = rows[r];
+    if (!s) continue;
+    const clen = s.length < 21 ? s.length : 21;
+    const off = r * 21;
+    for (let c = 0; c < clen; c++) u8[off + c] = s.charCodeAt(c);
+  }
+  rowsCache.set(rows, u8);
+  return u8;
+}
+
+function packBase(b) {
+  let ii = packIi, fi = packFi;
+  packI32[ii++] = b.immunities ?? 0;
+  packI32[ii++] = b.meleeApply ? 1 : 0;
+  packI32[ii++] = b.rank ?? 0;
+  packF64[fi++] = b.maxHp ?? 1000;
+  packF64[fi++] = b.atk ?? 100;
+  packF64[fi++] = b.def ?? 0;
+  packF64[fi++] = b.res ?? 0;
+  packF64[fi++] = b.aspd ?? 100;
+  packF64[fi++] = b.bat ?? 1;
+  packF64[fi++] = b.blockCnt ?? 0;
+  packF64[fi++] = b.moveSpeed ?? 0;
+  packF64[fi++] = b.spRecovery ?? 1;
+  packF64[fi++] = b.tauntLevel ?? 0;
+  packF64[fi++] = b.massLevel ?? 0;
+  packF64[fi++] = b.hpRecoveryPerSec ?? 0;
+  packF64[fi++] = b.cost ?? 10;
+  packF64[fi++] = b.respawnTime ?? 15;
+  packF64[fi++] = b.rangeRadius ?? 0;
+  packF64[fi++] = b.epDamageResistance ?? 0;
+  packF64[fi++] = b.attackWindup ?? 0;
+  packF64[fi++] = b.attackClip ?? 0;
+  packIi = ii;
+  packFi = fi;
+}
+
+function packProfile(p) {
+  let ii = packIi, fi = packFi;
+  const dt = p.dmgType;
+  const pr = p.priority;
+  packI32[ii++] = typeof dt === 'string' ? (DMG_TYPE_CODE[dt] ?? 0) : (dt ?? 0);
+  packI32[ii++] = typeof pr === 'string' ? (PRIO_CODE[pr] ?? 0) : (pr ?? 0);
+  let bm = 0;
+  if (p.ranged) bm |= 1;
+  if (p.canHitFly) bm |= 2;
+  if (p.groundOnly) bm |= 4;
+  if (p.hitSleep) bm |= 8;
+  if (p.blockFree) bm |= 16;
+  if (p.noAttack) bm |= 32;
+  if (p.noAttackUnlessSkill) bm |= 64;
+  if (p.allInRange) bm |= 128;
+  if (p.rangeAoe) bm |= 256;
+  if (p.isHeal) bm |= 512;
+  if (p.healAll) bm |= 1024;
+  if (p.noStopMove) bm |= 2048;
+  packI32[ii++] = bm;
+  packI32[ii++] = p.maxTargets ?? 1;
+  packI32[ii++] = p.multiHit ?? 1;
+  packI32[ii++] = p.elemId ?? -1;
+  packF64[fi++] = p.dmgMul ?? 1;
+  packF64[fi++] = p.splashRadius ?? 0;
+  packF64[fi++] = p.splashMul ?? 1;
+  packF64[fi++] = p.projectileSpeed ?? 0;
+  packF64[fi++] = p.defIgnoreFlat ?? 0;
+  packF64[fi++] = p.defIgnorePct ?? 0;
+  packF64[fi++] = p.resIgnoreFlat ?? 0;
+  packF64[fi++] = p.resIgnorePct ?? 0;
+  packF64[fi++] = p.elemRatio ?? 0;
+  packIi = ii;
+  packFi = fi;
+}
+
+function createPackedHandle(native, spec) {
+  const tiles = Array.isArray(spec.tiles) ? spec.tiles : null;
+  const obstacles = Array.isArray(spec.obstacles) ? spec.obstacles : null;
+  const players = Array.isArray(spec.players) ? spec.players : null;
+  const allies = Array.isArray(spec.allies) ? spec.allies : null;
+  const spawns = Array.isArray(spec.spawns) ? spec.spawns : null;
+  const rows = Array.isArray(spec.rows) ? spec.rows : null;
+
+  const nTiles = tiles ? tiles.length : 0;
+  const nObs = obstacles ? obstacles.length : 0;
+  const nPlayers = players ? players.length : 0;
+  const nAllies = allies ? allies.length : 0;
+  const nSpawns = spawns ? spawns.length : 0;
+
+  ensurePackCap(
+    16 + nTiles * 7 + nObs * 3 + nPlayers * 4 + nAllies * 64 + nSpawns * 64,
+    16 + nAllies * 40 + nSpawns * 64,
+  );
+
+  let ii = 0, fi = 0;
+  packI32[ii++] = (spec.seed ?? 1) | 0;
+  packI32[ii++] = spec.kindCode ?? 0;
+  packI32[ii++] = spec.rect?.r0 ?? 9;
+  packI32[ii++] = spec.rect?.r1 ?? 12;
+  packI32[ii++] = spec.rect?.c0 ?? 0;
+  packI32[ii++] = spec.rect?.c1 ?? 10;
+  let cflags = 0;
+  if (spec.autoFinish ?? true) cflags |= 1;
+  if (spec.rowBottomUp) cflags |= 2;
+  if (spec.hasSharedBoss) cflags |= 4;
+  if (rows) cflags |= 8;
+  packI32[ii++] = cflags;
+  packI32[ii++] = nTiles;
+  packI32[ii++] = nObs;
+  packI32[ii++] = nPlayers;
+  packI32[ii++] = nAllies;
+  packI32[ii++] = nSpawns;
+
+  packF64[fi++] = spec.timeLimit ?? 180;
+  packF64[fi++] = spec.dpInit ?? 10;
+  packF64[fi++] = spec.dpPerSec ?? 1;
+  packF64[fi++] = spec.dpMax ?? 99;
+  packF64[fi++] = spec.startOpCooldown ?? 3;
+  packF64[fi++] = spec.sharedBossHp ?? 0;
+  packF64[fi++] = spec.sharedBossMaxHp ?? 0;
+
+  for (let i = 0; i < nTiles; i++) {
+    const t = tiles[i];
+    packI32[ii++] = t.r;
+    packI32[ii++] = t.c;
+    packI32[ii++] = HEIGHT_CODE[t.height] ?? 0;
+    packI32[ii++] = BUILD_CODE[t.build] ?? 0;
+    packI32[ii++] = PASS_CODE[t.pass] ?? 2;
+    packI32[ii++] = TERRAIN_CODE[t.terrain] ?? 0;
+    packI32[ii++] = SPECIAL_CODE[t.special] ?? 0;
+  }
+
+  for (let i = 0; i < nObs; i++) {
+    const ob = obstacles[i];
+    packI32[ii++] = ob.r;
+    packI32[ii++] = ob.c;
+    packI32[ii++] = ob.kind === 'crate' ? 1 : 0;
+  }
+
+  for (let i = 0; i < nPlayers; i++) {
+    const p = players[i];
+    packI32[ii++] = p.id ?? 0;
+    packI32[ii++] = p.colOffset ?? 0;
+    packI32[ii++] = p.mirror ? 1 : 0;
+    packI32[ii++] = p.coordsField ? 1 : 0;
+  }
+
+  packIi = ii;
+  packFi = fi;
+
+  for (let i = 0; i < nAllies; i++) {
+    const a = allies[i];
+    const range = Array.isArray(a.range) ? a.range : null;
+    const rn = range ? range.length : 0;
+    ensurePackCap(packIi + 32 + rn * 2, packFi + 40);
+    let ai = packIi;
+    packI32[ai++] = a.playerIdx ?? 0;
+    packI32[ai++] = a.kind ?? 0;
+    packI32[ai++] = a.r ?? 9;
+    packI32[ai++] = a.c ?? 2;
+    packI32[ai++] = typeof a.dir === 'string' ? (DIR_CODE[a.dir] ?? 1) : (a.dir ?? 1);
+    packI32[ai++] = (a.ground ?? true) ? 1 : 0;
+    packI32[ai++] = rn;
+    for (let k = 0; k < rn; k++) {
+      packI32[ai++] = range[k][0] | 0;
+      packI32[ai++] = range[k][1] | 0;
+    }
+    packIi = ai;
+    packBase(a.base ?? a);
+    packProfile(a.profile ?? a);
+    const sk = a.skill;
+    if (sk && typeof sk === 'object') {
+      packI32[packIi++] = 1;
+      let sf = ((sk.spType ?? 0) & 0xFF) << 8;
+      if (sk.enabled ?? true) sf |= 1;
+      if (sk.autoCast ?? true) sf |= 2;
+      if (sk.canHitFlyOverride !== undefined) {
+        sf |= 4;
+        if (sk.canHitFlyOverride) sf |= 8;
+      }
+      packI32[packIi++] = sf;
+      packI32[packIi++] = sk.dmgTypeOverride ?? -1;
+      packI32[packIi++] = sk.maxTargetsOverride ?? 0;
+      packI32[packIi++] = sk.rangeExtendBonus ?? 0;
+      packF64[packFi++] = sk.spCost ?? 20;
+      packF64[packFi++] = sk.initSp ?? 0;
+      packF64[packFi++] = sk.duration ?? 10;
+      packF64[packFi++] = sk.atkPctBonus ?? 0;
+      packF64[packFi++] = sk.defPctBonus ?? 0;
+      packF64[packFi++] = sk.aspdBonus ?? 0;
+      packF64[packFi++] = sk.dmgMulOverride ?? 0;
+    } else {
+      packI32[packIi++] = 0;
+    }
+  }
+
+  for (let i = 0; i < nSpawns; i++) {
+    const s = spawns[i];
+    const legs = Array.isArray(s.legs) ? s.legs : null;
+    const ln = legs ? legs.length : 0;
+    ensurePackCap(packIi + 24 + ln * 3, packFi + 36 + ln * 3);
+    let si = packIi, sf = packFi;
+    packI32[si++] = s.playerIdx ?? 0;
+    packI32[si++] = s.defId ?? 0;
+    packI32[si++] = (s.motion === 'FLY' || s.motion === 1) ? 1 : 0;
+    let sflags = 0;
+    if (s.isBoss) sflags |= 1;
+    if (s.precounted ?? true) sflags |= 2;
+    if (s.allowDiagonal ?? true) sflags |= 4;
+    packI32[si++] = sflags;
+    packI32[si++] = s.blockWeight ?? 1;
+    packI32[si++] = s.lpr ?? 1;
+    packI32[si++] = ln;
+    packF64[sf++] = s.time ?? 0;
+    packF64[sf++] = s.x ?? 10;
+    packF64[sf++] = s.y ?? 9;
+    for (let l = 0; l < ln; l++) {
+      const lg = legs[l];
+      packI32[si++] = lg.type ?? 0;
+      packI32[si++] = lg.r ?? 9;
+      packI32[si++] = lg.c ?? 2;
+      packF64[sf++] = lg.waitTime ?? 0;
+      packF64[sf++] = lg.ox ?? 0;
+      packF64[sf++] = lg.oy ?? 0;
+    }
+    packIi = si;
+    packFi = sf;
+    packBase(s.base ?? s);
+    packProfile(s.profile ?? s);
+  }
+
+  return native.battleCreatePacked(packI32, packIi, packF64, packFi, rows ? encodeRows(rows) : null);
+}
+
 /** Resolve requested backend mode from explicit option or SP_ENGINE_BACKEND env var. */
 export function resolveMode(mode, env = process.env) {
   const raw = String(mode ?? env.SP_ENGINE_BACKEND ?? 'c').trim().toLowerCase();
@@ -33,6 +296,10 @@ export function resolveMode(mode, env = process.env) {
 export class NativeBattle {
   constructor(native, spec = {}) {
     this._n = native;
+    if (native.battleCreatePacked) {
+      this._h = createPackedHandle(native, spec);
+      return;
+    }
     this._h = native.battleCreate({
       seed: spec.seed ?? 1,
       kind: spec.kindCode ?? 0,

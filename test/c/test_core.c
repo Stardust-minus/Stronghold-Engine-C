@@ -124,6 +124,6 @@ int main(void) {
     test_detmath_and_rng();
     test_battle_determinism();
     test_rl_simd();
-    printf("[test_core] ALL C11 CORE TESTS PASSED (cpu_features=0x%x)\n", sh_rl_cpu_features());
+    printf("[test_core] ALL C23 CORE TESTS PASSED (cpu_features=0x%x)\n", sh_rl_cpu_features());
     return 0;
 }

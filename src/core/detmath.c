@@ -69,13 +69,20 @@ double sh_hypot(double x, double y) {
 }
 
 double sh_round_half_even(double x) {
+#if defined(__SSE4_1__)
+    if (!isfinite(x)) return x;
+    __m128d v = _mm_set_sd(x);
+    __m128d r = _mm_round_sd(v, v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    return _mm_cvtsd_f64(r) + 0.0;
+#else
     if (!isfinite(x)) return x;
     double ax = fabs(x);
-    if (ax >= 4503599627370496.0) return x + 0.0; /* >= 2^52: already even integer */
+    if (ax >= 4503599627370496.0) return x + 0.0;
     double f = floor(x);
     if (x - f != 0.5) return sh_js_round(x) + 0.0;
     int64_t fi = (int64_t)f;
     return ((fi & 1) == 0 ? f : f + 1.0) + 0.0;
+#endif
 }
 
 /* ---- integer powers (Dekker double-double, no FMA) ---------------------- */

@@ -18,6 +18,8 @@ void sh_unit_init_defaults(ShUnit *u) {
     u->player_idx = -1;
     u->owner_slot = -1;
     u->blocked_by = -1;
+    u->ally_idx = -1;
+    u->route_idx = -1;
     u->dir = SH_DIR_RIGHT;
     u->motion = SH_MOTION_GROUND;
     u->base.max_hp = 1.0;
@@ -43,8 +45,6 @@ void sh_unit_init_defaults(ShUnit *u) {
     u->profile.splash_mul = 1.0;
     u->profile.elem_id = -1;
     u->skill.dmg_type_override = -1;
-    u->cached_range_extend = -1;
-    u->cached_base_extend = -1;
 }
 
 void sh_unit_mark_dirty(ShUnit *u) {
@@ -216,19 +216,20 @@ bool sh_unit_is_flying(const ShBattle *b, ShUnit *u) {
     return u->motion == SH_MOTION_FLY || (s->flags & SH_FLAG_FLOAT) != 0u;
 }
 
-void sh_unit_refresh_range(const ShBattle *b, ShUnit *u) {
-    if (!u) return;
+void sh_unit_refresh_range(ShBattle *b, ShUnit *u) {
+    if (!b || !u || u->ally_idx < 0 || !b->ally_ranges) return;
+    ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
     const ShUnitStats *s = sh_unit_stats(b, u);
     int32_t ext = s->range_extend;
-    u->range_key_count = sh_absolute_range_keys(
-        u->rel_range_rc, u->rel_range_count,
+    ar->range_key_count = sh_absolute_range_keys(
+        ar->rel_range_rc, ar->rel_range_count,
         u->tile_r, u->tile_c, (ShDir)u->dir, ext,
-        u->range_keys, SH_MAX_RANGE_CELLS);
-    memset(u->range_key_bitmap, 0, sizeof(u->range_key_bitmap));
-    for (int32_t i = 0; i < u->range_key_count; i++) {
-        int32_t k = u->range_keys[i];
-        if (k >= 0 && k < SH_TILES) u->range_key_bitmap[k] = 1u;
+        ar->range_keys, SH_MAX_RANGE_CELLS);
+    memset(ar->range_key_bitmap, 0, sizeof(ar->range_key_bitmap));
+    for (int32_t i = 0; i < ar->range_key_count; i++) {
+        int32_t k = ar->range_keys[i];
+        if (k >= 0 && k < SH_TILES) ar->range_key_bitmap[k] = 1u;
     }
-    u->cached_range_extend = ext;
-    u->cached_base_extend = s->base_range_extend;
+    ar->cached_range_extend = ext;
+    ar->cached_base_extend = s->base_range_extend;
 }

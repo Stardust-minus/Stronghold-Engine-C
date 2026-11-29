@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zero-dependency pure C11 build script for Stronghold-Engine-C
+# Zero-dependency pure C23/C17 build script for Stronghold-Engine-C
 # Works without make, cmake, or node-gyp — only requires gcc (or clang) + node.
 set -euo pipefail
 
@@ -12,16 +12,31 @@ NODE="${NODE:-node}"
 BUILD_DIR="build"
 mkdir -p "$BUILD_DIR"
 
-DET_FLAGS=(-std=c11 -O3 -ffp-contract=off -fno-fast-math -fPIC -fvisibility=hidden
+# Prefer C23 (-std=c23 on GCC 14+/Clang 18+, -std=c2x on GCC 13, fallback -std=c17)
+CSTD="-std=c17"
+if "$CC" -std=c23 -x c - -fsyntax-only <<<'int main(void){return 0;}' 2>/dev/null; then
+  CSTD="-std=c23"
+elif "$CC" -std=c2x -x c - -fsyntax-only <<<'int main(void){return 0;}' 2>/dev/null; then
+  CSTD="-std=c2x"
+fi
+
+if command -v make >/dev/null 2>&1; then
+  LTO_FLAG="-flto=auto"
+else
+  # Without GNU make in PATH, GCC's lto-wrapper runs LTRANS serially; -flto=1 avoids the benign warning.
+  LTO_FLAG="-flto=1"
+fi
+
+DET_FLAGS=("$CSTD" -O3 -ffp-contract=off -fno-fast-math -fPIC -fvisibility=hidden
            -fno-semantic-interposition -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude)
 
-RL_SIMD_FLAGS=(-std=c11 -O3 -fPIC -fvisibility=hidden -fno-semantic-interposition
+RL_SIMD_FLAGS=("$CSTD" -O3 -fPIC -fvisibility=hidden -fno-semantic-interposition
                -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude)
 ARCH="$(uname -m)"
 if [[ "$ARCH" == "x86_64" ]]; then
-  # SSE4.1 gives 1-cycle IEEE-754 exact roundsd (floor/ceil) without FMA or fast-math
-  DET_FLAGS+=(-msse4.1 -flto)
-  RL_SIMD_FLAGS+=(-mavx2 -mfma -flto)
+  # SSE4.1 gives 3-cycle IEEE-754 exact roundsd (floor/ceil/roundHalfEven) without FMA or fast-math
+  DET_FLAGS+=(-msse4.1 "$LTO_FLAG")
+  RL_SIMD_FLAGS+=(-mavx2 -mfma "$LTO_FLAG")
 fi
 
 CORE_SRCS=(
@@ -48,7 +63,7 @@ RL_OBJ="$BUILD_DIR/rl_rl_kernels.o"
 "$CC" "${RL_SIMD_FLAGS[@]}" -c src/core/rl_kernels.c -o "$RL_OBJ"
 
 "$AR" rcs "$BUILD_DIR/libstronghold.a" "${CORE_OBJS[@]}" "$RL_OBJ"
-"$CC" -O3 -flto -fno-semantic-interposition -Wl,-Bsymbolic -shared -o "$BUILD_DIR/libstronghold.so" "${CORE_OBJS[@]}" "$RL_OBJ" -lm
+"$CC" -O3 "$LTO_FLAG" -fno-semantic-interposition -Wl,-Bsymbolic -shared -o "$BUILD_DIR/libstronghold.so" "${CORE_OBJS[@]}" "$RL_OBJ" -lm
 
 NODE_EXEC="$("$NODE" -p "process.execPath")"
 NODE_PREFIX="$(dirname "$(dirname "$NODE_EXEC")")"
@@ -62,4 +77,4 @@ fi
 
 "$CC" "${DET_FLAGS[@]}" test/c/test_core.c "${CORE_OBJS[@]}" "$RL_OBJ" -lm -o "$BUILD_DIR/test_core"
 
-echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, test_core (arch=$ARCH)"
+echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, test_core (arch=$ARCH, std=$CSTD)"

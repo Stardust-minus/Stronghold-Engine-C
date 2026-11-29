@@ -86,12 +86,13 @@ static double unit_resist_value(const ShBattle *b, const ShUnit *u) {
 }
 
 bool sh_unit_remove_buff_idx(ShBattle *b, ShUnit *u, int32_t idx) {
-    (void)b;
     if (!u || idx < 0 || idx >= u->buff_count) return false;
     if (idx < u->buff_count - 1) {
         memmove(&u->buff_ids[idx], &u->buff_ids[idx + 1], (size_t)(u->buff_count - 1 - idx) * sizeof(int32_t));
     }
     u->buff_count--;
+    if (b && u->buff_count == 0 && b->active_buff_units > 0) b->active_buff_units--;
+    if (b && u->side == SH_SIDE_ALLY) { b->block_zone_dirty = true; b->block_gen++; }
     u->dirty = true;
     return true;
 }
@@ -146,8 +147,10 @@ bool sh_unit_add_buff(ShBattle *b, ShUnit *u, const ShBuff *in) {
     if (u->buff_count >= SH_MAX_BUFFS_PER_UNIT) return false;
     int32_t bslot = alloc_buff_slot(b);
     if (bslot < 0) return false;
+    if (u->buff_count == 0) b->active_buff_units++;
     b->buff_pool[bslot] = nb;
     u->buff_ids[u->buff_count++] = bslot;
+    if (u->side == SH_SIDE_ALLY) { b->block_zone_dirty = true; b->block_gen++; }
     u->dirty = true;
     return true;
 }

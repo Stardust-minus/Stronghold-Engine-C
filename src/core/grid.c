@@ -8,6 +8,23 @@
 #include <string.h>
 
 static const int32_t FOUR_WAYS[4][2] = { { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } };
+static const int32_t FOUR_OFF[4] = { SH_COLS, 1, -SH_COLS, -1 };
+
+static uint8_t TILE_R[SH_TILES];
+static uint8_t TILE_C[SH_TILES];
+static bool TILE_LUT_INIT = false;
+
+static void init_tile_lut(void) {
+    if (TILE_LUT_INIT) return;
+    for (int32_t r = 0; r < SH_ROWS; r++) {
+        for (int32_t c = 0; c < SH_COLS; c++) {
+            int32_t k = r * SH_COLS + c;
+            TILE_R[k] = (uint8_t)r;
+            TILE_C[k] = (uint8_t)c;
+        }
+    }
+    TILE_LUT_INIT = true;
+}
 
 /* =========================================================================
  * Direction helpers (server/sim/dir.js)
@@ -100,6 +117,7 @@ static inline bool tile_is_blockable(const ShTile *t) {
 }
 
 void sh_grid_init(ShGrid *g, ShRect rect) {
+    init_tile_lut();
     g->rect = rect;
     memset(g->obstacle, 0, sizeof(g->obstacle));
     g->version = 0;
@@ -209,11 +227,12 @@ bool sh_grid_blockable(const ShGrid *g, int32_t r, int32_t c) {
  * Official SPFA Flow Field + Preference Smoothing (server/sim/grid.js)
  * ========================================================================= */
 
-static void run_spfa(const ShGrid *g, int32_t dest, bool ignore, const uint8_t *penalty,
+static void run_spfa(const ShGrid *g, const uint8_t walk_ok[SH_TILES], int32_t dest, bool ignore,
+                     const uint8_t *penalty,
                      int32_t dist[SH_TILES], int16_t parent[SH_TILES], int16_t pen[SH_TILES]) {
     uint8_t in_q[SH_TILES];
-    int16_t q[SH_TILES * 4 + 8];
-    const int32_t q_cap = SH_TILES * 4 + 8;
+    int16_t q[1024]; /* power-of-2 ring buffer: zero memmove */
+    const int32_t r0 = g->rect.r0, r1 = g->rect.r1, c0 = g->rect.c0, c1 = g->rect.c1;
 
     for (int32_t i = 0; i < SH_TILES; i++) {
         dist[i] = -1;
@@ -222,36 +241,33 @@ static void run_spfa(const ShGrid *g, int32_t dest, bool ignore, const uint8_t *
         in_q[i] = 0;
     }
 
-    int32_t qh = 0, qt = 0;
+    uint32_t qh = 0, qt = 0;
     dist[dest] = 0;
-    q[qt++] = (int16_t)dest;
+    q[qt++ & 1023u] = (int16_t)dest;
     in_q[dest] = 1;
 
-    while (qh < qt) {
-        int32_t cur = q[qh++];
+    while (qh != qt) {
+        int32_t cur = q[qh++ & 1023u];
         in_q[cur] = 0;
-        int32_t r = cur / SH_COLS;
-        int32_t c = cur - r * SH_COLS;
+        int32_t r = TILE_R[cur];
+        int32_t c = TILE_C[cur];
+        int32_t dcur = dist[cur];
+        int16_t pcur = pen[cur];
         for (int32_t i = 0; i < 4; i++) {
             int32_t nr = r + FOUR_WAYS[i][0];
             int32_t nc = c + FOUR_WAYS[i][1];
-            if (!sh_grid_walkable(g, nr, nc, ignore)) continue;
-            int32_t nb = nr * SH_COLS + nc;
+            if (nr < r0 || nr > r1 || nc < c0 || nc > c1) continue;
+            int32_t nb = cur + FOUR_OFF[i];
+            if (!walk_ok[nb]) continue;
             int32_t step_cost = (!ignore && (g->obstacle[nb] & SH_OB_CRATE)) ? SH_OBSTACLE_COST : 1;
-            int32_t nd = dist[cur] + step_cost;
-            int16_t np = penalty ? (int16_t)(pen[cur] + (int16_t)penalty[nb]) : 0;
+            int32_t nd = dcur + step_cost;
+            int16_t np = penalty ? (int16_t)(pcur + (int16_t)penalty[nb]) : 0;
             if (dist[nb] < 0 || nd < dist[nb] || (nd == dist[nb] && np < pen[nb])) {
                 dist[nb] = nd;
                 pen[nb] = np;
                 parent[nb] = (int16_t)cur;
                 if (!in_q[nb]) {
-                    if (qt >= q_cap) {
-                        int32_t rem = qt - qh;
-                        memmove(q, q + qh, (size_t)rem * sizeof(int16_t));
-                        qt = rem;
-                        qh = 0;
-                    }
-                    q[qt++] = (int16_t)nb;
+                    q[qt++ & 1023u] = (int16_t)nb;
                     in_q[nb] = 1;
                 }
             }
@@ -260,8 +276,8 @@ static void run_spfa(const ShGrid *g, int32_t dest, bool ignore, const uint8_t *
 }
 
 typedef struct RayCtx {
-    const ShGrid *g;
-    bool ignore;
+    const uint8_t *ray_ok;
+    const uint8_t *unblockable;
     bool use_pref;
     const int32_t *dist;
     const int16_t *on_chain;
@@ -269,43 +285,41 @@ typedef struct RayCtx {
     int32_t to;
 } RayCtx;
 
-static inline bool ray_clear_tile(const RayCtx *ctx, int32_t r, int32_t c) {
-    if (!sh_grid_walkable(ctx->g, r, c, ctx->ignore)) return false;
-    int32_t k = r * SH_COLS + c;
-    if (!ctx->ignore && (ctx->g->obstacle[k] & SH_OB_CRATE)) return false;
+static inline bool ray_clear_k(const RayCtx *ctx, int32_t k) {
+    if (!ctx->ray_ok[k]) return false;
     if (!ctx->use_pref) return true;
-    return !ctx->g->unblockable[k] || (ctx->on_chain[k] == ctx->from && ctx->dist[k] >= ctx->dist[ctx->to]);
+    return !ctx->unblockable[k] || (ctx->on_chain[k] == ctx->from && ctx->dist[k] >= ctx->dist[ctx->to]);
 }
 
 static bool bresenham_clear(int32_t a, int32_t b, const RayCtx *ctx) {
-    int32_t r = a / SH_COLS, c = a - r * SH_COLS;
-    int32_t r1 = b / SH_COLS, c1 = b - r1 * SH_COLS;
+    int32_t r = TILE_R[a], c = TILE_C[a];
+    int32_t r1 = TILE_R[b], c1 = TILE_C[b];
     int32_t dr = abs(r1 - r), dc = abs(c1 - c);
     int32_t sr = r1 > r ? 1 : -1, sc = c1 > c ? 1 : -1;
     int32_t err = dc - dr;
-    if (!ray_clear_tile(ctx, r, c)) return false;
+    if (!ray_clear_k(ctx, a)) return false;
     while (r != r1 || c != c1) {
         int32_t e2 = 2 * err;
         int32_t nr = r, nc = c;
         if (e2 > -dr) { err -= dr; nc += sc; }
         if (e2 < dc)  { err += dc; nr += sr; }
-        if (nr != r && nc != c && !(ray_clear_tile(ctx, nr, c) && ray_clear_tile(ctx, r, nc))) return false;
+        if (nr != r && nc != c && !(ray_clear_k(ctx, nr * SH_COLS + c) && ray_clear_k(ctx, r * SH_COLS + nc))) return false;
         r = nr; c = nc;
-        if (!ray_clear_tile(ctx, r, c)) return false;
+        if (!ray_clear_k(ctx, r * SH_COLS + c)) return false;
     }
     return true;
 }
 
 static bool segment_clear(int32_t a, int32_t b, const RayCtx *ctx) {
-    int32_t r = a / SH_COLS, c = a - r * SH_COLS;
-    int32_t r1 = b / SH_COLS, c1 = b - r1 * SH_COLS;
+    int32_t r = TILE_R[a], c = TILE_C[a];
+    int32_t r1 = TILE_R[b], c1 = TILE_C[b];
     if (r != r1 && c != c1) return false;
     int32_t sr = (r1 > r) - (r1 < r);
     int32_t sc = (c1 > c) - (c1 < c);
-    if (!ray_clear_tile(ctx, r, c)) return false;
+    if (!ray_clear_k(ctx, a)) return false;
     while (r != r1 || c != c1) {
         r += sr; c += sc;
-        if (!ray_clear_tile(ctx, r, c)) return false;
+        if (!ray_clear_k(ctx, r * SH_COLS + c)) return false;
     }
     return true;
 }
@@ -337,19 +351,19 @@ static void smooth_chains(const int16_t parent[SH_TILES], const int32_t dist[SH_
 }
 
 static bool on_segment(int32_t a, int32_t b, int32_t c) {
-    int32_t ar = a / SH_COLS, ac = a - ar * SH_COLS;
-    int32_t br = b / SH_COLS, bc = b - br * SH_COLS;
-    int32_t cr = c / SH_COLS, cc = c - cr * SH_COLS;
+    int32_t ar = TILE_R[a], ac = TILE_C[a];
+    int32_t br = TILE_R[b], bc = TILE_C[b];
+    int32_t cr = TILE_R[c], cc = TILE_C[c];
     return (br - ar) * (cc - ac) == (bc - ac) * (cr - ar) &&
            (br - ar) * (cr - br) + (bc - ac) * (cc - bc) > 0;
 }
 
 static int32_t cross_tiles_sum(int32_t a, int32_t b, const uint8_t arr[SH_TILES]) {
-    int32_t r = a / SH_COLS, c = a - r * SH_COLS;
-    int32_t r1 = b / SH_COLS, c1 = b - r1 * SH_COLS;
+    int32_t r = TILE_R[a], c = TILE_C[a];
+    int32_t r1 = TILE_R[b], c1 = TILE_C[b];
     int32_t dy = abs(r1 - r), dx = abs(c1 - c);
     int32_t sr = r1 > r ? 1 : -1, sc = c1 > c ? 1 : -1;
-    int32_t sum = -(int32_t)arr[a] + (int32_t)arr[r * SH_COLS + c];
+    int32_t sum = 0;
     int32_t kx = 1, ky = 1;
     while (r != r1 || c != c1) {
         bool has_x = (kx <= dx);
@@ -366,6 +380,7 @@ static int32_t cross_tiles_sum(int32_t a, int32_t b, const uint8_t arr[SH_TILES]
 
 static void build_flow_field(const ShGrid *g, int32_t er, int32_t ec,
                              bool allow_diagonal, bool ignore, ShFlowField *f) {
+    init_tile_lut();
     f->version = g->version;
     f->allow_diagonal = allow_diagonal;
     f->ignore_obstacles = ignore;
@@ -388,19 +403,37 @@ static void build_flow_field(const ShGrid *g, int32_t er, int32_t ec,
     int32_t dest = er * SH_COLS + ec;
     f->dest = dest;
 
+    /* Precompute flat walk_ok / ray_ok tables once per build (zero bounds/struct checks in inner SPFA/Bresenham) */
+    uint8_t walk_ok[SH_TILES];
+    uint8_t ray_ok[SH_TILES];
+    memset(walk_ok, 0, sizeof(walk_ok));
+    memset(ray_ok, 0, sizeof(ray_ok));
+    for (int32_t r = g->rect.r0; r <= g->rect.r1; r++) {
+        int32_t base = r * SH_COLS;
+        for (int32_t c = g->rect.c0; c <= g->rect.c1; c++) {
+            int32_t k = base + c;
+            if (g->tiles[k].pass != SH_PASS_ALL) continue;
+            uint8_t ob = g->obstacle[k];
+            if (ignore || !(ob & SH_OB_BLOCK)) {
+                walk_ok[k] = 1u;
+                if (ignore || !(ob & SH_OB_CRATE)) ray_ok[k] = 1u;
+            }
+        }
+    }
+
     int32_t off_dist[SH_TILES];
     int16_t off_parent[SH_TILES], off_pen[SH_TILES];
-    run_spfa(g, dest, ignore, NULL, off_dist, off_parent, off_pen);
-    run_spfa(g, dest, ignore, g->unblockable, f->dist, f->parent, f->pen);
+    run_spfa(g, walk_ok, dest, ignore, NULL, off_dist, off_parent, off_pen);
+    run_spfa(g, walk_ok, dest, ignore, g->unblockable, f->dist, f->parent, f->pen);
 
     int16_t on_chain[SH_TILES];
     for (int32_t i = 0; i < SH_TILES; i++) on_chain[i] = -1;
 
-    RayCtx ctx_o = { g, ignore, false, f->dist, on_chain, -1, -1 };
+    RayCtx ctx_o = { ray_ok, g->unblockable, false, f->dist, on_chain, -1, -1 };
     smooth_chains(off_parent, f->dist, allow_diagonal, &ctx_o, on_chain, f->official);
 
     int16_t next_p[SH_TILES];
-    RayCtx ctx_p = { g, ignore, true, f->dist, on_chain, -1, -1 };
+    RayCtx ctx_p = { ray_ok, g->unblockable, true, f->dist, on_chain, -1, -1 };
     smooth_chains(f->parent, f->dist, allow_diagonal, &ctx_p, on_chain, next_p);
 
     int16_t order[SH_TILES];

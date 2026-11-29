@@ -710,6 +710,260 @@ static napi_value fn_battle_state_hash(napi_env env, napi_callback_info info) {
     return out;
 }
 
+static bool unpack_base(const int32_t *iv, size_t ilen, size_t *ii,
+                        const double *fv, size_t flen, size_t *fi, ShUnitBase *base) {
+    if (*ii + 3 > ilen || *fi + 18 > flen) return false;
+    memset(base, 0, sizeof(*base));
+    base->immunities = (uint32_t)iv[(*ii)++];
+    base->melee_apply = iv[(*ii)++] != 0;
+    base->rank = (uint8_t)iv[(*ii)++];
+    const double *f = fv + *fi;
+    *fi += 18;
+    base->max_hp = f[0];
+    base->atk = f[1];
+    base->def = f[2];
+    base->res = f[3];
+    base->aspd = f[4];
+    base->bat = f[5];
+    base->block_cnt = f[6];
+    base->move_speed = f[7];
+    base->sp_recovery = f[8];
+    base->taunt_level = f[9];
+    base->mass_level = f[10];
+    base->hp_recovery_per_sec = f[11];
+    base->cost = f[12];
+    base->respawn_time = f[13];
+    base->range_radius = f[14];
+    base->ep_damage_resistance = f[15];
+    base->attack_windup = f[16];
+    base->attack_clip = f[17];
+    return true;
+}
+
+static bool unpack_profile(const int32_t *iv, size_t ilen, size_t *ii,
+                           const double *fv, size_t flen, size_t *fi, ShAttackProfile *p) {
+    if (*ii + 6 > ilen || *fi + 9 > flen) return false;
+    memset(p, 0, sizeof(*p));
+    p->dmg_type = (uint8_t)iv[(*ii)++];
+    p->priority = (uint8_t)iv[(*ii)++];
+    uint32_t bm = (uint32_t)iv[(*ii)++];
+    p->ranged = (bm & (1u << 0)) != 0u;
+    p->can_hit_fly = (bm & (1u << 1)) != 0u;
+    p->ground_only = (bm & (1u << 2)) != 0u;
+    p->hit_sleep = (bm & (1u << 3)) != 0u;
+    p->block_free = (bm & (1u << 4)) != 0u;
+    p->no_attack = (bm & (1u << 5)) != 0u;
+    p->no_attack_unless_skill = (bm & (1u << 6)) != 0u;
+    p->all_in_range = (bm & (1u << 7)) != 0u;
+    p->range_aoe = (bm & (1u << 8)) != 0u;
+    p->is_heal = (bm & (1u << 9)) != 0u;
+    p->heal_all = (bm & (1u << 10)) != 0u;
+    p->no_stop_move = (bm & (1u << 11)) != 0u;
+    p->max_targets = iv[(*ii)++];
+    p->multi_hit = iv[(*ii)++];
+    p->elem_id = iv[(*ii)++];
+    const double *f = fv + *fi;
+    *fi += 9;
+    p->dmg_mul = f[0];
+    p->splash_radius = f[1];
+    p->splash_mul = f[2];
+    p->projectile_speed = f[3];
+    p->def_ignore_flat = f[4];
+    p->def_ignore_pct = f[5];
+    p->res_ignore_flat = f[6];
+    p->res_ignore_pct = f[7];
+    p->elem_ratio = f[8];
+    return true;
+}
+
+/* Single-call zero-property-lookup binary battle creation:
+ * battleCreatePacked(i32Buf, i32Len, f64Buf, f64Len, u8RowsOrNull) -> External<ShBattle> */
+static napi_value fn_battle_create_packed(napi_env env, napi_callback_info info) {
+    size_t argc = 5; napi_value argv[5];
+    CHECK_NAPI(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    if (argc < 4) { napi_throw_type_error(env, NULL, "battleCreatePacked requires at least 4 arguments"); return NULL; }
+
+    napi_typedarray_type itype, ftype;
+    size_t icap = 0, fcap = 0;
+    void *idata = NULL, *fdata = NULL;
+    if (napi_get_typedarray_info(env, argv[0], &itype, &icap, &idata, NULL, NULL) != napi_ok || itype != napi_int32_array ||
+        napi_get_typedarray_info(env, argv[2], &ftype, &fcap, &fdata, NULL, NULL) != napi_ok || ftype != napi_float64_array) {
+        napi_throw_type_error(env, NULL, "Expected Int32Array and Float64Array");
+        return NULL;
+    }
+    int32_t ilen_arg = get_i32(env, argv[1], (int32_t)icap);
+    int32_t flen_arg = get_i32(env, argv[3], (int32_t)fcap);
+    size_t ilen = (ilen_arg >= 0 && (size_t)ilen_arg <= icap) ? (size_t)ilen_arg : icap;
+    size_t flen = (flen_arg >= 0 && (size_t)flen_arg <= fcap) ? (size_t)flen_arg : fcap;
+    const int32_t *iv = (const int32_t *)idata;
+    const double *fv = (const double *)fdata;
+
+    if (ilen < 12 || flen < 7) { napi_throw_range_error(env, NULL, "Packed battle header truncated"); return NULL; }
+
+    size_t ii = 0, fi = 0;
+    ShBattleConfig cfg;
+    sh_battle_config_default(&cfg);
+    cfg.seed = (uint32_t)iv[ii++];
+    cfg.kind = (uint8_t)iv[ii++];
+    cfg.rect.r0 = iv[ii++];
+    cfg.rect.r1 = iv[ii++];
+    cfg.rect.c0 = iv[ii++];
+    cfg.rect.c1 = iv[ii++];
+    uint32_t cflags = (uint32_t)iv[ii++];
+    cfg.auto_finish = (cflags & 1u) != 0u;
+    cfg.row_bottom_up_deploy = (cflags & 2u) != 0u;
+    cfg.has_shared_boss = (cflags & 4u) != 0u;
+    bool has_rows = (cflags & 8u) != 0u;
+    int32_t n_tiles = iv[ii++];
+    int32_t n_obstacles = iv[ii++];
+    int32_t n_players = iv[ii++];
+    int32_t n_allies = iv[ii++];
+    int32_t n_spawns = iv[ii++];
+
+    cfg.time_limit = fv[fi++];
+    cfg.dp_init = fv[fi++];
+    cfg.dp_per_sec = fv[fi++];
+    cfg.dp_max = fv[fi++];
+    cfg.start_op_cooldown = fv[fi++];
+    cfg.shared_boss_hp = fv[fi++];
+    cfg.shared_boss_max_hp = fv[fi++];
+
+    ShBattle *b = sh_battle_create(&cfg);
+    if (!b) { napi_throw_error(env, NULL, "OOM"); return NULL; }
+
+    if (has_rows && argc >= 5) {
+        napi_typedarray_type utype;
+        size_t ulen = 0;
+        void *udata = NULL;
+        if (napi_get_typedarray_info(env, argv[4], &utype, &ulen, &udata, NULL, NULL) == napi_ok &&
+            utype == napi_uint8_array && ulen >= SH_TILES) {
+            const uint8_t *u8 = (const uint8_t *)udata;
+            char rbuf[SH_ROWS][SH_COLS + 1];
+            const char *ptrs[SH_ROWS];
+            for (int32_t r = 0; r < SH_ROWS; r++) {
+                memcpy(rbuf[r], u8 + r * SH_COLS, SH_COLS);
+                rbuf[r][SH_COLS] = '\0';
+                ptrs[r] = rbuf[r];
+            }
+            sh_grid_load_default_rows(&b->grid, ptrs, SH_ROWS);
+        }
+    }
+
+    for (int32_t i = 0; i < n_tiles; i++) {
+        if (ii + 7 > ilen) { sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated tiles"); return NULL; }
+        int32_t r = iv[ii++], c = iv[ii++];
+        ShTile t = {
+            (uint8_t)iv[ii++], (uint8_t)iv[ii++], (uint8_t)iv[ii++],
+            (uint8_t)iv[ii++], (uint8_t)iv[ii++], 0
+        };
+        sh_grid_set_tile(&b->grid, r, c, t);
+    }
+    if (n_tiles > 0) sh_grid_finalize_tiles(&b->grid);
+
+    for (int32_t i = 0; i < n_obstacles; i++) {
+        if (ii + 3 > ilen) { sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated obstacles"); return NULL; }
+        int32_t r = iv[ii++], c = iv[ii++], is_crate = iv[ii++];
+        sh_grid_set_obstacle(&b->grid, r, c, true, is_crate != 0);
+    }
+
+    for (int32_t i = 0; i < n_players; i++) {
+        if (ii + 4 > ilen) { sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated players"); return NULL; }
+        int32_t pid = iv[ii++], coff = iv[ii++], mir = iv[ii++], cf = iv[ii++];
+        sh_battle_add_player(b, pid, coff, mir != 0, cf != 0);
+    }
+
+    int32_t rel_rc[SH_MAX_RANGE_CELLS * 2];
+    for (int32_t i = 0; i < n_allies; i++) {
+        if (ii + 7 > ilen) { sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated ally"); return NULL; }
+        int32_t p_idx = iv[ii++];
+        ShUnitKind kind = (ShUnitKind)iv[ii++];
+        int32_t r = iv[ii++], c = iv[ii++];
+        ShDir dir = (ShDir)iv[ii++];
+        bool ground = iv[ii++] != 0;
+        int32_t rn = iv[ii++];
+        if (rn < 0 || ii + (size_t)rn * 2 > ilen) { sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated ally range"); return NULL; }
+        int32_t rkeep = rn < SH_MAX_RANGE_CELLS ? rn : SH_MAX_RANGE_CELLS;
+        if (rkeep > 0) memcpy(rel_rc, iv + ii, (size_t)rkeep * 2 * sizeof(int32_t));
+        ii += (size_t)rn * 2;
+
+        ShUnitBase base;
+        ShAttackProfile prof;
+        if (!unpack_base(iv, ilen, &ii, fv, flen, &fi, &base) ||
+            !unpack_profile(iv, ilen, &ii, fv, flen, &fi, &prof)) {
+            sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated ally stats"); return NULL;
+        }
+        if (ii + 1 > ilen) { sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated ally skill flag"); return NULL; }
+        int32_t has_sk = iv[ii++];
+        ShSkill sk;
+        memset(&sk, 0, sizeof(sk));
+        sk.dmg_type_override = -1;
+        if (has_sk) {
+            if (ii + 4 > ilen || fi + 7 > flen) { sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated ally skill"); return NULL; }
+            uint32_t sf = (uint32_t)iv[ii++];
+            sk.enabled = (sf & 1u) != 0u;
+            sk.auto_cast = (sf & 2u) != 0u;
+            sk.has_can_hit_fly_override = (sf & 4u) != 0u;
+            sk.can_hit_fly_override = (sf & 8u) != 0u;
+            sk.sp_type = (uint8_t)((sf >> 8) & 0xFFu);
+            sk.dmg_type_override = iv[ii++];
+            sk.max_targets_override = iv[ii++];
+            sk.range_extend_bonus = iv[ii++];
+            sk.sp_cost = fv[fi++];
+            sk.init_sp = fv[fi++];
+            sk.duration = fv[fi++];
+            sk.atk_pct_bonus = fv[fi++];
+            sk.def_pct_bonus = fv[fi++];
+            sk.aspd_bonus = fv[fi++];
+            sk.dmg_mul_override = fv[fi++];
+        }
+        sh_battle_add_ally(b, p_idx, kind, r, c, dir, ground, &base, &prof, has_sk ? &sk : NULL, rel_rc, rkeep);
+    }
+
+    for (int32_t i = 0; i < n_spawns; i++) {
+        if (ii + 7 > ilen || fi + 3 > flen) { sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated spawn"); return NULL; }
+        ShSpawnEntry sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.player_idx = iv[ii++];
+        sp.def_id = iv[ii++];
+        sp.motion = (uint8_t)iv[ii++];
+        uint32_t sflags = (uint32_t)iv[ii++];
+        sp.is_boss = (sflags & 1u) != 0u;
+        sp.precounted = (sflags & 2u) != 0u;
+        sp.route.allow_diagonal = (sflags & 4u) != 0u;
+        sp.block_weight = iv[ii++];
+        sp.lpr = iv[ii++];
+        int32_t leg_n = iv[ii++];
+        sp.time = fv[fi++];
+        sp.x = fv[fi++];
+        sp.y = fv[fi++];
+        if (leg_n < 0 || ii + (size_t)leg_n * 3 > ilen || fi + (size_t)leg_n * 3 > flen) {
+            sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated spawn legs"); return NULL;
+        }
+        for (int32_t l = 0; l < leg_n; l++) {
+            int32_t lt = iv[ii++], lr = iv[ii++], lc = iv[ii++];
+            double wt = fv[fi++], ox = fv[fi++], oy = fv[fi++];
+            if (sp.route.leg_count < SH_MAX_ROUTE_LEGS) {
+                ShRouteLeg *leg = &sp.route.legs[sp.route.leg_count++];
+                leg->type = (uint8_t)lt;
+                leg->r = lr;
+                leg->c = lc;
+                leg->wait_time = wt;
+                leg->reach_offset_x = ox;
+                leg->reach_offset_y = oy;
+            }
+        }
+        if (!unpack_base(iv, ilen, &ii, fv, flen, &fi, &sp.base) ||
+            !unpack_profile(iv, ilen, &ii, fv, flen, &fi, &sp.profile)) {
+            sh_battle_destroy(b); napi_throw_range_error(env, NULL, "Truncated spawn stats"); return NULL;
+        }
+        sh_battle_add_spawn(b, &sp);
+    }
+
+    napi_value ext;
+    CHECK_NAPI(env, napi_create_external(env, b, battle_finalizer, NULL, &ext));
+    return ext;
+}
+
 /* =========================================================================
  * RL Zero-Copy Float32Array SIMD Kernel Exports
  * ========================================================================= */
@@ -804,6 +1058,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "gridStraightClear", NULL, fn_grid_straight_clear, NULL, NULL, NULL, napi_default, NULL },
         { "mitigate", NULL, fn_mitigate, NULL, NULL, NULL, napi_default, NULL },
         { "battleCreate", NULL, fn_battle_create, NULL, NULL, NULL, napi_default, NULL },
+        { "battleCreatePacked", NULL, fn_battle_create_packed, NULL, NULL, NULL, napi_default, NULL },
         { "battleLoadRows", NULL, fn_battle_load_rows, NULL, NULL, NULL, napi_default, NULL },
         { "battleSetTile", NULL, fn_battle_set_tile, NULL, NULL, NULL, napi_default, NULL },
         { "battleSetObstacle", NULL, fn_battle_set_obstacle, NULL, NULL, NULL, napi_default, NULL },

@@ -54,10 +54,10 @@ double sh_deal_damage(ShBattle *b, int32_t src_slot, int32_t dst_slot,
     if (!(amount > 0.0) || !isfinite(amount)) return 0.0;
 
     ShUnit *src = (src_slot >= 0 && src_slot < b->unit_count) ? &b->units[src_slot] : NULL;
-    const ShUnitStats *ts = sh_unit_stats(b, dst);
-    const ShUnitStats *ss = src ? sh_unit_stats(b, src) : NULL;
+    const ShUnitStats *ts = sh_unit_stats_fast(b, dst);
+    const ShUnitStats *ss = src ? sh_unit_stats_fast(b, src) : NULL;
 
-    if (!ignore_select && (ts->flags & SH_FLAG_LIFTOFF) && src && src->side == SH_SIDE_ENEMY && !sh_unit_is_flying(b, src)) {
+    if (!ignore_select && (ts->flags & SH_FLAG_LIFTOFF) && src && src->side == SH_SIDE_ENEMY && !sh_unit_is_flying_fast(b, src)) {
         return 0.0;
     }
     if ((ts->flags & SH_FLAG_INVULNERABLE) || ((ts->flags & SH_FLAG_SLEEP) && !(src && src->profile.hit_sleep))) {
@@ -186,8 +186,8 @@ double sh_heal_unit(ShBattle *b, int32_t src_slot, int32_t dst_slot, double amou
     if (!(amount > 0.0) || !isfinite(amount)) return 0.0;
 
     ShUnit *src = (src_slot >= 0 && src_slot < b->unit_count) ? &b->units[src_slot] : NULL;
-    const ShUnitStats *ts = sh_unit_stats(b, dst);
-    const ShUnitStats *ss = src ? sh_unit_stats(b, src) : NULL;
+    const ShUnitStats *ts = sh_unit_stats_fast(b, dst);
+    const ShUnitStats *ss = src ? sh_unit_stats_fast(b, src) : NULL;
 
     if (!ignore_no_heal) {
         if (ts->flags & SH_FLAG_HEAL_FREE) return 0.0;
@@ -210,7 +210,7 @@ void sh_apply_element(ShBattle *b, int32_t src_slot, int32_t dst_slot, ShElemId 
     ShUnit *dst = &b->units[dst_slot];
     if (!dst->alive || !dst->deployed || dst->hidden) return;
 
-    const ShUnitStats *ts = sh_unit_stats(b, dst);
+    const ShUnitStats *ts = sh_unit_stats_fast(b, dst);
     if (ts->flags & SH_FLAG_BURST_LOCK) return;
 
     double gain = amount * ts->elem_taken_mul;

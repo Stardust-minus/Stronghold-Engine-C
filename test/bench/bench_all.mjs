@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// test/bench/bench_all.mjs — Pinned-CPU Head-to-Head Benchmark: JS vs Pure C11 Engine
+// test/bench/bench_all.mjs — Pinned-CPU Head-to-Head Benchmark: JS vs Pure C23 Engine
 
 import { performance } from 'node:perf_hooks';
 import { readFileSync } from 'node:fs';
@@ -20,11 +20,11 @@ function bench(name, fnJs, fnC, warmup = 2, iters = 5) {
   }
   const avgJs = tJs / iters, avgC = tC / iters;
   console.log(
-    `${name.padEnd(36)} | JS: ${avgJs.toFixed(2).padStart(8)} ms | C11: ${avgC.toFixed(2).padStart(8)} ms | Speedup: ${(avgJs / avgC).toFixed(2)}x`
+    `${name.padEnd(38)} | JS: ${avgJs.toFixed(2).padStart(8)} ms | C23: ${avgC.toFixed(2).padStart(8)} ms | Speedup: ${(avgJs / avgC).toFixed(2)}x`
   );
 }
 
-console.log('=== Stronghold-Engine-C Head-to-Head Benchmarks (JS vs Pure C11) ===');
+console.log('=== Stronghold-Engine-C Head-to-Head Benchmarks (JS vs Pure C23) ===');
 
 // 1. Grid SPFA FlowField Rebuild (every official stage x obstacle mutations)
 {
@@ -133,6 +133,66 @@ console.log('=== Stronghold-Engine-C Head-to-Head Benchmarks (JS vs Pure C11) ==
         })),
       });
       const r = b.runToEnd(90);
+      ticks += r.tickCount;
+    }
+    return ticks;
+  });
+
+  // 2b. Heavy Late-Game Wave (16x 60-enemy, 8-ally multi-lane)
+  const N_HEAVY_BATTLES = 16;
+  const N_HEAVY_ENEMIES = 60;
+  bench('2b. Heavy Wave (16x 60-enemy, 8-ally)', () => {
+    let ticks = 0;
+    for (let s = 0; s < N_HEAVY_BATTLES; s++) {
+      const b = new jsBattleMod.Battle({
+        seed: 2000 + s, stage: { id: 'bench_stage', rows }, rect, data: rawData,
+        kind: 'normal', timeLimit: 120, recordEvents: false, installContent: false,
+        players: [{
+          playerId: 'p0',
+          units: [
+            { chessId: 'op_guard', row: 9, col: 5, dir: 'RIGHT', level: 1, noSkill: true },
+            { chessId: 'op_guard', row: 10, col: 5, dir: 'RIGHT', level: 1, noSkill: true },
+            { chessId: 'op_guard', row: 11, col: 5, dir: 'RIGHT', level: 1, noSkill: true },
+            { chessId: 'op_guard', row: 12, col: 5, dir: 'RIGHT', level: 1, noSkill: true },
+            { chessId: 'op_sniper', row: 9, col: 4, dir: 'RIGHT', level: 1, noSkill: true },
+            { chessId: 'op_sniper', row: 10, col: 4, dir: 'RIGHT', level: 1, noSkill: true },
+            { chessId: 'op_sniper', row: 11, col: 4, dir: 'RIGHT', level: 1, noSkill: true },
+            { chessId: 'op_sniper', row: 12, col: 4, dir: 'RIGHT', level: 1, noSkill: true },
+          ],
+        }],
+        spawns: Array.from({ length: N_HEAVY_ENEMIES }, (_, i) => ({
+          time: 0.1 + i * 0.35, enemyKey: 'en_grunt', ownerPlayerId: 'p0',
+          route: { motion: 'WALK', start: [9 + (i % 4), 10], end: [9, 2], allowDiagonal: true },
+        })),
+      });
+      b.runToEnd(120);
+      ticks += b.tickCount;
+    }
+    return ticks;
+  }, () => {
+    let ticks = 0;
+    for (let s = 0; s < N_HEAVY_BATTLES; s++) {
+      const b = cBack.createBattle({
+        seed: 2000 + s, rect, rows, timeLimit: 120,
+        players: [{ id: 0, colOffset: 0, mirror: false, coordsField: false }],
+        allies: [
+          { playerIdx: 0, r: 9, c: 5, dir: 'RIGHT', ground: true, base: { maxHp: 3500, atk: 380, def: 280, res: 10, aspd: 100, bat: 1.0, blockCnt: 3, cost: 12, respawnTime: 15 }, profile: { dmgType: 'phys', maxTargets: 1 }, range: [[0, 0], [0, 1]] },
+          { playerIdx: 0, r: 10, c: 5, dir: 'RIGHT', ground: true, base: { maxHp: 3500, atk: 380, def: 280, res: 10, aspd: 100, bat: 1.0, blockCnt: 3, cost: 12, respawnTime: 15 }, profile: { dmgType: 'phys', maxTargets: 1 }, range: [[0, 0], [0, 1]] },
+          { playerIdx: 0, r: 11, c: 5, dir: 'RIGHT', ground: true, base: { maxHp: 3500, atk: 380, def: 280, res: 10, aspd: 100, bat: 1.0, blockCnt: 3, cost: 12, respawnTime: 15 }, profile: { dmgType: 'phys', maxTargets: 1 }, range: [[0, 0], [0, 1]] },
+          { playerIdx: 0, r: 12, c: 5, dir: 'RIGHT', ground: true, base: { maxHp: 3500, atk: 380, def: 280, res: 10, aspd: 100, bat: 1.0, blockCnt: 3, cost: 12, respawnTime: 15 }, profile: { dmgType: 'phys', maxTargets: 1 }, range: [[0, 0], [0, 1]] },
+          { playerIdx: 0, r: 9, c: 4, dir: 'RIGHT', ground: true, base: { maxHp: 1400, atk: 340, def: 100, res: 0, aspd: 100, bat: 1.0, blockCnt: 1, cost: 11, respawnTime: 15 }, profile: { dmgType: 'phys', ranged: true, canHitFly: true, priority: 'fly', maxTargets: 1, projectileSpeed: 14 }, range: [[0, 0], [0, 1], [0, 2], [0, 3], [1, 1], [1, 2], [-1, 1], [-1, 2]] },
+          { playerIdx: 0, r: 10, c: 4, dir: 'RIGHT', ground: true, base: { maxHp: 1400, atk: 340, def: 100, res: 0, aspd: 100, bat: 1.0, blockCnt: 1, cost: 11, respawnTime: 15 }, profile: { dmgType: 'phys', ranged: true, canHitFly: true, priority: 'fly', maxTargets: 1, projectileSpeed: 14 }, range: [[0, 0], [0, 1], [0, 2], [0, 3], [1, 1], [1, 2], [-1, 1], [-1, 2]] },
+          { playerIdx: 0, r: 11, c: 4, dir: 'RIGHT', ground: true, base: { maxHp: 1400, atk: 340, def: 100, res: 0, aspd: 100, bat: 1.0, blockCnt: 1, cost: 11, respawnTime: 15 }, profile: { dmgType: 'phys', ranged: true, canHitFly: true, priority: 'fly', maxTargets: 1, projectileSpeed: 14 }, range: [[0, 0], [0, 1], [0, 2], [0, 3], [1, 1], [1, 2], [-1, 1], [-1, 2]] },
+          { playerIdx: 0, r: 12, c: 4, dir: 'RIGHT', ground: true, base: { maxHp: 1400, atk: 340, def: 100, res: 0, aspd: 100, bat: 1.0, blockCnt: 1, cost: 11, respawnTime: 15 }, profile: { dmgType: 'phys', ranged: true, canHitFly: true, priority: 'fly', maxTargets: 1, projectileSpeed: 14 }, range: [[0, 0], [0, 1], [0, 2], [0, 3], [1, 1], [1, 2], [-1, 1], [-1, 2]] },
+        ],
+        spawns: Array.from({ length: N_HEAVY_ENEMIES }, (_, i) => ({
+          time: 0.1 + i * 0.35, playerIdx: 0, x: 10, y: 9 + (i % 4), motion: 'WALK', precounted: true,
+          base: { maxHp: 2400, atk: 160, def: 90, res: 0, aspd: 100, bat: 1.5, moveSpeed: 0.9, massLevel: 1 },
+          profile: { dmgType: 'phys', maxTargets: 1 },
+          legs: [{ type: 0, r: 9, c: 2 }],
+        })),
+      });
+      const r = b.runToEnd(120);
       ticks += r.tickCount;
     }
     return ticks;

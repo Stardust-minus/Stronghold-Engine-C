@@ -1,26 +1,29 @@
-# Stronghold-Engine-C — Zero-dependency Pure C11 Build System
+# Stronghold-Engine-C — Zero-dependency Pure C23/C17 Build System
 # Targets:
 #   make all       -> libstronghold.a, libstronghold.so, stronghold_engine.node, C unit tests
 #   make test      -> run pure C unit tests + JS vs C bit-exact parity tests + Python ctypes tests
 #   make bench     -> run pinned-CPU JS vs C benchmarks
-#   make wasm      -> compile freestanding C11 core to build/stronghold_engine.wasm (requires emcc or clang)
+#   make wasm      -> compile freestanding C core to build/stronghold_engine.wasm (requires emcc or clang)
 
 CC ?= gcc
 AR ?= ar
 NODE ?= node
 PYTHON ?= python3
 
+# Auto-detect C23 (-std=c23 on GCC 14+/Clang 18+, -std=c2x on GCC 13, fallback -std=c17)
+CSTD := $(shell printf 'int main(void){return 0;}\n' | $(CC) -std=c23 -x c - -fsyntax-only >/dev/null 2>&1 && echo -std=c23 || (printf 'int main(void){return 0;}\n' | $(CC) -std=c2x -x c - -fsyntax-only >/dev/null 2>&1 && echo -std=c2x || echo -std=c17))
+
 # Deterministic IEEE-754 flags: NEVER fuse FMA or reassociate floats in core simulation!
-DET_FLAGS := -std=c11 -O3 -ffp-contract=off -fno-fast-math -fPIC -fvisibility=hidden \
+DET_FLAGS := $(CSTD) -O3 -ffp-contract=off -fno-fast-math -fPIC -fvisibility=hidden \
              -fno-semantic-interposition -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude
 
 # RL SIMD kernel flags (separate translation unit so AVX2/FMA never affects deterministic battle core)
-RL_SIMD_FLAGS := -std=c11 -O3 -fPIC -fvisibility=hidden -fno-semantic-interposition \
+RL_SIMD_FLAGS := $(CSTD) -O3 -fPIC -fvisibility=hidden -fno-semantic-interposition \
                  -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude
 UNAME_M := $(shell uname -m)
 ifeq ($(UNAME_M),x86_64)
-  DET_FLAGS += -msse4.1 -flto
-  RL_SIMD_FLAGS += -mavx2 -mfma -flto
+  DET_FLAGS += -msse4.1 -flto=auto
+  RL_SIMD_FLAGS += -mavx2 -mfma -flto=auto
 endif
 
 # Auto-detect Node.js N-API headers (works with fnm, nvm, system node — zero node-gyp needed!)
@@ -75,7 +78,7 @@ $(LIB_A): $(CORE_OBJS) $(RL_OBJS)
 	$(AR) rcs $@ $^
 
 $(LIB_SO): $(CORE_OBJS) $(RL_OBJS)
-	$(CC) -O3 -flto -fno-semantic-interposition -Wl,-Bsymbolic -shared -o $@ $^ -lm
+	$(CC) -O3 -flto=auto -fno-semantic-interposition -Wl,-Bsymbolic -shared -o $@ $^ -lm
 
 $(ADDON): src/bindings/napi/addon.c $(CORE_OBJS) $(RL_OBJS)
 	@if [ ! -f "$(NODE_INC)/node_api.h" ]; then \
