@@ -586,8 +586,12 @@ static void test_addon_bonds_complete(void) {
     emit_simple(&bus, b, SH_HOOK_DAMAGED, ranged, es, 100.0, SH_DMG_ARTS, NULL);
     CHECK(APPROX(sh_unit_stats(b, &b->units[es])->arts_taken_mul, 1.40 * 1.40, 1e-4));
 
-    /* Stead 2: 40% damage on non-member (ranged) redirected to member (tanker) + thorns on tanker hit */
+    /* Stead 2: 40% post-mitigation damage on non-member (ranged) redirected to member (tanker) + thorns on tanker hit */
     double thp0 = b->units[tanker].hp;
+    const ShUnitStats *rst_stead = sh_unit_stats(b, &b->units[ranged]);
+    double exp_post_mit = sh_mitigate(1000.0, SH_DMG_PHYS, rst_stead->def, rst_stead->res,
+                                      0.0, 0.0, 0.0, 0.0, 0.0) *
+                          rst_stead->dmg_taken_mul * rst_stead->phys_taken_mul;
     ShHookCtx hpc;
     sh_hook_ctx_init(&hpc);
     hpc.source_slot = es;
@@ -596,7 +600,7 @@ static void test_addon_bonds_complete(void) {
     hpc.mul = 1.0;
     sh_hooks_emit(&bus, b, SH_HOOK_HP_DAMAGE, &hpc);
     CHECK(APPROX(hpc.mul, 0.60, 1e-6));
-    CHECK(APPROX(thp0 - b->units[tanker].hp, 400.0, 1e-3));
+    CHECK(APPROX(thp0 - b->units[tanker].hp, 0.40 * exp_post_mit, 1e-3));
 
     double ehp0 = b->units[es].hp;
     emit_simple(&bus, b, SH_HOOK_DAMAGED, es, tanker, 200.0, SH_DMG_PHYS, NULL);

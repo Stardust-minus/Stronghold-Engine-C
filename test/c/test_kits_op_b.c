@@ -284,22 +284,24 @@ static void test_mechanics_hsgma2_ego_and_berserk(void) {
     double low_res = sh_unit_stats_fast(b, &b->units[op])->res;
     assert(low_res > base_res + 20.0);
 
-    /* Emit HP_DAMAGE + FATAL hooks (as the combat systems bridge does) -> T1 ego intercepts lethal hit */
-    ShHookCtx hpc;
-    sh_hook_ctx_init(&hpc);
-    hpc.target_slot = op;
-    hpc.amount = 1500.0;
-    sh_hooks_emit(&bus, b, SH_HOOK_HP_DAMAGE, &hpc);
-    assert(hpc.amount <= 599.0 + 1e-6);
-    assert(sh_kit_has_buff(b, op, "talent:hsgma2:ego"));
-
+    /* Emit FATAL hook -> T1 ego intercepts initial lethal hit and enters Ego state */
     ShHookCtx fc;
     sh_hook_ctx_init(&fc);
     fc.unit_slot = op;
-    fc.amount = 200.0;
+    fc.target_slot = op;
+    fc.amount = 1500.0;
     sh_hooks_emit(&bus, b, SH_HOOK_FATAL, &fc);
     assert(fc.prevented);
     assert(b->units[op].alive);
+    assert(sh_kit_has_buff(b, op, "talent:hsgma2:ego"));
+
+    /* While in Ego state, subsequent HP_DAMAGE is absorbed into negative HP cap */
+    ShHookCtx hpc;
+    sh_hook_ctx_init(&hpc);
+    hpc.target_slot = op;
+    hpc.amount = 200.0;
+    sh_hooks_emit(&bus, b, SH_HOOK_HP_DAMAGE, &hpc);
+    assert(hpc.amount <= 1e-6);
 
     sh_kit_runtime_uninstall(rt);
     sh_kit_runtime_destroy(rt);

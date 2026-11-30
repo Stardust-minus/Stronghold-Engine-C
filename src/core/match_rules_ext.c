@@ -2600,12 +2600,37 @@ static int32_t mr_piece_bonds(const ShMatchRulesRuntime *rt, int32_t seat, const
     int32_t n = 0;
     const ShChessRuleDef *c = mr_chess_of_match_idx(rt, u->chess_idx);
     if (c) {
-        for (int32_t i = 0; i < c->bond_count && n < max_out; i++) {
-            int32_t bi = sh_rules_find_bond(rt->catalog, c->bond_ids[i]);
-            if (bi >= 0) {
-                bool dup = false;
-                for (int32_t k = 0; k < n; k++) if (out_bonds[k] == bi) dup = true;
-                if (!dup) out_bonds[n++] = bi;
+        bool diy_resolved = false;
+        if (c->is_diy && mr_valid_seat(rt, seat) && rt->seats[seat].diy.pick_count > 0) {
+            const char *slot_key = c->base_id[0] ? c->base_id : c->chess_id;
+            const ShDiyLoadout *dl = &rt->seats[seat].diy;
+            for (int32_t pi = 0; pi < dl->pick_count; pi++) {
+                if (strcmp(dl->picks[pi].slot_key, slot_key) == 0 ||
+                    strcmp(dl->picks[pi].slot_key, c->chess_id) == 0) {
+                    ShResolvedUnitRecord rec;
+                    if (sh_diy_compose_record(rt->catalog, slot_key, &dl->picks[pi], u->star >= 2, &rec)) {
+                        for (int32_t i = 0; i < rec.bond_count && n < max_out; i++) {
+                            int32_t bi = sh_rules_find_bond(rt->catalog, rec.bond_ids[i]);
+                            if (bi >= 0) {
+                                bool dup = false;
+                                for (int32_t k = 0; k < n; k++) if (out_bonds[k] == bi) dup = true;
+                                if (!dup) out_bonds[n++] = bi;
+                            }
+                        }
+                        diy_resolved = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if (!diy_resolved) {
+            for (int32_t i = 0; i < c->bond_count && n < max_out; i++) {
+                int32_t bi = sh_rules_find_bond(rt->catalog, c->bond_ids[i]);
+                if (bi >= 0) {
+                    bool dup = false;
+                    for (int32_t k = 0; k < n; k++) if (out_bonds[k] == bi) dup = true;
+                    if (!dup) out_bonds[n++] = bi;
+                }
             }
         }
     } else if (rt->match && rt->match->catalog && u->chess_idx >= 0 && u->chess_idx < rt->match->catalog->num_chess) {

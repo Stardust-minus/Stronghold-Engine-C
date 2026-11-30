@@ -156,7 +156,7 @@ TESTS=(
   test_match_rules test_enemies_full test_systems_full test_kits_shared
   test_kits_tier1_2 test_kits_tier3_4 test_kits_tier5 test_kits_tier6
   test_kits_standin_ver test_kits_op_a test_kits_op_b test_kits_op_c
-  test_golden_c
+  test_golden_c test_golden_matches_c
 )
 if [[ "$OS_NAME" == "Linux" ]]; then
   TESTS+=(test_server test_cluster_proxy)

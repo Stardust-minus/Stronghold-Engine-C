@@ -643,6 +643,14 @@ static void test_fly_hover_bomb_mortar(void) {
  * 6. Stealth / Reveal / Camouflage
  * ========================================================================= */
 
+static bool unit_effectively_stealthed(ShBattle *b, int32_t slot) {
+    ShUnit *u = &b->units[slot];
+    const ShUnitStats *st = sh_unit_stats(b, u);
+    return (st->flags & SH_FLAG_STEALTH) != 0u &&
+           (st->flags & (SH_FLAG_REVEAL | SH_FLAG_STEALTH_OFF)) == 0u &&
+           u->blocked_by < 0;
+}
+
 static void test_stealth_and_reveal(void) {
     /* 6a. Lurker (3.0s restore) vs Sgkill (1.0s) */
     {
@@ -653,23 +661,23 @@ static void test_stealth_and_reveal(void) {
                                        0.0, SH_MOTION_GROUND, SH_RANK_NORMAL, false, 1, 0.0);
         int32_t sg = spawn_enemy_key(b, ctx, "enemy_1283_sgkill", 3.0, 11.0, 2000.0, 300.0, 50.0, 0.0,
                                      0.0, SH_MOTION_GROUND, SH_RANK_NORMAL, false, 1, 0.0);
-        assert((sh_unit_stats(b, &b->units[lurk])->flags & SH_FLAG_STEALTH) != 0u);
-        assert((sh_unit_stats(b, &b->units[sg])->flags & SH_FLAG_STEALTH) != 0u);
+        assert(unit_effectively_stealthed(b, lurk));
+        assert(unit_effectively_stealthed(b, sg));
 
         b->units[lurk].x = 5.8;
         b->units[lurk].tile_c = 6;
         bind_blocker(b, ally, lurk);
         step_seconds(b, 0.2);
-        assert((sh_unit_stats(b, &b->units[lurk])->flags & SH_FLAG_STEALTH) == 0u);
+        assert(!unit_effectively_stealthed(b, lurk));
         b->units[lurk].blocked_by = -1;
         b->units[ally].blocking_count = 0;
         b->units[ally].block_used = 0;
         b->units[lurk].x = 3.0;
         b->units[lurk].tile_c = 3;
         step_seconds(b, 1.5);
-        assert((sh_unit_stats(b, &b->units[lurk])->flags & SH_FLAG_STEALTH) == 0u);
+        assert(!unit_effectively_stealthed(b, lurk));
         step_seconds(b, 2.0);
-        assert((sh_unit_stats(b, &b->units[lurk])->flags & SH_FLAG_STEALTH) != 0u);
+        assert(unit_effectively_stealthed(b, lurk));
         cleanup_battle(b, ctx);
     }
 
@@ -1307,6 +1315,129 @@ static void test_salt_cannon_full_lifecycle(void) {
     cleanup_battle(b, ctx);
 }
 
+static void test_convergence_fixes(void) {
+    /* 15a. Blade hammer (enemy_9015_acstmb) applies 1.5x ONCE via SH_HOOK_HIT (not 2.25x) */
+    {
+        ShEnemyFullCtx *ctx = NULL;
+        ShBattle *b = make_battle(&ctx, NULL, false, 0.0);
+        int32_t ally = add_ally_ex(b, 10, 8, SH_DIR_LEFT, 10000.0, 200.0, 0.0, 0.0, true, 3, SH_DMG_PHYS, false, 0.0);
+        int32_t hammer = spawn_enemy_key(b, ctx, "enemy_9015_acstmb", 8.0, 10.0, 50000.0, 400.0, 100.0, 0.0,
+                                         0.0, SH_MOTION_FLY, SH_RANK_ELITE, false, 1, 2.0);
+        const ShAttackProfile *hp = &b->spawns[b->units[hammer].spawn_idx].profile;
+        assert(fabs(hp->dmg_mul - 1.0) < 1e-9);
+        ShHookCtx hc;
+        sh_hook_ctx_init(&hc);
+        hc.source_slot = hammer;
+        hc.target_slot = ally;
+        hc.unit_slot = ally;
+        hc.amount = 400.0 * hp->dmg_mul;
+        hc.mul = 1.0;
+        hc.dmg_type = SH_DMG_PHYS;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_HIT, &hc);
+        assert(!hc.cancel);
+        assert(fabs(hc.amount * hc.mul - 600.0) < 1e-6); /* 400 * 1.5 = 600, NOT 900 */
+        cleanup_battle(b, ctx);
+    }
+
+    /* 15b. VTSK Appear barrage deals full 1.0x ATK (ability damage skips ranged 0.8x hit_out) */
+    {
+        ShEnemyFullCtx *ctx = NULL;
+        ShBattle *b = make_battle(&ctx, NULL, false, 0.0);
+        int32_t ally = add_ally_ex(b, 10, 5, SH_DIR_LEFT, 20000.0, 200.0, 0.0, 0.0, true, 3, SH_DMG_PHYS, false, 0.0);
+        int32_t vtsk = spawn_enemy_key(b, ctx, "enemy_10027_vtsk", 10.0, 10.0, 30000.0, 1000.0, 500.0, 0.0,
+                                       0.0, SH_MOTION_GROUND, SH_RANK_ELITE, false, 1, 1.5);
+        (void)vtsk;
+        step_seconds(b, 1.0);
+        /* 8 hits * 1000 = 8000 (not 8 * 800 = 6400) */
+        assert(fabs((20000.0 - b->units[ally].hp) - 8000.0) < 1e-3);
+        cleanup_battle(b, ctx);
+    }
+
+    /* 15c. Steal-ammo (enemy_10084_hlegle) does NOT cancel attack or drain non-ammo skill SP */
+    {
+        ShEnemyFullCtx *ctx = NULL;
+        ShBattle *b = make_battle(&ctx, NULL, false, 0.0);
+        int32_t ally = add_ally_ex(b, 10, 6, SH_DIR_LEFT, 10000.0, 200.0, 0.0, 0.0, true, 3, SH_DMG_PHYS, false, 0.0);
+        if (b->units[ally].ally_idx >= 0 && b->ally_ranges) {
+            ShSkill *sk = &b->ally_ranges[b->units[ally].ally_idx].skill;
+            sk->enabled = true;
+            sk->active = true;
+            sk->sp = 10.0;
+        }
+        int32_t eagle = spawn_enemy_key(b, ctx, "enemy_10084_hlegle", 7.0, 10.0, 10000.0, 500.0, 0.0, 0.0,
+                                        0.0, SH_MOTION_FLY, SH_RANK_ELITE, false, 1, 2.0);
+        ShHookCtx hc;
+        sh_hook_ctx_init(&hc);
+        hc.source_slot = eagle;
+        hc.target_slot = ally;
+        hc.unit_slot = ally;
+        hc.amount = 500.0;
+        hc.mul = 1.0;
+        hc.dmg_type = SH_DMG_PHYS;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_HIT, &hc);
+        assert(!hc.cancel);
+        assert(fabs(hc.amount - 500.0) < 1e-6);
+        assert(fabs(b->ally_ranges[b->units[ally].ally_idx].skill.sp - 10.0) < 1e-6);
+        cleanup_battle(b, ctx);
+    }
+
+    /* 15d. Catapult (enemy_10162_mnctpt) stone 0 splashes nearby allies within 1.5 */
+    {
+        ShEnemyFullCtx *ctx = NULL;
+        ShBattle *b = make_battle(&ctx, NULL, false, 0.0);
+        int32_t a1 = add_ally_ex(b, 10, 6, SH_DIR_LEFT, 10000.0, 100.0, 0.0, 0.0, true, 3, SH_DMG_PHYS, false, 0.0);
+        int32_t a2 = add_ally_ex(b, 10, 7, SH_DIR_LEFT, 10000.0, 100.0, 0.0, 0.0, true, 3, SH_DMG_PHYS, false, 0.0);
+        int32_t cat = spawn_enemy_key(b, ctx, "enemy_10162_mnctpt", 8.0, 10.0, 16000.0, 500.0, 0.0, 0.0,
+                                      0.0, SH_MOTION_GROUND, SH_RANK_ELITE, false, 1, 3.0);
+        double a2_hp0 = b->units[a2].hp;
+        ShHookCtx ac;
+        sh_hook_ctx_init(&ac);
+        ac.source_slot = cat;
+        ac.unit_slot = cat;
+        ac.target_slot = a1;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_ATTACK, &ac);
+        assert(fabs((a2_hp0 - b->units[a2].hp) - 500.0) < 1e-3);
+        cleanup_battle(b, ctx);
+    }
+
+    /* 15e. Portal pickup on SH_SPECIAL_TELIN extends route with DISAPPEAR -> WAIT -> APPEAR -> MOVE */
+    {
+        ShEnemyFullCtx *ctx = NULL;
+        ShBattle *b = make_battle(&ctx, NULL, false, 0.0);
+        ShGrid *g = sh_battle_grid_mut(b);
+        g->tiles[10 * SH_COLS + 4].special = SH_SPECIAL_TELIN;
+        g->tiles[10 * SH_COLS + 9].special = SH_SPECIAL_TELOUT;
+        g->tiles[9 * SH_COLS + 2].special = SH_SPECIAL_END;
+
+        ShSpawnEntry sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.time = 0.0;
+        sp.x = 5.0;
+        sp.y = 10.0;
+        sp.motion = SH_MOTION_GROUND;
+        sp.block_weight = 1;
+        sp.lpr = 1;
+        sp.precounted = true;
+        sp.base.max_hp = 5000.0;
+        sp.base.atk = 100.0;
+        sp.base.move_speed = 1.0;
+        sp.base.aspd = 100.0;
+        sp.base.bat = 2.0;
+        sp.route.leg_count = 1;
+        sp.route.legs[0] = (ShRouteLeg){ .type = SH_LEG_MOVE, .r = 10, .c = 4 };
+        int32_t sidx = sh_battle_add_spawn(b, &sp);
+        assert(sidx >= 0);
+        sh_battle_step(b);
+        assert(b->enemy_count >= 1);
+        int32_t es = b->enemy_slots[0];
+        sh_enemies_full_attach_unit(ctx, b, es, "enemy_1007_slime");
+        step_seconds(b, 2.0);
+        assert(b->routes[b->units[es].route_idx].leg_count >= 4);
+        assert(b->units[es].alive);
+        cleanup_battle(b, ctx);
+    }
+}
+
 int main(void) {
     printf("=== Running test_enemies_full (Pure-C23 Complete Enemy & Boss Suite) ===\n");
     RUN_TEST(test_registry_integrity_and_counts);
@@ -1323,6 +1454,7 @@ int main(void) {
     RUN_TEST(test_official_bosses_all_10);
     RUN_TEST(test_regulation_bosses_and_enemies);
     RUN_TEST(test_salt_cannon_full_lifecycle);
+    RUN_TEST(test_convergence_fixes);
 
     printf("ALL %d test suites PASSED! (registered=%d, active_kits=%d, bosses=%d)\n",
            g_tests_passed,

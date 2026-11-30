@@ -547,7 +547,11 @@ static void test_tier2_signatures(void) {
         assert(sh_opkit_attach_unit(rt, op, "char_237_gravel", "chess_char_2_12_a",
                                     SH_SUBPROF_NONE, NULL, NULL, NULL, NULL, 0, NULL));
         const ShAttackProfile *p = sh_unit_profile_ro(b, &b->units[op]);
-        assert(p->multi_hit == 2 && NEAR(p->dmg_mul, 0.5, 1e-6));
+        assert(p->multi_hit == 2 && NEAR(p->dmg_mul, 1.0, 1e-6));
+        ShHookCtx hc; sh_hook_ctx_init(&hc);
+        hc.source_slot = op; hc.dmg_type = SH_DMG_PHYS; hc.mul = 1.0;
+        sh_hooks_emit(&bus, b, SH_HOOK_HIT, &hc);
+        assert(NEAR(hc.mul, 0.5, 1e-6)); /* post-DEF 50% hit scaling */
         double sh0 = sh_unit_stats(b, &b->units[op])->shield;
         assert(NEAR(sh0, 2800.0, 1e-6)); /* 2000 * 1.4 */
         sh_battle_advance(b, 65); /* >2s -> barrier decayed */

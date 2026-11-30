@@ -136,7 +136,7 @@ CTESTS := $(BUILD_DIR)/test_core $(BUILD_DIR)/test_pool $(BUILD_DIR)/test_lobby 
           $(BUILD_DIR)/test_kits_tier3_4 $(BUILD_DIR)/test_kits_tier5 \
           $(BUILD_DIR)/test_kits_tier6 $(BUILD_DIR)/test_kits_standin_ver \
           $(BUILD_DIR)/test_kits_op_a $(BUILD_DIR)/test_kits_op_b \
-          $(BUILD_DIR)/test_kits_op_c $(BUILD_DIR)/test_golden_c
+          $(BUILD_DIR)/test_kits_op_c $(BUILD_DIR)/test_golden_c $(BUILD_DIR)/test_golden_matches_c
 ifeq ($(UNAME_S),Linux)
   CTESTS += $(BUILD_DIR)/test_server $(BUILD_DIR)/test_cluster_proxy
 endif

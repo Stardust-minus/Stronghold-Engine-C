@@ -44,15 +44,6 @@ static const double T5_MLYNAR_AROUND_R     = 1.5;
 #define T5_MAX_SOULS      24
 #define T5_MAX_WAIT_MODS  32
 
-/* Standard 5x5 diamond/zone offsets for Saria S2/S3 & expanded skills */
-static const int32_t T5_GRID_DIAMOND2[26] = {
-    -2, 0,
-    -1, -1, -1, 0, -1, 1,
-     0, -2,  0, -1,  0, 0,  0, 1,  0, 2,
-     1, -1,  1, 0,  1, 1,
-     2, 0
-};
-
 static const int32_t T5_GRID_SELF[2] = { 0, 0 };
 
 /* Exact skill range grids from chess.json */
@@ -75,6 +66,21 @@ static const int32_t T5_GRID_4_11[26] = {
 };
 static const int32_t T5_GRID_3_2[8] = {
     0, 0, 0, 1, 0, 2, 0, 3
+};
+static const int32_t T5_GRID_SURTR_S2[6] = {
+    0, 0, 0, 1, 0, 2
+};
+static const int32_t T5_GRID_LISA_S3[46] = {
+    2, -1, 2, 0, 2, 1, 2, 2,
+    1, -1, 1, 0, 1, 1, 1, 2, 1, 3,
+    0, -1, 0, 0, 0, 1, 0, 2, 0, 3,
+    -1, -1, -1, 0, -1, 1, -1, 2, -1, 3,
+    -2, -1, -2, 0, -2, 1, -2, 2
+};
+static const int32_t T5_GRID_PLOSIS_S2[30] = {
+    1, -1, 1, 0, 1, 1, 1, 2, 1, 3,
+    0, -1, 0, 0, 0, 1, 0, 2, 0, 3,
+    -1, -1, -1, 0, -1, 1, -1, 2, -1, 3
 };
 static const int32_t T5_GRID_6_1[14] = {
     0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6
@@ -101,6 +107,14 @@ static const int32_t T5_GRID_2_3[14] = {
     0, 0, 0, 1, 0, 2,
     -1, 0, -1, 1
 };
+static const int32_t T5_GRID_THORN2_S3[38] = {
+    2, 0, 2, 1, 2, 2,
+    1, 0, 1, 1, 1, 2, 1, 3,
+    0, 0, 0, 1, 0, 2, 0, 3, 0, 4,
+    -1, 0, -1, 1, -1, 2, -1, 3,
+    -2, 0, -2, 1, -2, 2
+};
+
 static const int32_t T5_GRID_3_18[28] = {
     2, 0, 2, 1,
     1, 0, 1, 1, 1, 2,
@@ -706,7 +720,7 @@ static void excu2_s2_melee_dodge(ShBattle *b, ShHookCtx *hc, void *ud) {
         hc->cancel = true;
         hc->prevented = true;
         ShSkillRuntime *sk = sh_kit_skill_rt(a->rt, a->unit_slot);
-        if (sk && refill > 0) sh_skill_rt_add_ammo(sk, refill);
+        if (sk && sk->active && sk->kind == SH_SK_AMMO && refill > 0) sk->ammo_left += refill;
     }
 }
 
@@ -774,7 +788,7 @@ static void excu2_on_skill_start(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t per = (int32_t)sh_js_round(sh_kit_talent_bb(u, 1, "add_count", 1.0));
     if (max_st < 1) max_st = 4;
     if (n > max_st) n = max_st;
-    if (n > 0 && per > 0) sh_skill_rt_add_ammo(sk, n * per);
+    if (sk && sk->active && sk->kind == SH_SK_AMMO && n > 0 && per > 0) sk->ammo_left += n * per;
 }
 
 static void excu2_do_extra_attack(ShBattle *b, T5Aux *a, ShUnit *u) {
@@ -789,7 +803,8 @@ static void excu2_do_extra_attack(ShBattle *b, T5Aux *a, ShUnit *u) {
     sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, 1.0);
     o.is_attack = true;
     o.is_skill = sh_kit_skill_active(a->rt, u->slot);
-    double self_heal = 50.0;
+    double self_heal = sh_kit_trait_bb(u, "value", 50.0);
+    if (self_heal < 40.0) self_heal = 50.0;
     if (a->skill_num == 3 && o.is_skill) self_heal *= sh_kit_bb(u, "trait_ratio", 2.0);
     int32_t hits = 0;
     for (int32_t i = 0; i < fn; i++) {
@@ -831,7 +846,9 @@ static void excu2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
         bool sk_on = sh_kit_skill_active(a->rt, u->slot);
         double prob0 = sh_kit_talent_bb(u, 0, "prob", 0.20);
         double prob_add = sh_kit_talent_bb(u, 0, "prob_add", 0.02);
-        double self_heal = 50.0 * ((a->skill_num == 3 && sk_on) ? sh_kit_bb(u, "trait_ratio", 2.0) : 1.0);
+        double base_heal = sh_kit_trait_bb(u, "value", 50.0);
+        if (base_heal < 40.0) base_heal = 50.0;
+        double self_heal = base_heal * ((a->skill_num == 3 && sk_on) ? sh_kit_bb(u, "trait_ratio", 2.0) : 1.0);
         int32_t foes[SH_MAX_ENEMIES];
         int32_t fn = sh_kit_enemies_in_range(b, u->slot, NULL, 0, false, true, false, foes, SH_MAX_ENEMIES);
 
@@ -894,9 +911,10 @@ static bool kit_5_01_excu2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sb.atk_pct = sh_kit_bb(u, "atk", 1.0);
         sb.bat_pct = sh_kit_bat_mod(sh_kit_bb(u, "base_attack_time", 0.5), t5_base_bat(b, u), false);
         sb.range_extend = 1.0;
-        sh_kit_setup_skill_ammo(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
+        ShSkillRuntime *sk = sh_kit_setup_skill_ammo(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_ATTACK,
                                 sh_kit_bb(u, "sp_cost", 16.0), sh_kit_bb(u, "init_sp", 0.0),
                                 ammo > 0 ? ammo : 16, &sb, excu2_s3_start, excu2_s3_end, NULL, a);
+        t5_set_trig_range(sk, T5_GRID_2_5, 7);
     } else {
         int32_t ammo = (int32_t)sh_js_round(sh_kit_bb(u, "attack@trigger_time", 12.0));
         sb.atk_pct = sh_kit_bb(u, "atk", 0.5);
@@ -912,8 +930,8 @@ static bool kit_5_01_excu2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     t5_hook(ctx, SH_HOOK_DAMAGED, excu2_on_damaged, a, 0, false);
     t5_hook(ctx, SH_HOOK_TICK, excu2_on_tick, a, 0, false);
 
-    /* Module REA-Y: +12 ASPD with >= 2 enemies in range */
-    if (ctx->golden || t5_has_module_suffix(ctx, "003") || sh_kit_module_bb(u, "attack_speed", 0.0) > 0.0) {
+    /* Module REA-Y (003): +12 ASPD with >= 2 enemies in range */
+    if (t5_has_module_suffix(ctx, "003") || sh_kit_module_bb(u, "attack_speed", 0.0) > 0.0) {
         ShTraitModSpec tm;
         memset(&tm, 0, sizeof(tm));
         tm.kind = SH_TRAIT_MOD_CROWD_ASPD;
@@ -1708,27 +1726,37 @@ static bool kit_5_03_blaze2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
  * 5_04: Warfarin (华法琳, char_171_bldsk)
  * ========================================================================= */
 
-static void bldsk_s1_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
-    (void)sk;
+static void bldsk_before_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
     T5Aux *a = (T5Aux *)ud;
-    if (!t5_aux_valid(a, b)) return;
-    /* Find lowest HP-ratio ally below 50% HP in range and apply bonus heal */
-    int32_t allies[SH_MAX_ALLIES];
-    int32_t an = sh_kit_allies_in_range(b, u->slot, NULL, 0, false, false, allies, SH_MAX_ALLIES);
-    int32_t best = -1;
-    double best_r = SH_KIT_HALF_HP;
-    for (int32_t i = 0; i < an; i++) {
-        ShUnit *al = &b->units[allies[i]];
-        double r = t5_hp_ratio(b, al);
-        if (r < best_r) {
-            best_r = r;
-            best = allies[i];
+    if (!t5_aux_valid(a, b) || !hc || hc->source_slot != a->unit_slot) return;
+    ShUnit *u = &b->units[a->unit_slot];
+    ShSkillRuntime *sk = sh_kit_skill_rt(a->rt, u->slot);
+    if (!sk || sk->charges < 1 || sk->pending_attack) return;
+    if (sh_unit_stats_fast(b, u)->flags & (SH_FLAG_STUN | SH_FLAG_SILENCE)) return;
+    int32_t ts = hc->target_slot;
+    if (!t5_valid(b, ts) || b->units[ts].side != SH_SIDE_ALLY) return;
+    if (!(t5_hp_ratio(b, &b->units[ts]) < SH_KIT_HALF_HP - 1e-9)) return;
+    if (sh_skill_rt_cast(sk, b, u)) {
+        a->count0 = ts;
+        if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_SKILL_START)) {
+            ShHookCtx sc;
+            sh_hook_ctx_init(&sc);
+            sc.unit_slot = u->slot;
+            sc.source_slot = u->slot;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_SKILL_START, &sc);
         }
     }
-    if (best >= 0) {
-        double ratio = sh_kit_bb(u, "hp_ratio", 0.35);
-        double bonus = sh_unit_stats_fast(b, &b->units[best])->max_hp * ratio;
-        if (bonus > 0.0) sh_kit_heal(b, u->slot, best, bonus, false, 0.0, false);
+}
+
+static void bldsk_on_heal(ShBattle *b, ShHookCtx *hc, void *ud) {
+    T5Aux *a = (T5Aux *)ud;
+    if (!t5_aux_valid(a, b) || !hc || hc->source_slot != a->unit_slot) return;
+    if (a->count0 < 0 || hc->target_slot != a->count0 || !t5_valid(b, hc->target_slot)) return;
+    a->count0 = -1;
+    ShUnit *u = &b->units[a->unit_slot];
+    double ratio = sh_kit_bb(u, "hp_ratio", 0.35);
+    if (ratio > 0.0) {
+        hc->amount += sh_unit_stats_fast(b, &b->units[hc->target_slot])->max_hp * ratio;
     }
 }
 
@@ -1748,8 +1776,16 @@ static void bldsk_on_kill(ShBattle *b, ShHookCtx *hc, void *ud) {
 
     int32_t allies[SH_MAX_ALLIES];
     int32_t an = sh_kit_allies_in_range(b, u->slot, NULL, 0, true, false, allies, SH_MAX_ALLIES);
-    if (an > 0 && sp_rand > 0.0) {
-        int32_t pick = sh_kit_pick_random_target(b, allies, an);
+    int32_t elig[SH_MAX_ALLIES];
+    int32_t en = 0;
+    for (int32_t i = 0; i < an; i++) {
+        int32_t as = allies[i];
+        ShSkillRuntime *ask = sh_kit_skill_rt(a->rt, as);
+        if (ask && ask->kind != SH_SK_PASSIVE) elig[en++] = as;
+        else if (!ask && b->units[as].has_skill) elig[en++] = as;
+    }
+    if (en > 0 && sp_rand > 0.0) {
+        int32_t pick = sh_kit_pick_random_target(b, elig, en);
         if (pick >= 0) sh_kit_grant_sp(a->rt, pick, sp_rand, SH_SP_REASON_GRANT);
     }
 }
@@ -1758,17 +1794,19 @@ static bool kit_5_04_bldsk(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     T5Aux *a = t5_aux_alloc(ctx);
     if (!a) return false;
     a->skill_num = 1;
+    a->count0 = -1;
 
     if (u->ally_idx >= 0 && b->ally_ranges) {
         b->ally_ranges[u->ally_idx].profile.is_heal = true;
     }
 
     int32_t ch = (int32_t)sh_js_round(sh_kit_bb(u, "max_charges", ctx->golden ? 3.0 : 2.0));
-    ShSkillRuntime *sk = sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_ATTACK,
-                                                    sh_kit_bb(u, "sp_cost", 4.0), sh_kit_bb(u, "init_sp", 0.0),
-                                                    ch > 1 ? ch : 2, false, bldsk_s1_start, NULL, NULL, a);
-    if (sk) sk->ally_hp_threshold = SH_KIT_HALF_HP;
+    sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_NEVER, SH_SP_ATTACK,
+                               sh_kit_bb(u, "sp_cost", 4.0), sh_kit_bb(u, "init_sp", 0.0),
+                               ch > 1 ? ch : 2, true, NULL, NULL, NULL, a);
 
+    t5_hook(ctx, SH_HOOK_BEFORE_ATTACK, bldsk_before_attack, a, 0, false);
+    t5_hook(ctx, SH_HOOK_HEAL, bldsk_on_heal, a, 10, false);
     t5_hook(ctx, SH_HOOK_KILL, bldsk_on_kill, a, 0, false);
 
     /* Module PHY-X: heals on allies <= 50% HP * 1.15 */
@@ -2041,10 +2079,11 @@ static bool kit_5_05_ulpia(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         memset(&sb, 0, sizeof(sb));
         sb.hp_pct = sh_kit_bb(u, "max_hp", 1.2);
         sb.atk_pct = sh_kit_bb(u, "atk", 1.8);
-        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_SKILL_RANGE, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
                                     sh_kit_bb(u, "sp_cost", 30.0), sh_kit_bb(u, "init_sp", 15.0),
                                     t5_dur(u, 25.0), &sb,
                                     ulpia_s3_start, ulpia_s3_end, NULL, a);
+        if (sk) sk->manual = true;
         t5_set_trig_range(sk, T5_GRID_6_1, 7);
     }
 
@@ -2424,7 +2463,9 @@ static void etlchi_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
         a->last_attacks = u->stat_attacks;
         int32_t foes[SH_MAX_ENEMIES];
         int32_t fn = sh_kit_enemies_in_range(b, u->slot, NULL, 0, false, true, false, foes, SH_MAX_ENEMIES);
-        if (fn > 0) sh_prof_reaper_on_aoe_hit(b, u->slot, fn, 60.0);
+        double base_heal = sh_kit_trait_bb(u, "value", 50.0);
+        if (base_heal < 40.0) base_heal = 50.0;
+        if (fn > 0) sh_prof_reaper_on_aoe_hit(b, u->slot, fn, base_heal);
     }
 
     /* T1 DoT tick (200 arts/s) */
@@ -2481,10 +2522,11 @@ static bool kit_5_06_etlchi(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb(u, "atk", 0.6);
         sb.aspd = sh_kit_bb(u, "attack_speed", 100.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
                                     sh_kit_bb(u, "sp_cost", 35.0), sh_kit_bb(u, "init_sp", 20.0),
                                     t5_dur(u, 20.0), &sb,
                                     etlchi_s3_start, etlchi_s3_end, NULL, a);
+        t5_set_trig_range(sk, T5_GRID_2_5, 7);
         t5_hook(ctx, SH_HOOK_HIT, etlchi_on_hit, a, -20, false);
         t5_hook(ctx, SH_HOOK_ELEMENT_HIT, etlchi_on_elem_or_status, a, 0, false);
         t5_hook(ctx, SH_HOOK_BEFORE_STATUS, etlchi_on_elem_or_status, a, 0, false);
@@ -2493,7 +2535,7 @@ static bool kit_5_06_etlchi(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     t5_hook(ctx, SH_HOOK_DAMAGED, etlchi_on_damaged, a, 0, false);
     t5_hook(ctx, SH_HOOK_TICK, etlchi_on_tick, a, 0, false);
 
-    if (ctx->golden || t5_has_module_suffix(ctx, "003")) {
+    if (t5_has_module_suffix(ctx, "003") || sh_kit_module_bb(u, "attack_speed", 0.0) > 0.0) {
         ShTraitModSpec tm;
         memset(&tm, 0, sizeof(tm));
         tm.kind = SH_TRAIT_MOD_CROWD_ASPD;
@@ -2642,9 +2684,10 @@ static bool kit_5_07_surtr(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sb.atk_pct = sh_kit_bb(u, "atk", 1.0);
         sb.range_extend = sh_kit_bb(u, "ability_range_forward_extend", 1.0);
         sb.max_targets = sh_kit_bb(u, "attack@max_target", 2.0) - 1.0;
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
                                     sh_kit_bb(u, "sp_cost", 18.0), sh_kit_bb(u, "init_sp", 9.0),
                                     sh_kit_bb(u, "duration", 18.0), &sb, NULL, NULL, NULL, a);
+        t5_set_trig_range(sk, T5_GRID_SURTR_S2, 3);
         t5_hook(ctx, SH_HOOK_HIT, surtr_s2_hit, a, 0, false);
     } else {
         ShKitBuffSpec sb;
@@ -2655,9 +2698,10 @@ static bool kit_5_07_surtr(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         else sb.hp_pct = mhp;
         sb.range_extend = sh_kit_bb(u, "ability_range_forward_extend", 2.0);
         sb.max_targets = sh_kit_bb(u, "attack@max_target", 3.0) - 1.0;
-        sh_kit_setup_skill_toggle(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_toggle(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
                                   sh_kit_bb(u, "sp_cost", 5.0), sh_kit_bb(u, "init_sp", 0.0),
                                   0.0, &sb, surtr_s3_start, NULL, surtr_s3_tick, a);
+        t5_set_trig_range(sk, T5_GRID_3_2, 4);
     }
 
     /* T1 熔火: permanent ignore 20 RES */
@@ -3281,10 +3325,11 @@ static bool kit_5_10_lisa(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShKitBuffSpec sb;
         memset(&sb, 0, sizeof(sb));
         sb.range_extend = 1.0;
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
                                     sh_kit_bb(u, "sp_cost", 50.0), sh_kit_bb(u, "init_sp", 30.0),
                                     sh_kit_bb(u, "duration", 29.0), &sb,
                                     lisa_s3_start, lisa_s3_end, lisa_s3_tick, a);
+        t5_set_trig_range(sk, T5_GRID_LISA_S3, 23);
     }
 
     /* T1 技力光环·辅助: Supporters +0.4 SP/s (strongest wins) */
@@ -3297,6 +3342,24 @@ static bool kit_5_10_lisa(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 /* =========================================================================
  * 5_11: Saria (塞雷娅, char_202_demkni)
  * ========================================================================= */
+
+static const int32_t T5_GRID_SARIA_S2[42] = {
+     2, -1,  2, 0,  2, 1,
+     1, -2,  1, -1, 1, 0,  1, 1,  1, 2,
+     0, -2,  0, -1, 0, 0,  0, 1,  0, 2,
+    -1, -2, -1, -1, -1, 0, -1, 1, -1, 2,
+    -2, -1, -2, 0, -2, 1
+};
+
+static const int32_t T5_GRID_SARIA_S3[50] = {
+     3,  0,
+     2, -1,  2, 0,  2, 1,
+     1, -2,  1, -1, 1, 0,  1, 1,  1, 2,
+     0, -3,  0, -2, 0, -1, 0, 0,  0, 1,  0, 2,  0, 3,
+    -1, -2, -1, -1, -1, 0, -1, 1, -1, 2,
+    -2, -1, -2, 0, -2, 1,
+    -3,  0
+};
 
 static void demkni_s1_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
     (void)sk;
@@ -3312,7 +3375,7 @@ static void demkni_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
     T5Aux *a = (T5Aux *)ud;
     if (!t5_aux_valid(a, b)) return;
     double amt = sh_unit_stats_fast(b, u)->atk * sh_kit_bb(u, "heal_scale", 1.4);
-    sh_kit_heal_in_range(b, u->slot, T5_GRID_DIAMOND2, 13, amt, false, 0.0, false, 0, NULL);
+    sh_kit_heal_in_range(b, u->slot, T5_GRID_SARIA_S2, 21, amt, false, 0.0, false, 0, NULL);
 }
 
 static void demkni_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
@@ -3339,7 +3402,7 @@ static void demkni_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
         if (mm == 0.0) cb.zero_move_mul = true;
         cb.visible = true;
         int32_t foes[SH_MAX_ENEMIES];
-        int32_t fn = sh_kit_enemies_in_range(b, u->slot, T5_GRID_DIAMOND2, 13, true, false, false, foes, SH_MAX_ENEMIES);
+        int32_t fn = sh_kit_enemies_in_range(b, u->slot, T5_GRID_SARIA_S3, 25, true, false, false, foes, SH_MAX_ENEMIES);
         for (int32_t i = 0; i < fn; i++) {
             sh_kit_add_timed_buff(b, foes[i], u->slot, "saria:calcify", SH_KIT_AURA_DURATION, &cb);
         }
@@ -3349,7 +3412,7 @@ static void demkni_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
         a->acc1 -= 1.0;
         double amt = sh_unit_stats_fast(b, u)->atk * sh_kit_bb(u, "attack@heal_scale", 0.35);
         if (amt > 0.0) {
-            sh_kit_heal_in_range(b, u->slot, T5_GRID_DIAMOND2, 13, amt, false, 0.0, false, 0, NULL);
+            sh_kit_heal_in_range(b, u->slot, T5_GRID_SARIA_S3, 25, amt, false, 0.0, false, 0, NULL);
         }
     }
 }
@@ -3405,17 +3468,24 @@ static bool kit_5_11_demkni(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShSkillRuntime *sk = sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
                                                         sh_kit_bb(u, "sp_cost", 4.0), sh_kit_bb(u, "init_sp", 0.0),
                                                         ch > 1 ? ch : 2, false, demkni_s1_start, NULL, NULL, a);
-        if (sk) sk->ally_hp_threshold = SH_KIT_HALF_HP;
+        if (sk) {
+            sk->ally_hp_threshold = SH_KIT_HALF_HP;
+            t5_set_trig_range(sk, SH_KIT_GRID_NINE, 9);
+        }
     } else if (a->skill_num == 3) {
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_TAKE_DAMAGE, SH_SP_TIME,
                                     sh_kit_bb(u, "sp_cost", 80.0), sh_kit_bb(u, "init_sp", 50.0),
                                     sh_kit_bb(u, "duration", 30.0), NULL,
                                     demkni_s3_start, NULL, demkni_s3_tick, a);
+        if (sk) sk->manual = true;
     } else {
         ShSkillRuntime *sk = sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
                                                         sh_kit_bb(u, "sp_cost", 7.0), sh_kit_bb(u, "init_sp", 0.0),
                                                         false, demkni_s2_start, NULL, a);
-        if (sk) sk->ally_hp_threshold = 1.0;
+        if (sk) {
+            sk->ally_hp_threshold = 1.0;
+            t5_set_trig_range(sk, T5_GRID_SARIA_S2, 21);
+        }
     }
 
     t5_hook(ctx, SH_HOOK_HEAL, demkni_on_heal, a, -10, false);
@@ -4199,6 +4269,25 @@ static bool svash2_t2_mods(const ShBattle *b, const ShUnit *src, const ShUnit *t
     return true;
 }
 
+static void svash2_apply_initial_t1(ShBattle *b, T5Aux *a) {
+    if (!t5_aux_valid(a, b) || a->flag1) return;
+    ShUnit *u = &b->units[a->unit_slot];
+    if (!sh_kit_unit_up(u)) return;
+    a->flag1 = true;
+    for (int32_t i = 0; i < b->ally_count; i++) {
+        int32_t as = b->ally_slots[i];
+        if (sh_kit_unit_up(&b->units[as]) && svash2_is_left(a, b, u, &b->units[as])) {
+            svash2_gift_t1(b, a, u, &b->units[as]);
+        }
+    }
+}
+
+static void svash2_on_battle_start(ShBattle *b, ShHookCtx *hc, void *ud) {
+    (void)hc;
+    T5Aux *a = (T5Aux *)ud;
+    svash2_apply_initial_t1(b, a);
+}
+
 static bool kit_5_14_svash2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     T5Aux *a = t5_aux_alloc(ctx);
     if (!a) return false;
@@ -4210,27 +4299,25 @@ static bool kit_5_14_svash2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
                                    sh_kit_bb(u, "sp_cost", 20.0), sh_kit_bb(u, "init_sp", 10.0),
                                    false, svash2_s1_start, NULL, a);
     } else if (a->skill_num == 3) {
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
                                     sh_kit_bb(u, "sp_cost", 45.0), sh_kit_bb(u, "init_sp", 25.0),
                                     t5_dur(u, 48.0), NULL,
                                     svash2_s3_start, svash2_s3_end, svash2_s3_tick, a);
+        t5_set_trig_range(sk, T5_GRID_3_1, 10);
     } else {
         int32_t ch = (int32_t)sh_js_round(sh_kit_bb(u, "max_charges", 2.0));
         ShSkillRuntime *sk = sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
                                    sh_kit_bb(u, "sp_cost", 12.0), sh_kit_bb(u, "init_sp", 6.0),
                                    ch > 1 ? ch : 2, false, svash2_s2_start, NULL, NULL, a);
+        if (sk) sk->manual = true;
         t5_set_trig_range(sk, T5_GRID_3_7, 16);
     }
 
-    /* T1 initial grant to ops left of eye and self */
-    if (sh_kit_unit_up(u)) {
-        for (int32_t i = 0; i < b->ally_count; i++) {
-            int32_t as = b->ally_slots[i];
-            if (sh_kit_unit_up(&b->units[as]) && svash2_is_left(a, b, u, &b->units[as])) {
-                svash2_gift_t1(b, a, u, &b->units[as]);
-            }
-        }
+    /* T1 initial grant to ops left of eye and self (defer to battleStart if battle has not started) */
+    if (b->started && sh_kit_unit_up(u)) {
+        svash2_apply_initial_t1(b, a);
     }
+    t5_hook(ctx, SH_HOOK_BATTLE_START, svash2_on_battle_start, a, -20, false);
 
     /* Module CSR-X: cheapest other op gets -value base cost */
     double first_cut = fabs(sh_kit_module_bb(u, "value", t5_has_module_suffix(ctx, "002") ? 4.0 : 0.0));
@@ -4474,6 +4561,9 @@ static void thorn2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
 
     int32_t sea_best_steps[SH_MAX_UNITS];
     bool has_sea = false;
+    bool zone_burn[T5_MAX_ZONES];
+    double zone_burn_sc[T5_MAX_ZONES];
+    memset(zone_burn, 0, sizeof(zone_burn));
 
     for (int32_t i = 0; i < T5_MAX_ZONES; i++) {
         T5AlchemyZone *z = &a->zones[i];
@@ -4529,12 +4619,10 @@ static void thorn2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
             }
             if (z->acc + 1e-9 >= s3_iv) {
                 z->acc -= s3_iv;
-                double sc = thorn2_ramp(sh_kit_bb(u, "atk_scale", 0.4), sh_kit_bb(u, "atk_scale_per_interval", 0.04),
-                                        sh_kit_bb(u, "max_atk_scale", 1.0), steps);
-                ShKitDmgOpts o;
-                sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, sc);
-                o.is_skill = true;
-                for (int32_t j = 0; j < fn; j++) sh_kit_deal_damage(b, u->slot, foes[j], &o);
+                zone_burn[i] = true;
+                zone_burn_sc[i] = thorn2_ramp(sh_kit_bb(u, "atk_scale", 0.4),
+                                              sh_kit_bb(u, "atk_scale_per_interval", 0.04),
+                                              sh_kit_bb(u, "max_atk_scale", 1.0), steps);
             }
         } else { /* S2 drifting alchemy unit */
             z->x += z->vx * SH_KIT_AURA_INTERVAL;
@@ -4579,7 +4667,7 @@ static void thorn2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
         else active_zones++;
     }
 
-    /* Apply strongest S3 sea debuffs (non-stacking) */
+    /* Apply strongest S3 sea debuffs (non-stacking) before dealing S3 burn damage */
     if (has_sea) {
         for (int32_t j = 0; j < b->enemy_count; j++) {
             int32_t es = b->enemy_slots[j];
@@ -4592,6 +4680,19 @@ static void thorn2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
             sb.res_mul = 1.0 + thorn2_ramp(sh_kit_bb(u, "magic_resistance", -0.15), sh_kit_bb(u, "magic_resistance_per_interval", -0.01), sh_kit_bb(u, "max_magic_resistance", -0.30), st);
             sb.visible = true;
             sh_kit_add_timed_buff(b, es, u->slot, "thorn2:sea", SH_KIT_AURA_DURATION, &sb);
+        }
+        for (int32_t i = 0; i < T5_MAX_ZONES; i++) {
+            if (!zone_burn[i]) continue;
+            T5AlchemyZone *z = &a->zones[i];
+            int32_t foes[SH_MAX_ENEMIES];
+            int32_t fn = sh_kit_enemies_in_radius(b, u->slot, z->x, z->y, SH_KIT_RING1_RADIUS,
+                                                  true, false, false, foes, SH_MAX_ENEMIES);
+            ShKitDmgOpts o;
+            sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, zone_burn_sc[i]);
+            o.is_skill = true;
+            for (int32_t j = 0; j < fn; j++) {
+                if (b->units[foes[j]].alive) sh_kit_deal_damage(b, u->slot, foes[j], &o);
+            }
         }
     }
 
@@ -4616,12 +4717,8 @@ static bool kit_5_15_thorn2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
                                    sh_kit_bb(u, "sp_cost", 7.0), sh_kit_bb(u, "init_sp", 0.0),
                                    false, thorn2_s1_start, NULL, a);
     } else if (a->skill_num == 3) {
-        /* Passive expanded range */
-        ShTraitModSpec tm;
-        memset(&tm, 0, sizeof(tm));
-        tm.kind = SH_TRAIT_MOD_RANGE_EXPAND;
-        tm.count = 1;
-        sh_kit_install_trait_mod(ctx->rt, u->slot, &tm);
+        /* Passive expanded 19-tile range */
+        t5_set_range(b, u, T5_GRID_THORN2_S3, 19);
         sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                    sh_kit_bb(u, "sp_cost", 30.0), sh_kit_bb(u, "init_sp", 15.0),
                                    false, thorn2_s3_start, NULL, a);
@@ -4662,9 +4759,10 @@ static bool kit_5_16_plosis(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     memset(&sb, 0, sizeof(sb));
     sb.bat_pct = sh_kit_bat_mod(sh_kit_bb(u, "base_attack_time", -1.8), t5_base_bat(b, u), false);
     sb.range_extend = 1.0;
-    sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
+    ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
                                 sh_kit_bb(u, "sp_cost", 80.0), sh_kit_bb(u, "init_sp", 50.0),
                                 sh_kit_bb(u, "duration", 36.0), &sb, NULL, NULL, NULL, NULL);
+    t5_set_trig_range(sk, T5_GRID_PLOSIS_S2, 15);
 
     /* T1 技力光环: all allies +0.3 SP/s (strongest wins) */
     sh_kit_register_sp_aura(ctx->rt, u->slot, sh_kit_talent_bb(u, 0, "sp_recovery_per_sec", 0.30), NULL, NULL);
@@ -4755,7 +4853,7 @@ static void f12yin_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (!t5_aux_valid(a, b) || !hc || hc->source_slot != a->unit_slot) return;
     if (a->flag0) {
         double sc = sh_kit_talent_bb(&b->units[a->unit_slot], 0, "atk_scale", 1.6);
-        if (sc > 1.0) hc->mul *= sc;
+        if (sc > 1.0) hc->amount *= sc;
     }
 }
 
@@ -4798,9 +4896,10 @@ static bool kit_5_17_f12yin(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sb.atk_pct = sh_kit_bb(u, "atk", 0.8);
         sb.bat_pct = sh_kit_bat_mod(sh_kit_bb(u, "base_attack_time", 0.7), t5_base_bat(b, u), false);
         sb.max_targets = sh_kit_bb(u, "attack@max_target", 3.0) - 1.0;
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
                                     sh_kit_bb(u, "sp_cost", 30.0), sh_kit_bb(u, "init_sp", 15.0),
                                     t5_dur(u, 30.0), &sb, f12yin_s3_start, f12yin_s3_end, NULL, a);
+        t5_set_trig_range(sk, T5_GRID_X_5, 5);
     } else {
         ShKitBuffSpec sb;
         memset(&sb, 0, sizeof(sb));
@@ -4922,18 +5021,27 @@ static void gvial2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
 static bool kit_5_18_gvial2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     T5Aux *a = t5_aux_alloc(ctx);
     if (!a) return false;
-    a->skill_num = 2;
+    a->skill_num = t5_skill_num(ctx, 2, "skchr_gvial2_1", "skchr_gvial2_2", "skchr_gvial2_3");
     a->count0 = -1;
 
     ShKitBuffSpec sb;
     memset(&sb, 0, sizeof(sb));
     sb.atk_pct = sh_kit_bb(u, "atk", 0.8);
-    sb.def_pct = sh_kit_bb(u, "def", 0.6);
+    sb.def_pct = sh_kit_bb(u, "def", 0.0);
+    sb.aspd = sh_kit_bb(u, "attack_speed", 0.0);
     sb.block_cnt = sh_kit_bb(u, "block_cnt", 0.0);
-    sb.range_extend = 1.0;
-    sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
-                                sh_kit_bb(u, "sp_cost", 40.0), sh_kit_bb(u, "init_sp", 25.0),
-                                sh_kit_bb(u, "duration", 36.0), &sb, NULL, NULL, NULL, a);
+    if (a->skill_num == 2) {
+        sb.range_extend = 1.0;
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
+                                    sh_kit_bb(u, "sp_cost", 40.0), sh_kit_bb(u, "init_sp", 25.0),
+                                    sh_kit_bb(u, "duration", 36.0), &sb, NULL, NULL, NULL, a);
+        t5_set_trig_range(sk, T5_GRID_2_5, 7);
+    } else {
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+                                    sh_kit_bb(u, "sp_cost", 39.0), sh_kit_bb(u, "init_sp", 21.0),
+                                    sh_kit_bb(u, "duration", 25.0), &sb, NULL, NULL, NULL, a);
+        if (sk) sk->manual = true;
+    }
 
     t5_hook(ctx, SH_HOOK_HIT, gvial2_on_hit, a, 0, false);
     t5_hook(ctx, SH_HOOK_DAMAGED, gvial2_on_damaged, a, 0, false);
@@ -5192,9 +5300,10 @@ static bool kit_5_19_mlynar(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
                                     t5_dur(u, 25.0), &sb, mlynar_skill_start, mlynar_skill_end, NULL, a);
         t5_set_trig_range(sk, T5_GRID_2_3, 7);
     } else {
-        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
                                     sh_kit_bb(u, "sp_cost", 42.0), sh_kit_bb(u, "init_sp", 20.0),
                                     t5_dur(u, 26.0), &sb, mlynar_skill_start, mlynar_skill_end, NULL, a);
+        if (sk) sk->manual = true;
         t5_set_trig_range(sk, T5_GRID_3_18, 14);
     }
 
@@ -5506,9 +5615,10 @@ static bool kit_5_21_sntlla(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     } else {
         sb.bat_pct = sh_kit_bat_mod(sh_kit_bb(u, "base_attack_time", -2.4), t5_base_bat(b, u), false);
         sb.range_extend = 1.0;
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
                                     sh_kit_bb(u, "sp_cost", 30.0), sh_kit_bb(u, "init_sp", 15.0),
                                     sh_kit_bb(u, "duration", 15.0), &sb, sntlla_s2_start, sntlla_s2_end, sntlla_s2_tick, a);
+        t5_set_trig_range(sk, T5_GRID_3_3, 12);
     }
 
     t5_hook(ctx, SH_HOOK_TICK, sntlla_on_tick, a, 0, false);

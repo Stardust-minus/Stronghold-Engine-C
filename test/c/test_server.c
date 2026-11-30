@@ -968,19 +968,21 @@ static void run_live_zero_node_match_e2e(const char *data_dir, const char *label
     ASSERT_TRUE(http_get(port, "/healthz", http_buf, sizeof(http_buf)), "GET /healthz during match");
     ASSERT_STR_CONTAINS(http_buf, "\"active_matches\":1", "/healthz active_matches:1 during match");
 
-    /* 4. Draft: g.pickBand -> live 30 Hz ticks -> SP_DRAFT -> g.pickSp -> PREP */
+    /* 4. Draft: g.pickBand -> official data skips R1 SP_DRAFT (choices.json spRounds=[3,6,9,11]) -> PREP */
     ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.pickBand\",\"band\":0,\"rid\":102}"), "send g.pickBand");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":102", msg, sizeof(msg), 32),
                 "recv g.pickBand ok");
-    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.public\"", "\"phase\":\"SP_DRAFT\"", msg, sizeof(msg), 64),
-                "30 Hz tick advanced match to SP_DRAFT");
-    ASSERT_TRUE(strstr(msg, "\"sp\":{") != NULL && strstr(msg, "\"id\":\"sp_0\"") == NULL &&
-                strstr(msg, "\"family\":\"standard\"") == NULL && strstr(msg, "\"cards\":[{\"idx\":0") != NULL,
-                "SP_DRAFT emits real official cards instead of placeholder sp_0..sp_3");
+    if (!expect_data) {
+        ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.public\"", "\"phase\":\"SP_DRAFT\"", msg, sizeof(msg), 64),
+                    "30 Hz tick advanced match to SP_DRAFT");
+        ASSERT_TRUE(strstr(msg, "\"sp\":{") != NULL && strstr(msg, "\"id\":\"sp_0\"") == NULL &&
+                    strstr(msg, "\"family\":\"standard\"") == NULL && strstr(msg, "\"cards\":[{\"idx\":0") != NULL,
+                    "SP_DRAFT emits real official cards instead of placeholder sp_0..sp_3");
 
-    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.pickSp\",\"sp\":0,\"rid\":103}"), "send g.pickSp");
-    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":103", msg, sizeof(msg), 32),
-                "recv g.pickSp ok");
+        ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.pickSp\",\"sp\":0,\"rid\":103}"), "send g.pickSp");
+        ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":103", msg, sizeof(msg), 32),
+                    "recv g.pickSp ok");
+    }
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.public\"", "\"phase\":\"PREP\"", msg, sizeof(msg), 64),
                 "30 Hz tick advanced match to PREP");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.private\"", "\"shop\":", msg, sizeof(msg), 32),

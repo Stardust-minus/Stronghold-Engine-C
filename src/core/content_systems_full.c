@@ -817,6 +817,26 @@ static bool csys_unit_is_sargon_narant(const ShCombatSystemsCtx *ctx, int32_t pi
            strcmp(ctx->players[pidx].spec.band_id, "band_narant") == 0;
 }
 
+static void csys_deploy_spawned_ally(ShBattle *b, int32_t slot, bool occupy_tile) {
+    if (!b || !valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    u->alive = true;
+    u->deployed = true;
+    u->hidden = false;
+    u->deployed_at = b->time;
+    u->deploy_seq = ++b->deploy_seq;
+    if (occupy_tile && sh_grid_in_bounds(u->tile_r, u->tile_c)) {
+        b->occ[u->tile_r * SH_COLS + u->tile_c] = (int16_t)slot;
+    }
+    if (u->ally_idx >= 0 && b->ally_ranges) {
+        ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
+        if (sk->enabled && !sk->auto_cast && b->cfg.start_op_cooldown > 0.0) {
+            sk->op_ready_at = b->time + b->cfg.start_op_cooldown;
+        }
+    }
+    sh_unit_refresh_range(b, u);
+}
+
 static bool csys_bench_switch(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t dead_slot,
                               ShFullBondId bond_filter, uint64_t req_bond_mask,
                               bool melee_only, bool copy_devour) {
@@ -866,6 +886,7 @@ static bool csys_bench_switch(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t dead
         dead->removed = false;
         return false;
     }
+    csys_deploy_spawned_ally(b, spawned, true);
 
     ctx->players[pidx].bench_taken[best_bi] = true;
     ctx->units[spawned].configured = true;
@@ -1491,6 +1512,7 @@ static void spawn_yan_yanyou(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx)
         int32_t slot = sh_battle_add_ally(b, pidx, SH_KIND_TOKEN, anchor_r, anchor_c, SH_DIR_RIGHT,
                                           false, &ub, &prof, NULL, range_rc, 9);
         if (slot < 0) continue;
+        csys_deploy_spawned_ally(b, slot, false);
         b->units[slot].motion = (uint8_t)SH_MOTION_FLY;
         ctx->units[slot].configured = true;
         ctx->units[slot].is_yanyou = true;
@@ -1674,6 +1696,7 @@ static void spawn_lethania_summon(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t 
     int32_t slot = sh_battle_add_ally(b, pidx, SH_KIND_TOKEN, r, c, SH_DIR_RIGHT,
                                       !is_chorus, &ub, &prof, NULL, range_rc, 1);
     if (slot < 0) return;
+    csys_deploy_spawned_ally(b, slot, !is_chorus);
     ctx->units[slot].configured = true;
     ctx->units[slot].is_lethania_note = !is_chorus;
     ctx->units[slot].is_lethania_chorus = is_chorus;
@@ -1742,6 +1765,7 @@ static void spawn_kjerag_giant(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pid
     int32_t slot = sh_battle_add_ally(b, pidx, SH_KIND_TOKEN, tr, tc, SH_DIR_RIGHT,
                                       true, &ub, &prof, NULL, range_rc, 1);
     if (slot < 0) return;
+    csys_deploy_spawned_ally(b, slot, true);
     ctx->units[slot].configured = true;
     ctx->units[slot].is_kjerag_giant = true;
     ctx->units[slot].giant_sitting = true;
@@ -2357,7 +2381,27 @@ static void on_bonds_hp_damage_stead(ShBattle *b, ShHookCtx *hctx, void *user_ct
     if (mcnt == 0) return;
 
     double ratio = 0.40;
-    double share_total = hctx->amount * hctx->mul * ratio;
+    const ShUnitStats *tst = sh_unit_stats_fast(b, &b->units[ts]);
+    const ShUnitStats *sst = valid_slot(b, hctx->source_slot)
+        ? sh_unit_stats_fast(b, &b->units[hctx->source_slot]) : NULL;
+    double mit = sh_mitigate(hctx->amount, hctx->dmg_type, tst->def, tst->res,
+                             hctx->def_ign_flat + (sst ? sst->def_ignore_flat : 0.0),
+                             hctx->def_ign_pct + (sst ? sst->def_ignore_pct : 0.0),
+                             hctx->res_ign_flat + (sst ? sst->res_ignore_flat : 0.0),
+                             hctx->res_ign_pct + (sst ? sst->res_ignore_pct : 0.0), 0.0);
+    double m = isfinite(hctx->mul) ? hctx->mul : 1.0;
+    if (sst) {
+        m *= sst->dmg_dealt_mul *
+             (hctx->dmg_type == SH_DMG_PHYS ? sst->phys_dealt_mul
+            : hctx->dmg_type == SH_DMG_ARTS ? sst->arts_dealt_mul : 1.0);
+    }
+    double tmul = (hctx->dmg_type == SH_DMG_ELEMENTAL ? 1.0 : tst->dmg_taken_mul) *
+                  (hctx->dmg_type == SH_DMG_PHYS ? tst->phys_taken_mul
+                 : hctx->dmg_type == SH_DMG_ARTS ? tst->arts_taken_mul
+                 : hctx->dmg_type == SH_DMG_ELEMENTAL ? tst->elemental_taken_mul
+                 : tst->true_taken_mul);
+    double post_mit = mit * m * tmul;
+    double share_total = post_mit * ratio;
     hctx->mul *= (1.0 - ratio);
     double each = share_total / (double)mcnt;
     for (int32_t i = 0; i < mcnt; i++) {
@@ -2371,6 +2415,23 @@ static void on_bonds_damaged(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
     ShCombatSystemsCtx *ctx = (ShCombatSystemsCtx *)user_ctx;
     int32_t ss = hctx->source_slot, ts = hctx->target_slot;
     uint32_t flags = current_dmg_flags(ctx, hctx);
+
+    /* Forward sourceless non-HP-loss ally damage (e.g. map periodic DoT, steadShip share)
+     * to skill_rt hit-taken (kits_shared's rt_on_damaged requires valid_slot(source_slot)). */
+    if (ss < 0 && hctx->amount > 0.0 && valid_slot(b, ts) &&
+        b->units[ts].side == SH_SIDE_ALLY && b->units[ts].alive &&
+        hctx->dmg_type != SH_DMG_ELEMENTAL && (flags & SH_CDMG_HP_LOSS) == 0u &&
+        ctx->units[ts].skill_rt) {
+        ShSkillRuntime *sk = ctx->units[ts].skill_rt;
+        if (sh_skill_rt_on_hit_taken(sk, b, &b->units[ts]) &&
+            ctx->bus && sh_hooks_has(ctx->bus, SH_HOOK_SKILL_START)) {
+            ShHookCtx sc;
+            sh_hook_ctx_init(&sc);
+            sc.unit_slot = ts;
+            sc.source_slot = ts;
+            sh_hooks_emit(ctx->bus, b, SH_HOOK_SKILL_START, &sc);
+        }
+    }
 
     /* Stead Tier 2 thorns retaliation (ally member damaged) */
     if (valid_slot(b, ts) && unit_is_op(&b->units[ts]) &&
@@ -3126,9 +3187,9 @@ bool sh_bonds_full_attach(ShBattle *b, const ShDataStore *ds, ShCombatSystemsCtx
     sh_hooks_on(ctx->bus, SH_HOOK_HIT, on_bonds_hit, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_HP_DAMAGE, on_bonds_hp_damage_stead, ctx, SH_CSYS_PRIO_STEAD_REDIRECT, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_DAMAGED, on_bonds_damaged, ctx, 0, -1, false);
-    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bonds_death_aegir, ctx, SH_CSYS_PRIO_AEGIR_REVIVE, -1, false);
-    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bonds_death_indom, ctx, SH_CSYS_PRIO_UNYIELDING_REVIVE, -1, false);
-    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bonds_death_misc, ctx, SH_CSYS_PRIO_BENCH_SWITCH, -1, false);
+    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bonds_death_aegir, ctx, SH_CSYS_PRIO_AEGIR_REVIVE - 20, -1, false);
+    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bonds_death_indom, ctx, SH_CSYS_PRIO_UNYIELDING_REVIVE - 20, -1, false);
+    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bonds_death_misc, ctx, SH_CSYS_PRIO_BENCH_SWITCH - 20, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_DOLL_SWAP, on_bonds_doll_swap, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_TICK, on_bonds_tick, ctx, 0, -1, false);
 
@@ -3713,13 +3774,33 @@ static void on_items_attack(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
     if (!valid_slot(b, ss)) return;
     ShUnit *u = &b->units[ss];
 
-    /* Gather attack targets */
-    int32_t tgts[SH_MAX_BLOCKING], tcnt = 0;
+    /* Gather attack targets (expand multi-target / all_in_range when hook provides only primary slot) */
+    int32_t tgts[SH_MAX_ENEMIES], tcnt = 0;
     const ShCsysHookMeta *meta = hook_meta_ro(hctx);
     if (meta && meta->target_count > 0) {
-        for (int32_t i = 0; i < meta->target_count && tcnt < SH_MAX_BLOCKING; i++) tgts[tcnt++] = meta->target_slots[i];
-    } else if (valid_slot(b, hctx->target_slot)) {
-        tgts[tcnt++] = hctx->target_slot;
+        for (int32_t i = 0; i < meta->target_count && tcnt < SH_MAX_ENEMIES; i++) tgts[tcnt++] = meta->target_slots[i];
+    } else {
+        if (valid_slot(b, hctx->target_slot)) {
+            tgts[tcnt++] = hctx->target_slot;
+        }
+        if (u->side == SH_SIDE_ALLY && u->ally_idx >= 0 && b->ally_ranges) {
+            const ShAttackProfile *prof = sh_unit_profile_ro(b, u);
+            int32_t cap = (prof && prof->all_in_range) ? SH_MAX_ENEMIES
+                        : (prof && prof->max_targets > 1 ? prof->max_targets : 1);
+            if (cap > 1) {
+                for (int32_t ei = 0; ei < b->enemy_count && tcnt < cap && tcnt < SH_MAX_ENEMIES; ei++) {
+                    int32_t es = b->enemy_slots[ei];
+                    if (es == hctx->target_slot || !valid_slot(b, es)) continue;
+                    ShUnit *en = &b->units[es];
+                    if (!en->alive || !en->deployed || en->hidden) continue;
+                    if (prof && prof->ground_only && sh_unit_is_flying_fast(b, en)) continue;
+                    if (prof && !prof->can_hit_fly && sh_unit_is_flying_fast(b, en)) continue;
+                    if (unit_in_attack_range(b, u, en) || en->blocked_by == ss) {
+                        tgts[tcnt++] = es;
+                    }
+                }
+            }
+        }
     }
 
     /* Tremble hammer (ground op on attack: prob * m -> tremble 2s) */
@@ -3778,7 +3859,7 @@ static void on_items_attack(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
             double max_hp = sh_unit_stats_fast(b, u)->max_hp;
             for (int32_t ti = 0; ti < tcnt; ti++) {
                 int32_t ts = tgts[ti];
-                if (valid_slot(b, ts) && b->units[ts].side == SH_SIDE_ENEMY && b->units[ts].alive) {
+                if (valid_slot(b, ts) && b->units[ts].side == SH_SIDE_ENEMY) {
                     sh_heal_unit(b, ss, ss, max_hp * e->p1, false);
                     ctx->items_triggered++;
                 }
@@ -4862,7 +4943,7 @@ bool sh_items_full_attach(ShBattle *b, const ShDataStore *ds, ShCombatSystemsCtx
     sh_hooks_on(ctx->bus, SH_HOOK_FATAL, on_items_fatal_knight_vow, ctx, SH_CSYS_PRIO_KNIGHT_VOW, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_FATAL, on_items_undying_held, ctx, SH_CSYS_PRIO_UNDYING_HELD, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_FATAL, on_items_fatal_hammer_lock, ctx, SH_CSYS_PRIO_ITEM_REVIVE, -1, false);
-    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_items_death_m3_cocoon, ctx, SH_CSYS_PRIO_ITEM_RESPAWN, -1, false);
+    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_items_death_m3_cocoon, ctx, SH_CSYS_PRIO_ITEM_RESPAWN - 20, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_items_death_other, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_DEPLOY, on_items_deploy, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_ATTACK, on_items_attack, ctx, 0, -1, false);
@@ -5958,9 +6039,118 @@ bool sh_bands_full_has_combat_trigger(const char *band_id) {
     return idx >= 0 && k_band_registry[idx].behavior != SH_BB_PREP_ONLY;
 }
 
+typedef struct AmedicTouchEntry {
+    const ShBattle *battle;
+    double last_time;
+    int32_t slot;
+    int32_t uid;
+    int32_t extra_atk_seq;
+    bool in_extra;
+    double pending_main_heal;
+} AmedicTouchEntry;
+
+static AmedicTouchEntry g_amedic_touch[SH_MAX_PLAYERS];
+
+static void amedic_touch_reset_if_stale(const ShBattle *b) {
+    for (int32_t i = 0; i < SH_MAX_PLAYERS; i++) {
+        if (g_amedic_touch[i].battle == b && g_amedic_touch[i].last_time > b->time + SH_CSYS_EPS) {
+            g_amedic_touch[i].battle = NULL;
+            g_amedic_touch[i].slot = -1;
+            g_amedic_touch[i].uid = 0;
+        }
+    }
+}
+
+static AmedicTouchEntry *amedic_touch_find(const ShBattle *b, int32_t slot) {
+    amedic_touch_reset_if_stale(b);
+    if (!valid_slot(b, slot)) return NULL;
+    int32_t uid = b->units[slot].id;
+    for (int32_t i = 0; i < SH_MAX_PLAYERS; i++) {
+        if (g_amedic_touch[i].battle == b && g_amedic_touch[i].slot == slot && g_amedic_touch[i].uid == uid) {
+            g_amedic_touch[i].last_time = b->time;
+            return &g_amedic_touch[i];
+        }
+    }
+    return NULL;
+}
+
+static void on_bands_amedic_heal(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
+    ShCombatSystemsCtx *ctx = (ShCombatSystemsCtx *)user_ctx;
+    if (!b || !hctx || !ctx || !valid_slot(b, hctx->source_slot) || !valid_slot(b, hctx->target_slot)) return;
+    AmedicTouchEntry *te = amedic_touch_find(b, hctx->source_slot);
+    if (!te) return;
+    ShUnit *u = &b->units[hctx->source_slot];
+    ShUnit *tg = &b->units[hctx->target_slot];
+    if (!unit_on_field(u) || !tg->alive) return;
+    bool sk_on = (u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].skill.active);
+    double raw_base = hctx->amount;
+    if (sk_on) {
+        const ShUnitStats *tgs = sh_unit_stats_fast(b, tg);
+        double eff_hp = tg->hp + (te->in_extra ? te->pending_main_heal : 0.0);
+        double hr = (tgs->max_hp > 0.0) ? fmin(1.0, eff_hp / tgs->max_hp) : 1.0;
+        if (hr < 0.5 - 1e-9) hctx->amount *= 1.5;
+    }
+    /* T0: grant +3 SP to healed ally */
+    if (tg->kind != SH_KIND_DEVICE) {
+        unit_gain_sp_ex(b, ctx, hctx->target_slot, 3.0, false);
+    }
+    /* S3 extra heal (30% of main heal base) once per heal action */
+    if (sk_on && !te->in_extra && raw_base > 0.0) {
+        int32_t seq = u->stat_attacks + 1;
+        if (te->extra_atk_seq != seq) {
+            te->extra_atk_seq = seq;
+            int32_t best = hctx->target_slot;
+            const ShUnitStats *b0s = sh_unit_stats_fast(b, tg);
+            double best_r = (b0s->max_hp > 0.0) ? fmin(1.0, (tg->hp + hctx->amount) / b0s->max_hp) : 1.0;
+            for (int32_t i = 0; i < b->ally_count; i++) {
+                int32_t as = b->ally_slots[i];
+                ShUnit *a = &b->units[as];
+                if (as == hctx->target_slot || !unit_on_field(a) || a->kind == SH_KIND_DEVICE) continue;
+                if (a->player_idx != u->player_idx) continue;
+                const ShUnitStats *as_st = sh_unit_stats_fast(b, a);
+                if (as_st->flags & (SH_FLAG_NO_HEAL | SH_FLAG_HEAL_FREE)) continue;
+                int32_t md = abs(a->tile_r - tg->tile_r) + abs(a->tile_c - tg->tile_c);
+                if (md != 1) continue;
+                double r = (as_st->max_hp > 0.0) ? (a->hp / as_st->max_hp) : 1.0;
+                if (r < best_r - 1e-9) { best = as; best_r = r; }
+            }
+            te->in_extra = true;
+            te->pending_main_heal = (best == hctx->target_slot) ? hctx->amount : 0.0;
+            sh_heal_unit(b, u->slot, best, raw_base * 0.30, false);
+            te->pending_main_heal = 0.0;
+            te->in_extra = false;
+        }
+    }
+}
+
+static void on_bands_amedic_death(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
+    (void)user_ctx;
+    if (!b || !hctx || !valid_slot(b, hctx->unit_slot)) return;
+    amedic_touch_reset_if_stale(b);
+    ShUnit *d = &b->units[hctx->unit_slot];
+    if (d->kind != SH_KIND_OP) return;
+    int32_t dk = d->tile_r * SH_COLS + d->tile_c;
+    if (dk < 0 || dk >= SH_TILES) return;
+    for (int32_t i = 0; i < SH_MAX_PLAYERS; i++) {
+        AmedicTouchEntry *te = &g_amedic_touch[i];
+        if (te->battle != b || !valid_slot(b, te->slot)) continue;
+        ShUnit *u = &b->units[te->slot];
+        if (u->id != te->uid || !unit_on_field(u) || u->player_idx != d->player_idx || u->slot == d->slot) continue;
+        if (u->ally_idx >= 0 && b->ally_ranges &&
+            (b->ally_ranges[u->ally_idx].range_key_bits[dk >> 6] & (UINT64_C(1) << (dk & 63)))) {
+            ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
+            if (sk->enabled && !sk->active) {
+                sk->sp += 5.0;
+                if (sk->sp > sk->sp_cost) sk->sp = sk->sp_cost;
+            }
+        }
+    }
+}
+
 static void spawn_amedic_map_char(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx) {
     if (!valid_player(b, pidx) || ctx->players[pidx].band_amedic_spawned) return;
     ctx->players[pidx].band_amedic_spawned = true;
+    amedic_touch_reset_if_stale(b);
     int32_t elites = 0;
     for (int32_t i = 0; i < b->ally_count; i++) {
         int32_t s = b->ally_slots[i];
@@ -5971,7 +6161,7 @@ static void spawn_amedic_map_char(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t 
     }
     bool is_touch = (elites >= 2);
     int32_t r = ctx->has_map_char_pos ? ctx->map_char_r : 10;
-    int32_t c = ctx->has_map_char_pos ? ctx->map_char_c : 4;
+    int32_t c = ctx->has_map_char_pos ? ctx->map_char_c : 2;
     if (b->occ[r * SH_COLS + c] >= 0) {
         const ShGrid *g = sh_battle_grid_ro(b);
         for (int32_t rr = g->rect.r0; rr <= g->rect.r1; rr++) {
@@ -5984,10 +6174,10 @@ static void spawn_amedic_map_char(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t 
     }
     ShUnitBase ub;
     memset(&ub, 0, sizeof(ub));
-    ub.max_hp = is_touch ? 2200.0 : 1400.0;
-    ub.atk = is_touch ? 580.0 : 380.0;
-    ub.def = 150.0;
-    ub.res = 10.0;
+    ub.max_hp = is_touch ? 1314.0 : 1202.0;
+    ub.atk = is_touch ? 490.0 : 332.0;
+    ub.def = is_touch ? 135.0 : 102.0;
+    ub.res = 0.0;
     ub.aspd = 100.0;
     ub.bat = 2.85;
     ub.block_cnt = 1.0;
@@ -6000,10 +6190,46 @@ static void spawn_amedic_map_char(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t 
     prof.max_targets = 1;
     prof.multi_hit = 1;
     prof.dmg_mul = 1.0;
-    int32_t range_rc[] = { -1,0, 0,0, 1,0, -1,1, 0,1, 1,1, -1,2, 0,2, 1,2 };
-    int32_t slot = sh_battle_add_ally(b, pidx, SH_KIND_TOKEN, r, c, SH_DIR_RIGHT, false, &ub, &prof, NULL, range_rc, 9);
+    ShSkill sk;
+    memset(&sk, 0, sizeof(sk));
+    sk.enabled = true;
+    sk.auto_cast = false;
+    sk.sp_type = 0;
+    sk.dmg_type_override = -1;
+    if (is_touch) {
+        sk.sp_cost = 70.0;
+        sk.init_sp = 50.0;
+        sk.sp = 50.0;
+        sk.duration = 40.0;
+        sk.atk_pct_bonus = 0.40;
+        sk.max_targets_override = 2;
+        sk.range_extend_bonus = 2;
+    } else {
+        sk.sp_cost = 32.0;
+        sk.init_sp = 10.0;
+        sk.sp = 10.0;
+        sk.duration = 25.0;
+        sk.atk_pct_bonus = 0.50;
+    }
+    int32_t range_rc[] = { -1,0, 0,0, 1,0, -1,1, 0,1, 1,1, -1,2, 0,2, 1,2, -1,3, 0,3, 1,3 };
+    int32_t slot = sh_battle_add_ally(b, pidx, SH_KIND_TOKEN, r, c, SH_DIR_RIGHT, false, &ub, &prof, &sk, range_rc, 12);
     if (slot >= 0) {
         b->units[slot].aggro_seq = -1; /* preBattleAggroSeq precedes ordinary ops */
+        csys_deploy_spawned_ally(b, slot, true);
+        if (!is_touch) {
+            ShBuff tb;
+            buff_init(&tb, sh_key_hash("token:cmedic_t0"), INFINITY, SH_REFRESH_REPLACE, true);
+            buff_set_add(&tb, SH_ADD_ATK_PCT, 0.04);
+            sh_unit_add_buff(b, &b->units[slot], &tb);
+        } else {
+            g_amedic_touch[pidx].battle = b;
+            g_amedic_touch[pidx].last_time = b->time;
+            g_amedic_touch[pidx].slot = slot;
+            g_amedic_touch[pidx].uid = b->units[slot].id;
+            g_amedic_touch[pidx].extra_atk_seq = 0;
+            g_amedic_touch[pidx].in_extra = false;
+            g_amedic_touch[pidx].pending_main_heal = 0.0;
+        }
         ctx->map_chars_spawned++;
         ctx->bands_triggered++;
     }
@@ -6402,13 +6628,15 @@ bool sh_bands_full_attach(ShBattle *b, const ShDataStore *ds, ShCombatSystemsCtx
     }
 
     sh_hooks_on(ctx->bus, SH_HOOK_BATTLE_START, on_bands_battle_start, ctx, 0, -1, false);
-    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bands_death_revive, ctx, SH_CSYS_PRIO_BAND_REVIVE, -1, false);
+    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bands_death_revive, ctx, SH_CSYS_PRIO_BAND_REVIVE - 20, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bands_death_other, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_DEPLOY, on_bands_deploy, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_ATTACK, on_bands_attack, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_SKILL_END, on_bands_skill_end, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_HIT, on_bands_hit_chen, ctx, SH_CSYS_PRIO_WEAKNESS_HIT, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_DAMAGED, on_bands_damaged_mark, ctx, -100, -1, false);
+    sh_hooks_on(ctx->bus, SH_HOOK_HEAL, on_bands_amedic_heal, ctx, 10, -1, false);
+    sh_hooks_on(ctx->bus, SH_HOOK_DEATH, on_bands_amedic_death, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_TICK, on_bands_tick_marks, ctx, 0, -1, false);
     sh_hooks_on(ctx->bus, SH_HOOK_BATTLE_END, on_bands_battle_end, ctx, 0, -1, false);
     return true;

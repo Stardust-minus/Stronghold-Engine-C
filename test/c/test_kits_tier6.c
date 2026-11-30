@@ -600,7 +600,8 @@ static void test_flagship_whitw2_blkkgt_lumen(void) {
     assert(sh_opkit_attach_unit(rt, lum, "char_4042_lumen", "chess_char_6_14_a",
                                 SH_SUBPROF_MEDIC, &sbb, NULL, NULL, NULL, 0, NULL));
 
-    /* Stun Degenbrecher before her S3 starts so Lumen S3 cleanses her */
+    /* Injure and stun Degenbrecher before her S3 starts so Lumen S3 triggers and cleanses her */
+    b->units[dgb].hp = 2000.0;
     sh_kit_apply_status(b, dgb, -1, SH_STATUS_STUN, 10.0, 0.0);
     assert(sh_kit_has_abnormal(b, &b->units[dgb]));
 

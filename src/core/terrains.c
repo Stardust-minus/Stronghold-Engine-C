@@ -188,64 +188,15 @@ bool sh_portal_pickup(ShBattle *b, ShUnit *e) {
 }
 
 void sh_portal_tick(ShBattle *b, double dt) {
+    (void)dt;
     if (!b || b->finished || b->enemy_count <= 0 || !b->routes) return;
 
     for (int32_t i = 0; i < b->enemy_count; i++) {
         ShUnit *e = &b->units[b->enemy_slots[i]];
-        if (!e->alive || e->route_idx < 0) continue;
+        if (!e->alive || e->route_idx < 0 || e->hidden) continue;
         ShRoute *rt = &b->routes[e->route_idx];
-
-        if (!e->hidden) {
-            if (rt->leg_idx >= rt->leg_count - 1) {
-                sh_portal_pickup(b, e);
-            }
-            continue;
-        }
-
-        /* Advance hidden enemy's WAIT / APPEAR legs (battle.c update_enemy returns early when hidden) */
-        const ShRouteSpec *rs = b->shared_wave
-            ? ((rt->spawn_idx >= 0 && rt->spawn_idx < b->shared_wave->count) ? &b->shared_wave->entries[rt->spawn_idx].route : NULL)
-            : ((b->spawns && rt->spawn_idx >= 0 && rt->spawn_idx < b->spawn_count) ? &b->spawns[rt->spawn_idx].route : NULL);
-        if (!rs || rt->leg_idx >= rt->leg_count) continue;
-
-        double budget = dt;
-        for (int32_t guard = 0; guard < 8 && e->alive && rt->leg_idx < rt->leg_count; guard++) {
-            const ShRouteLeg *leg = &rs->legs[rt->leg_idx];
-            rt->cur_leg_type = leg->type;
-            if (leg->type == SH_LEG_WAIT) {
-                if (rt->wait_left <= 0.0) rt->wait_left = leg->wait_time;
-                double use = budget < rt->wait_left ? budget : rt->wait_left;
-                rt->wait_left -= use;
-                budget -= use;
-                e->moving = false;
-                if (rt->wait_left <= 1e-9) {
-                    rt->wait_left = 0.0;
-                    rt->leg_idx++;
-                    rt->plan_valid = false;
-                    if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = rs->legs[rt->leg_idx].type;
-                    continue;
-                }
-                break;
-            }
-            if (leg->type == SH_LEG_APPEAR) {
-                e->x = (double)leg->c;
-                e->y = (double)leg->r;
-                e->tile_r = leg->r;
-                e->tile_c = leg->c;
-                e->hidden = false;
-                e->unbalance_until = -INFINITY;
-                e->move_hold_until = (e->pause_until > 0.0) ? e->pause_until : 0.0;
-                e->fast_walk_ready = false;
-                e->rem_dist_valid = false;
-                e->last_block_gen = 0u;
-                b->enemy_index_dirty = true;
-                b->ws_gen++;
-                rt->leg_idx++;
-                rt->plan_valid = false;
-                if (rt->leg_idx < rt->leg_count) rt->cur_leg_type = rs->legs[rt->leg_idx].type;
-                break;
-            }
-            break;
+        if (rt->leg_idx >= rt->leg_count - 1) {
+            sh_portal_pickup(b, e);
         }
     }
 }
