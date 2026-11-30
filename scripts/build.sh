@@ -86,11 +86,14 @@ CORE_SRCS=(
   src/core/content_tokens.c
   src/core/content_kits.c
   src/core/live_match.c
+  src/core/crypto_sha256.c
+  src/core/cluster_ops.c
+  src/core/persist_redis.c
 )
 
 OS_NAME="$(uname -s)"
 if [[ "$OS_NAME" == "Linux" ]]; then
-  CORE_SRCS+=(src/core/epoll_server.c)
+  CORE_SRCS+=(src/core/ws_deflate.c src/core/epoll_server.c)
 fi
 
 CORE_OBJS=()
@@ -105,7 +108,7 @@ RL_OBJ="$BUILD_DIR/rl_rl_kernels.o"
 "$CC" "${RL_SIMD_FLAGS[@]}" -c src/core/rl_kernels.c -o "$RL_OBJ"
 
 "$AR" rcs "$BUILD_DIR/libstronghold.a" "${CORE_OBJS[@]}" "$RL_OBJ"
-"$CC" -O3 "$LTO_FLAG" -pthread -fno-semantic-interposition -Wl,-Bsymbolic -shared -o "$BUILD_DIR/libstronghold.so" "${CORE_OBJS[@]}" "$RL_OBJ" -lm
+"$CC" -O3 "$LTO_FLAG" -pthread -fno-semantic-interposition -Wl,-Bsymbolic -shared -o "$BUILD_DIR/libstronghold.so" "${CORE_OBJS[@]}" "$RL_OBJ" -lm -ldl
 
 NODE_EXEC="$("$NODE" -p "process.execPath")"
 NODE_PREFIX="$(dirname "$(dirname "$NODE_EXEC")")"
@@ -115,23 +118,23 @@ if [[ ! -f "$NODE_INC/node_api.h" ]]; then
   exit 1
 fi
 "$CC" "${DET_FLAGS[@]}" -pthread -Wl,-Bsymbolic -I"$NODE_INC" -DNAPI_VERSION=8 -shared \
-  -o "$BUILD_DIR/stronghold_engine.node" src/bindings/napi/addon.c "${CORE_OBJS[@]}" "$RL_OBJ" -lm
+  -o "$BUILD_DIR/stronghold_engine.node" src/bindings/napi/addon.c "${CORE_OBJS[@]}" "$RL_OBJ" -lm -ldl
 
 if [[ "$OS_NAME" == "Linux" ]]; then
-  "$CC" "${DET_FLAGS[@]}" -pthread src/server_main.c "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/stronghold_server"
+  "$CC" "${DET_FLAGS[@]}" -pthread src/server_main.c "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/stronghold_server"
 fi
 
 # Build pure-C unit tests
-for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire test_hooks test_mechanics test_skills test_data test_content_core test_content_rules test_kits test_live_match; do
-  "$CC" "${DET_FLAGS[@]}" -pthread "test/c/${t}.c" "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/${t}"
+for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire test_hooks test_mechanics test_skills test_data test_content_core test_content_rules test_kits test_live_match test_cluster test_persist; do
+  "$CC" "${DET_FLAGS[@]}" -pthread "test/c/${t}.c" "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/${t}"
 done
 if [[ "$OS_NAME" == "Linux" ]]; then
-  "$CC" "${DET_FLAGS[@]}" -pthread test/c/test_server.c "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/test_server"
+  "$CC" "${DET_FLAGS[@]}" -pthread test/c/test_server.c "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/test_server"
 fi
 
 # Build pure-C benchmarks
 for b in bench_throughput bench_lobby bench_net bench_bot; do
-  "$CC" "${DET_FLAGS[@]}" -pthread "test/bench/${b}.c" "$BUILD_DIR/libstronghold.a" -lm -o "$BUILD_DIR/${b}"
+  "$CC" "${DET_FLAGS[@]}" -pthread "test/bench/${b}.c" "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/${b}"
 done
 
-echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, stronghold_server, 16 C tests, 4 C benches (arch=$ARCH, isa=$SH_ISA, std=$CSTD)"
+echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, stronghold_server, 18 C tests, 4 C benches (arch=$ARCH, isa=$SH_ISA, std=$CSTD)"

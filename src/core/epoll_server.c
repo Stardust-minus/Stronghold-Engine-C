@@ -1,7 +1,10 @@
 #define _GNU_SOURCE
 
 #include "stronghold/sh_server.h"
+#include "stronghold/sh_deflate.h"
 #include "stronghold/sh_live_match.h"
+#include "stronghold/sh_cluster.h"
+#include "stronghold/sh_persist.h"
 
 /* Isolate sh_data.h typedef/enum names that also exist in sh_match.h / sh_lobby.h */
 #define ShChessDef     ShDataChessDef
@@ -314,6 +317,9 @@ typedef struct ShConn {
     bool            rx_heap;
     bool            tx_heap;
     bool            frag_active;
+    bool            frag_compressed;
+    bool            deflate_enabled;
+    uint8_t         deflate_srv_wb;
 
     /* RX buffer */
     uint8_t        *rx_buf;
@@ -348,13 +354,25 @@ typedef struct ShConn {
     ShConnRateLimit rl;
     ShLaneBundle    lanes;
     char            subprotocol[SH_SERVER_SUBPROTO_MAX];
+
+    /* Cluster game / HTTP body / signed identity state */
+    bool            is_cluster_game;
+    bool            has_identity;
+    size_t          http_max_rx;
+    char            identity_sub[23];
 } ShConn;
 
 typedef struct ShRoomMatch {
-    ShLiveMatch *lm;
-    int32_t      seat_sessions[SH_MAX_PLAYER_CAPACITY];
-    int32_t      seat_count;
-    int32_t      room_idx;
+    ShLiveMatch    *lm;
+    int32_t         seat_sessions[SH_MAX_PLAYER_CAPACITY];
+    int32_t         seat_count;
+    int32_t         room_idx;
+    bool            prepared;
+    bool            cluster_bound;
+    bool            receipt_emitted;
+    ShTicketClaims  ticket_claims;
+    ShMatchPhase    last_cp_phase;
+    int32_t         last_cp_round;
 } ShRoomMatch;
 
 struct ShServer {
@@ -368,10 +386,23 @@ struct ShServer {
     atomic_bool     stop_flag;
     int64_t         started_mono_ms;
 
-    /* Static asset root */
+    /* Static & repo asset roots */
+    bool            has_repo_root;
+    char            repo_root[PATH_MAX];
+    size_t          repo_root_len;
     bool            has_public_root;
     char            public_root[PATH_MAX];
     size_t          public_root_len;
+    bool            has_data_root;
+    char            data_root[PATH_MAX];
+    size_t          data_root_len;
+    bool            has_shared_root;
+    char            shared_root[PATH_MAX];
+    size_t          shared_root_len;
+    bool            has_sim_root;
+    char            sim_root[PATH_MAX];
+    size_t          sim_root_len;
+    bool            data_dir_explicit;
 
     /* Slab-allocated connection pool + O(1) maps */
     ShConn         *conns;
@@ -392,9 +423,16 @@ struct ShServer {
     uint32_t        hb_slices;
     uint32_t        hb_cursor;
 
-    /* Shared scratch buffers (single-buffer broadcast & JSON encoding) */
+    /* Shared scratch buffers (single-buffer broadcast, deflate & JSON encoding) */
     uint8_t        *bcast_buf;
     size_t          bcast_cap;
+    uint8_t        *bcast_comp_buf;
+    size_t          bcast_comp_cap;
+    uint8_t        *deflate_buf;
+    size_t          deflate_cap;
+    uint8_t        *inflate_buf;
+    size_t          inflate_cap;
+    ShWsDeflateCtx *deflate_ctxs[16]; /* stateless shared contexts indexed by server window bits 9..15 */
     char           *json_tmp;
     size_t          json_tmp_cap;
 
@@ -426,6 +464,29 @@ struct ShServer {
     uint32_t         room_match_cap;
     uint32_t         active_matches;
     uint32_t         next_match_id;
+
+    /* Real string ID tables for ShLiveMatchConfig (owned by ds lifetime) */
+    const char      *item_id_ptrs[SH_MAX_ITEM_DEFS];
+    const char      *bond_id_ptrs[SH_MATCH_MAX_BONDS];
+    const char      *band_id_ptrs[SH_DATA_MAX_BANDS];
+
+    /* Production cluster auth, keyrings, OnlineLimit & persistence */
+    char                  node_id[SH_TICKET_MAX_STR + 1];
+    bool                  has_cluster_auth;
+    ShTicketAuthority     ticket_auth;
+    ShRpcAuth             rpc_auth;
+    ShLinkAuth            link_auth;
+    ShKeyring             id_ring;
+    ShKeyring             rc_ring;
+    bool                  has_online_limit;
+    ShOnlineLimit         online_limit;
+    atomic_bool           force_limit_poll;
+    atomic_uint_least64_t limit_poll_gen;
+    uint64_t              prepared_matches;
+
+    ShPersister          *persister;
+    uint8_t              *cp_buf;
+    size_t                cp_cap;
 
     /* Telemetry counters */
     ShServerStats   stats;
@@ -702,9 +763,39 @@ static bool conn_send_preencoded_ws(
     return true;
 }
 
-static bool conn_send_ws_frame(
-    ShServer *srv, int32_t idx, uint8_t opcode, const uint8_t *payload, size_t payload_len,
-    bool droppable_snap)
+static bool srv_ensure_u8_buf(uint8_t **buf, size_t *cap, size_t need) {
+    if (*cap >= need && *buf != NULL) return true;
+    size_t ncap = *cap ? *cap : 4096u;
+    while (ncap < need) {
+        if (ncap > (SIZE_MAX / 2u)) return false;
+        ncap *= 2u;
+    }
+    uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+    if (!nb) return false;
+    *buf = nb;
+    *cap = ncap;
+    return true;
+}
+
+static ShWsDeflateCtx *srv_get_deflate_ctx(ShServer *srv, uint8_t wb) {
+    if (wb < SH_DEFLATE_MIN_WINDOW_BITS || wb > SH_DEFLATE_MAX_WINDOW_BITS) {
+        wb = SH_DEFLATE_MAX_WINDOW_BITS;
+    }
+    if (!srv->deflate_ctxs[wb]) {
+        ShWsDeflateOffer off;
+        memset(&off, 0, sizeof(off));
+        off.server_no_context_takeover = true;
+        off.client_no_context_takeover = true;
+        off.server_max_window_bits = wb;
+        off.client_max_window_bits = SH_DEFLATE_MAX_WINDOW_BITS;
+        srv->deflate_ctxs[wb] = sh_ws_deflate_create(&off);
+    }
+    return srv->deflate_ctxs[wb];
+}
+
+static bool conn_send_ws_frame_ex(
+    ShServer *srv, int32_t idx, uint8_t opcode, bool rsv1,
+    const uint8_t *payload, size_t payload_len, bool droppable_snap)
 {
     ShConn *c = &srv->conns[idx];
     if (!c->active || (c->state != SH_CONN_WS && c->state != SH_CONN_CLUSTER)) return false;
@@ -720,7 +811,7 @@ static bool conn_send_ws_frame(
     }
 
     uint8_t hdr[10];
-    size_t hlen = sh_ws_encode_header(hdr, opcode, true, false, (uint64_t)payload_len);
+    size_t hlen = sh_ws_encode_header(hdr, opcode, true, rsv1, (uint64_t)payload_len);
 
     if (c->tx_len == 0u && c->static_fd < 0) {
         struct iovec iov[2];
@@ -770,6 +861,13 @@ static bool conn_send_ws_frame(
     conn_update_epoll(srv, c);
     srv->stats.tx_frames++;
     return true;
+}
+
+static bool conn_send_ws_frame(
+    ShServer *srv, int32_t idx, uint8_t opcode, const uint8_t *payload, size_t payload_len,
+    bool droppable_snap)
+{
+    return conn_send_ws_frame_ex(srv, idx, opcode, false, payload, payload_len, droppable_snap);
 }
 
 static void conn_send_ws_close(ShServer *srv, int32_t idx, uint16_t code, const char *reason) {
@@ -851,6 +949,9 @@ static void conn_close(ShServer *srv, int32_t idx) {
     c->frag_cap = 0u;
     c->frag_len = 0u;
     c->frag_active = false;
+    c->frag_compressed = false;
+    c->deflate_enabled = false;
+    c->deflate_srv_wb = SH_DEFLATE_MAX_WINDOW_BITS;
 
     c->state = SH_CONN_FREE;
     c->session_idx = -1;
@@ -858,6 +959,10 @@ static void conn_close(ShServer *srv, int32_t idx) {
     c->epoll_out_armed = false;
     c->close_after_tx = false;
     c->corked = false;
+    c->is_cluster_game = false;
+    c->has_identity = false;
+    c->http_max_rx = 0u;
+    c->identity_sub[0] = '\0';
 
     if (srv->stats.active_conns > 0u) srv->stats.active_conns--;
     if (prev_state == SH_CONN_WS && srv->stats.ws_conns > 0u) srv->stats.ws_conns--;
@@ -1342,9 +1447,21 @@ static bool srv_init_game_data(ShServer *srv) {
     srv->boss_wave = NULL;
     srv->default_grid = NULL;
 
+    const char *load_data_dir = NULL;
     if (srv->cfg.data_dir && srv->cfg.data_dir[0]) {
-        srv->ds = sh_data_load_dir(srv->cfg.data_dir);
-        if (!srv->ds) return false;
+        load_data_dir = srv->cfg.data_dir;
+    } else if (srv->has_data_root) {
+        load_data_dir = srv->data_root;
+    }
+
+    if (load_data_dir) {
+        srv->ds = sh_data_load_dir(load_data_dir);
+        if (!srv->ds) {
+            if (srv->data_dir_explicit) return false;
+            /* Auto-derived <repo_dir>/data lacked full game tables; fall back to synthetic */
+        }
+    }
+    if (srv->ds) {
         const ShDataStore *ds = srv->ds;
 
         srv->gd = sh_gd_create(ds->chess_count > 64 ? ds->chess_count : 64);
@@ -1360,6 +1477,7 @@ static bool srv_init_game_data(ShServer *srv) {
         srv->catalog.num_bonds = nb;
         for (int32_t b = 0; b < nb; b++) {
             const ShDataBondDef *sb = &ds->bonds[b];
+            srv->bond_id_ptrs[b] = sb->bond_id;
             ShBondDef *db = &srv->catalog.bonds[b];
             db->is_core = sb->is_core ? 1u : 0u;
             int32_t w = sb->weight > 0 ? sb->weight : 1;
@@ -1442,6 +1560,7 @@ static bool srv_init_game_data(ShServer *srv) {
 
             for (int32_t i = 0; i < ni; i++) {
                 const ShItemDef *it = &ds->items[i];
+                srv->item_id_ptrs[i] = it->id;
                 int32_t t = (it->tier >= 1 && it->tier <= SH_MAX_TIERS) ? it->tier : 1;
                 tiers[i] = (uint8_t)t;
                 int32_t icap = ds->config.item_pool_copies_by_tier[t];
@@ -1459,6 +1578,13 @@ static bool srv_init_game_data(ShServer *srv) {
                                   is_gold, base_idx, give_bond, shop_elig, 1.0)) {
                 srv->has_item_pool = true;
             }
+        }
+
+        /* Populate real band ID string table */
+        int32_t nbands = ds->band_count;
+        if (nbands > SH_DATA_MAX_BANDS) nbands = SH_DATA_MAX_BANDS;
+        for (int32_t i = 0; i < nbands; i++) {
+            srv->band_id_ptrs[i] = ds->bands[i].band_id;
         }
 
         /* Collect prewarmed active stage grids */
@@ -1638,6 +1764,141 @@ static int32_t room_match_find_seat(const ShRoomMatch *rm, int32_t session_idx) 
     return -1;
 }
 
+static const char *srv_role_str(ShServerRole r) {
+    switch (r) {
+        case SH_ROLE_STANDALONE:  return "standalone";
+        case SH_ROLE_INGRESS:     return "ingress";
+        case SH_ROLE_COORDINATOR: return "coordinator";
+        case SH_ROLE_GAME_NODE:   return "game-node";
+        default:                  return "standalone";
+    }
+}
+
+static const char *srv_persist_backend_str(const ShServer *srv) {
+    if (!srv || !srv->persister) return "none";
+    switch (sh_persister_backend(srv->persister)) {
+        case SH_PERSIST_BACKEND_REDIS: return "redis";
+        case SH_PERSIST_BACKEND_DISK:  return "disk";
+        default:                       return "none";
+    }
+}
+
+static bool srv_init_keyring(ShKeyring *ring, const char *secret_opt, const char *default_label) {
+    if (!ring || !default_label) return false;
+    if (secret_opt && secret_opt[0] != '\0') {
+        size_t slen = strlen(secret_opt);
+        if (sh_keyring_parse(ring, secret_opt, slen)) {
+            return true;
+        }
+        if (slen >= SH_SHA256_DIGEST_SIZE) {
+            return sh_keyring_init(ring, default_label, (const uint8_t *)secret_opt, slen);
+        }
+        uint8_t derived[SH_SHA256_DIGEST_SIZE];
+        sh_sha256((const uint8_t *)secret_opt, slen, derived);
+        return sh_keyring_init(ring, default_label, derived, sizeof(derived));
+    }
+    uint8_t rnd[SH_SHA256_DIGEST_SIZE];
+    if (!sh_random_bytes(rnd, sizeof(rnd))) return false;
+    if (!sh_keyring_init(ring, default_label, rnd, sizeof(rnd))) return false;
+    ring->ephemeral = true;
+    return true;
+}
+
+static void srv_persist_match_checkpoint(ShServer *srv, ShRoomMatch *rm) {
+    if (!srv || !srv->persister || !rm || !rm->lm) return;
+    ShLiveMatch *lm = rm->lm;
+    if (lm->phase != SH_PHASE_ROUND_START && lm->phase != SH_PHASE_PREP) return;
+    if (lm->phase == rm->last_cp_phase && lm->round == rm->last_cp_round) return;
+
+    size_t need = sh_live_match_checkpoint_size(lm);
+    if (need == 0u || !srv_ensure_u8_buf(&srv->cp_buf, &srv->cp_cap, need)) return;
+    size_t out_len = 0u;
+    if (sh_live_match_checkpoint_save(lm, srv->cp_buf, srv->cp_cap, &out_len) != SH_LIVE_OK) {
+        return;
+    }
+    char cp_id[48];
+    snprintf(cp_id, sizeof(cp_id), "m%u", lm->cfg.match_id);
+    if (sh_persister_save_checkpoint(srv->persister, cp_id, srv->cp_buf, out_len) == SH_PERSIST_OK) {
+        rm->last_cp_phase = lm->phase;
+        rm->last_cp_round = lm->round;
+    }
+}
+
+static void srv_emit_match_receipts(ShServer *srv, ShRoomMatch *rm, int64_t now_ms) {
+    if (!srv || !rm || !rm->lm || rm->receipt_emitted || srv->rc_ring.count == 0u) return;
+    rm->receipt_emitted = true;
+
+    const ShLiveMatch *lm = rm->lm;
+    bool has_ai = false;
+    for (int32_t s = 0; s < rm->seat_count; s++) {
+        if (rm->seat_sessions[s] < 0) {
+            has_ai = true;
+            break;
+        }
+    }
+
+    const ShRoom *room = sh_lobby_get_room(srv->lobby, rm->room_idx);
+    const char *mode_str = (room && room->mode == SH_ROOM_SOLO)
+                               ? "solo"
+                               : ((lm->match.num_players <= 1) ? "solo" : "coop");
+    const char *diff_str = "NORMAL";
+    if (strcmp(lm->difficulty, "FUNNY") == 0 || strcmp(lm->difficulty, "NORMAL") == 0 ||
+        strcmp(lm->difficulty, "HARD") == 0 || strcmp(lm->difficulty, "ABYSS") == 0) {
+        diff_str = lm->difficulty;
+    } else if (room) {
+        diff_str = diff_to_str(room->difficulty);
+    }
+
+    int32_t rp_val = lm->rounds_passed;
+    if (rp_val < 0) rp_val = 0;
+    if (rp_val > (int32_t)SH_RECEIPT_MAX_ROUNDS) rp_val = (int32_t)SH_RECEIPT_MAX_ROUNDS;
+
+    for (int32_t s = 0; s < rm->seat_count; s++) {
+        int32_t sidx = rm->seat_sessions[s];
+        if (sidx < 0 || (uint32_t)sidx >= srv->session_map_cap) continue;
+        int32_t cidx = srv->session_to_conn[sidx];
+        if (cidx < 0 || !srv->conns[cidx].active || srv->conns[cidx].state != SH_CONN_WS) continue;
+        ShConn *c = &srv->conns[cidx];
+
+        ShReceipt rc;
+        memset(&rc, 0, sizeof(rc));
+        if (c->has_identity && strlen(c->identity_sub) == 22u) {
+            memcpy(rc.sub, c->identity_sub, 23u);
+        } else {
+            char sub_in[128];
+            int sn = snprintf(sub_in, sizeof(sub_in), "sub|%s",
+                              lm->player_ids[s][0] ? lm->player_ids[s] : "anon");
+            if (sn <= 0) continue;
+            uint8_t mac[SH_SHA256_DIGEST_SIZE];
+            sh_hmac_sha256(srv->rc_ring.gens[0].key, srv->rc_ring.gens[0].key_len,
+                           (const uint8_t *)sub_in, (size_t)sn, mac);
+            if (sh_b64url_encode(mac, 16u, rc.sub, sizeof(rc.sub)) != 22u) continue;
+        }
+        snprintf(rc.mode, sizeof(rc.mode), "%s", mode_str);
+        snprintf(rc.diff, sizeof(rc.diff), "%s", diff_str);
+        snprintf(rc.ver, sizeof(rc.ver), "%s", "strongholdc1");
+        rc.w = lm->victory ? 1u : 0u;
+        rc.rp = (uint8_t)rp_val;
+        int32_t tr_val = lm->seats[s].perfect_rounds;
+        if (tr_val < 0) tr_val = 0;
+        if (tr_val > (int32_t)SH_RECEIPT_MAX_TROPHIES) tr_val = (int32_t)SH_RECEIPT_MAX_TROPHIES;
+        rc.tr = (uint8_t)tr_val;
+        rc.ai = has_ai ? 1u : 0u;
+        rc.mod = (room && room->modded) ? 1u : 0u;
+        rc.elo = (room && (room->exp_flags & SH_EXP_ELO)) ? 1u : 0u;
+
+        char rc_tok[SH_RECEIPT_MAX_LEN + 1u];
+        size_t rlen = sh_receipt_issue(&srv->rc_ring, &rc, now_ms, rc_tok, sizeof(rc_tok));
+        if (rlen == 0u) continue;
+
+        char msg[SH_RECEIPT_MAX_LEN + 64u];
+        int mn = snprintf(msg, sizeof(msg), "{\"t\":\"m.receipt\",\"receipt\":\"%s\"}", rc_tok);
+        if (mn > 0 && (size_t)mn < sizeof(msg)) {
+            (void)sh_server_send_text(srv, c->conn_id, msg, (size_t)mn, false);
+        }
+    }
+}
+
 static void room_match_dispose(ShServer *srv, int32_t room_idx) {
     if (!srv || room_idx < 0 || (uint32_t)room_idx >= srv->room_match_cap) return;
     ShRoomMatch *rm = &srv->room_matches[room_idx];
@@ -1647,9 +1908,26 @@ static void room_match_dispose(ShServer *srv, int32_t room_idx) {
         if (srv->active_matches > 0u) srv->active_matches--;
     }
     rm->seat_count = 0;
+    rm->prepared = false;
+    rm->cluster_bound = false;
+    rm->receipt_emitted = false;
+    rm->last_cp_phase = SH_PHASE_ENDED;
+    rm->last_cp_round = -1;
 }
 
 static void room_match_finish(ShServer *srv, int32_t room_idx, int64_t now_ms) {
+    if (srv && srv->persister && room_idx >= 0 && (uint32_t)room_idx < srv->room_match_cap) {
+        ShRoomMatch *rm = &srv->room_matches[room_idx];
+        if (rm->lm) {
+            char cp_id[48];
+            snprintf(cp_id, sizeof(cp_id), "m%u", rm->lm->cfg.match_id);
+            (void)sh_persister_del_checkpoint(srv->persister, cp_id);
+        }
+        (void)sh_persister_save_lobby_head(
+            srv->persister,
+            (srv->cfg.role == SH_ROLE_STANDALONE) ? "local" : "cluster",
+            now_ms);
+    }
     room_match_dispose(srv, room_idx);
     (void)sh_lobby_end_match(srv->lobby, room_idx, now_ms);
     broadcast_room_state(srv, room_idx, now_ms);
@@ -1674,6 +1952,8 @@ static void match_emit_cb_impl(
     const char *msg_type, const char *json_ptr, size_t json_len)
 {
     if (!srv || !rm || !rm->lm || !json_ptr || json_len == 0u) return;
+    /* Server-authoritative combat streams m.field + b.snap + b.ev + b.damage directly */
+    if (msg_type && strcmp(msg_type, "b.start") == 0) return;
 
     bool droppable = (msg_type && strcmp(msg_type, "b.snap") == 0);
     bool is_private = (msg_type && strcmp(msg_type, "m.private") == 0);
@@ -1749,6 +2029,10 @@ static void match_emit_cb_impl(
     } else if (tcount > 1u) {
         (void)sh_server_broadcast_text(srv, targets, tcount, json_ptr, json_len, droppable);
     }
+
+    if (msg_type && strcmp(msg_type, "m.result") == 0) {
+        srv_emit_match_receipts(srv, rm, srv_now_ms());
+    }
 }
 
 typedef struct ShMatchEmitCtx {
@@ -1791,6 +2075,21 @@ static void flush_match_dirty(ShServer *srv, ShRoomMatch *rm, int64_t now_ms) {
             }
             if (len > 0u && len < srv->json_tmp_cap) {
                 match_emit_cb_impl(srv, rm, s, "m.private", srv->json_tmp, len);
+            }
+        }
+    }
+
+    if (lm->phase == SH_PHASE_COMBAT && lm->b_start_pending) {
+        lm->b_start_pending = false;
+        for (int32_t s = 0; s < lm->match.num_players; s++) {
+            if (!lm->battles[s]) continue;
+            size_t len = sh_live_match_emit_field_json(lm, s, srv->json_tmp, srv->json_tmp_cap);
+            if (len >= srv->json_tmp_cap && json_tmp_ensure(srv, len + 1u)) {
+                len = sh_live_match_emit_field_json(lm, s, srv->json_tmp, srv->json_tmp_cap);
+            }
+            if (len > 0u && len < srv->json_tmp_cap) {
+                lm->seats[s].emitted_unit_count = lm->battles[s]->unit_count;
+                match_emit_cb_impl(srv, rm, s, "m.field", srv->json_tmp, len);
             }
         }
     }
@@ -1944,37 +2243,127 @@ static void handle_ws_text(
         }
     }
 
+    /* ---- net.q (fire-and-forget browser telemetry; silently ignore) ---- */
+    if (type_eq(&insp, "net.q")) {
+        return;
+    }
+
     /* ---- ping -> pong ---- */
     if (type_eq(&insp, "ping")) {
-        char resp[256];
-        int64_t ts_val = 0;
-        bool has_ts = js_get_i64(payload, payload_len, "ts", &ts_val);
-        int n = 0;
-        if (insp.has_rid && insp.rid_raw_len < 64u && has_ts) {
-            n = snprintf(resp, sizeof(resp),
-                         "{\"t\":\"pong\",\"serverNow\":%lld,\"ts\":%lld,\"rid\":%.*s}",
-                         (long long)now_ms, (long long)ts_val,
+        char resp[384];
+        size_t pos = 0u;
+        int n = snprintf(resp, sizeof(resp), "{\"t\":\"pong\"");
+        if (n <= 0 || (size_t)n >= sizeof(resp)) return;
+        pos = (size_t)n;
+
+        if (insp.has_rid && insp.rid_raw_len > 0u && insp.rid_raw_len < 64u) {
+            n = snprintf(resp + pos, sizeof(resp) - pos, ",\"rid\":%.*s",
                          (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr);
-        } else if (insp.has_rid && insp.rid_raw_len < 64u) {
-            n = snprintf(resp, sizeof(resp),
-                         "{\"t\":\"pong\",\"serverNow\":%lld,\"rid\":%.*s}",
-                         (long long)now_ms,
-                         (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr);
-        } else if (has_ts) {
-            n = snprintf(resp, sizeof(resp),
-                         "{\"t\":\"pong\",\"serverNow\":%lld,\"ts\":%lld}",
-                         (long long)now_ms, (long long)ts_val);
-        } else {
-            n = snprintf(resp, sizeof(resp), "{\"t\":\"pong\",\"serverNow\":%lld}", (long long)now_ms);
+            if (n > 0 && pos + (size_t)n < sizeof(resp)) pos += (size_t)n;
         }
-        if (n > 0 && (size_t)n < sizeof(resp)) {
-            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)resp, (size_t)n, false);
+        const uint8_t *c_val = NULL;
+        size_t c_len = 0u;
+        if (js_find_field(payload, payload_len, "c", &c_val, &c_len) && c_len > 0u && c_len < 64u) {
+            n = snprintf(resp + pos, sizeof(resp) - pos, ",\"c\":%.*s",
+                         (int)c_len, (const char *)c_val);
+            if (n > 0 && pos + (size_t)n < sizeof(resp)) pos += (size_t)n;
+        }
+        int64_t ts_val = 0;
+        if (js_get_i64(payload, payload_len, "ts", &ts_val)) {
+            n = snprintf(resp + pos, sizeof(resp) - pos, ",\"ts\":%lld", (long long)ts_val);
+            if (n > 0 && pos + (size_t)n < sizeof(resp)) pos += (size_t)n;
+        }
+        const char *load_state = "normal";
+        if (srv->has_online_limit && srv->online_limit.values.maintenance) {
+            load_state = "maintenance";
+        } else if (srv->has_online_limit && srv->online_limit.values.limit > 0 &&
+                   sh_lobby_online_count(srv->lobby) >= (uint32_t)srv->online_limit.values.limit) {
+            load_state = "full";
+        }
+        n = snprintf(resp + pos, sizeof(resp) - pos, ",\"loadState\":\"%s\",\"s\":%lld}",
+                     load_state, (long long)now_ms);
+        if (n > 0 && pos + (size_t)n < sizeof(resp)) {
+            pos += (size_t)n;
+            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)resp, pos, false);
         }
         return;
     }
 
-    /* ---- hello ---- */
+    /* ---- cluster.bind (game-node WS /_cluster/game admission bind) ---- */
+    if (type_eq(&insp, "cluster.bind")) {
+        char ticket[SH_TICKET_MAX_BYTES + 1u];
+        if (!srv->has_cluster_auth ||
+            !js_get_string(payload, payload_len, "ticket", ticket, sizeof(ticket)) ||
+            ticket[0] == '\0') {
+            send_err_json(srv, idx, "ERR.BAD_TICKET", "missing or invalid ticket", &insp);
+            return;
+        }
+        size_t tlen = strlen(ticket);
+        ShRoomMatch *matched_rm = NULL;
+        for (uint32_t ridx = 0u; ridx < srv->room_match_cap; ridx++) {
+            ShRoomMatch *cand = &srv->room_matches[ridx];
+            if (!cand->lm || !cand->prepared || cand->cluster_bound) continue;
+            ShTicketPayload tp;
+            if (sh_ticket_verify(&srv->ticket_auth, ticket, tlen, &cand->ticket_claims, now_ms, &tp)) {
+                matched_rm = cand;
+                break;
+            }
+        }
+        if (!matched_rm) {
+            send_err_json(srv, idx, "ERR.BAD_TICKET", "invalid or expired ticket", &insp);
+            return;
+        }
+
+        int32_t sidx = matched_rm->seat_sessions[0];
+        if (sidx < 0 || !session_map_ensure(srv, sidx)) {
+            send_err_json(srv, idx, "ERR.INTERNAL", "prepared seat unavailable", &insp);
+            return;
+        }
+        const ShSession *s = sh_lobby_get_session(srv->lobby, sidx);
+        c->session_idx = sidx;
+        c->session_id = s ? s->session_id : 0u;
+        srv->session_to_conn[sidx] = idx;
+        matched_rm->cluster_bound = true;
+        sh_live_match_bind_socket(matched_rm->lm, 0, c->conn_id);
+
+        uint32_t mid = matched_rm->lm->cfg.match_id;
+        char bmsg[256];
+        int bn = (insp.has_rid && insp.rid_raw_len > 0u && insp.rid_raw_len < 64u)
+                     ? snprintf(bmsg, sizeof(bmsg),
+                                "{\"t\":\"cluster.bound\",\"matchId\":%u,\"seat\":0,\"rid\":%.*s}",
+                                mid, (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr)
+                     : snprintf(bmsg, sizeof(bmsg),
+                                "{\"t\":\"cluster.bound\",\"matchId\":%u,\"seat\":0}", mid);
+        if (bn > 0 && (size_t)bn < sizeof(bmsg)) {
+            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)bmsg, (size_t)bn, false);
+        }
+
+        char smsg[128];
+        int sn = snprintf(smsg, sizeof(smsg), "{\"t\":\"cluster.started\",\"matchId\":%u}", mid);
+        if (sn > 0 && (size_t)sn < sizeof(smsg)) {
+            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)smsg, (size_t)sn, false);
+        }
+
+        matched_rm->lm->dirty_public = true;
+        matched_rm->lm->dirty_private_mask |= 1u;
+        flush_match_dirty(srv, matched_rm, now_ms);
+        return;
+    }
+
+    /* ---- hello -> welcome + immediate presence.state ---- */
     if (type_eq(&insp, "hello")) {
+        if (srv->has_online_limit && c->session_idx < 0) {
+            (void)sh_online_limit_poll(&srv->online_limit, now_ms, false);
+            if (srv->online_limit.values.maintenance) {
+                send_err_json(srv, idx, "ERR.MAINTENANCE", "server in maintenance", &insp);
+                return;
+            }
+            if (srv->online_limit.values.limit > 0 &&
+                sh_lobby_online_count(srv->lobby) >= (uint32_t)srv->online_limit.values.limit) {
+                send_err_json(srv, idx, "ERR.SERVER_FULL", "server full", &insp);
+                return;
+            }
+        }
         char pid[SH_PLAYER_ID_MAX];
         char name[SH_PLAYER_NAME_MAX];
         bool want_delta = false;
@@ -1985,7 +2374,12 @@ static void handle_ws_text(
         if (!js_get_string(payload, payload_len, "name", name, sizeof(name)) || name[0] == '\0') {
             snprintf(name, sizeof(name), "%s", pid);
         }
-        (void)js_get_bool(payload, payload_len, "stateDelta", &want_delta);
+        int64_t sd_num = 0;
+        if (js_get_bool(payload, payload_len, "stateDelta", &want_delta)) {
+            /* boolean opt-in */
+        } else if (js_get_i64(payload, payload_len, "stateDelta", &sd_num)) {
+            want_delta = (sd_num >= 1);
+        }
         (void)js_get_bool(payload, payload_len, "owner", &owner);
 
         if (want_delta) {
@@ -2017,30 +2411,125 @@ static void handle_ws_text(
         json_escape_str(esc_pid, sizeof(esc_pid), s ? s->player_id : pid);
         json_escape_str(esc_name, sizeof(esc_name), s ? s->name : name);
 
-        char resp[512];
+        uint64_t tok_hi = srv_hash_u32(c->session_id ^ (uint32_t)now_ms) ^
+                          ((uint64_t)c->conn_id * UINT64_C(0x9E3779B97F4A7C15));
+        uint64_t tok_lo = srv_hash_u32((uint32_t)((uint64_t)now_ms >> 16) ^ (uint32_t)(++srv->auto_pid_seq)) ^
+                          c->addr_hash;
+        char tok[33];
+        snprintf(tok, sizeof(tok), "%016llx%016llx",
+                 (unsigned long long)tok_hi, (unsigned long long)tok_lo);
+
+        char resp[640];
         int n = 0;
-        if (insp.has_rid && insp.rid_raw_len < 64u) {
+        if (insp.has_rid && insp.rid_raw_len > 0u && insp.rid_raw_len < 64u) {
             n = snprintf(
                 resp, sizeof(resp),
-                "{\"t\":\"hello.ok\",\"playerId\":\"%s\",\"name\":\"%s\",\"sessionId\":%u,"
-                "\"online\":%u,\"stateDelta\":%s,\"serverNow\":%lld,\"rid\":%.*s}",
-                esc_pid, esc_name, c->session_id, sh_lobby_online_count(srv->lobby),
-                want_delta ? "true" : "false", (long long)now_ms,
-                (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr);
+                "{\"t\":\"welcome\",\"rid\":%.*s,\"playerId\":\"%s\",\"token\":\"%s\","
+                "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":false,"
+                "\"diyKitted\":[],\"queueRules\":[\"standard\",\"experimental\",\"custom\"]}",
+                (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr,
+                esc_pid, tok, esc_name, (long long)now_ms);
         } else {
             n = snprintf(
                 resp, sizeof(resp),
-                "{\"t\":\"hello.ok\",\"playerId\":\"%s\",\"name\":\"%s\",\"sessionId\":%u,"
-                "\"online\":%u,\"stateDelta\":%s,\"serverNow\":%lld}",
-                esc_pid, esc_name, c->session_id, sh_lobby_online_count(srv->lobby),
-                want_delta ? "true" : "false", (long long)now_ms);
+                "{\"t\":\"welcome\",\"playerId\":\"%s\",\"token\":\"%s\","
+                "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":false,"
+                "\"diyKitted\":[],\"queueRules\":[\"standard\",\"experimental\",\"custom\"]}",
+                esc_pid, tok, esc_name, (long long)now_ms);
         }
         if (n > 0 && (size_t)n < sizeof(resp)) {
             (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)resp, (size_t)n, false);
         }
+
+        /* Immediately push initial presence.state right after welcome */
+        char pbuf[256];
+        int32_t plen = sh_lobby_emit_presence_json(
+            srv->lobby, sh_lobby_presence_seq(srv->lobby), now_ms, pbuf, sizeof(pbuf));
+        if (plen > 0) {
+            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)pbuf, (size_t)plen, false);
+        }
+
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
         }
+        return;
+    }
+
+    /* ---- Auto-sent browser boot & profile messages ---- */
+    if (type_eq(&insp, "rc.verify")) {
+        const uint8_t *rc_val = NULL;
+        size_t rc_vlen = 0u;
+        if (js_find_field(payload, payload_len, "receipt", &rc_val, &rc_vlen)) {
+            char rc_str[SH_RECEIPT_MAX_LEN + 16u];
+            if (!js_unescape_string(rc_val, rc_vlen, rc_str, sizeof(rc_str))) {
+                send_err_json(srv, idx, "ERR.BAD_MSG", "invalid receipt field", &insp);
+                return;
+            }
+            bool ok = sh_receipt_verify(&srv->rc_ring, rc_str, strlen(rc_str), now_ms, NULL);
+            char resp[192];
+            int n = (insp.has_rid && insp.rid_raw_len > 0u && insp.rid_raw_len < 64u)
+                        ? snprintf(resp, sizeof(resp), "{\"t\":\"ok\",\"rid\":%.*s,\"valid\":%s}",
+                                   (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr,
+                                   ok ? "true" : "false")
+                        : snprintf(resp, sizeof(resp), "{\"t\":\"ok\",\"valid\":%s}",
+                                   ok ? "true" : "false");
+            if (n > 0 && (size_t)n < sizeof(resp)) {
+                (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)resp, (size_t)n, false);
+            }
+            return;
+        }
+        const uint8_t *codes_v = NULL;
+        size_t codes_len = 0u;
+        if (js_find_field(payload, payload_len, "codes", &codes_v, &codes_len) &&
+            codes_len >= 2u && codes_v[0] == '[') {
+            char out[8192];
+            size_t pos = 0u;
+            int n = (insp.has_rid && insp.rid_raw_len > 0u && insp.rid_raw_len < 64u)
+                        ? snprintf(out, sizeof(out), "{\"t\":\"ok\",\"rid\":%.*s,\"valid\":[",
+                                   (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr)
+                        : snprintf(out, sizeof(out), "{\"t\":\"ok\",\"valid\":[");
+            if (n <= 0 || (size_t)n >= sizeof(out)) return;
+            pos = (size_t)n;
+
+            bool first = true;
+            size_t p = js_skip_ws(codes_v, codes_len, 1u);
+            while (p < codes_len && codes_v[p] != ']') {
+                size_t ve = js_skip_value(codes_v, codes_len, p);
+                if (ve == SIZE_MAX) break;
+                char item[SH_RECEIPT_MAX_LEN + 16u];
+                if (js_unescape_string(codes_v + p, ve - p, item, sizeof(item))) {
+                    size_t ilen = strlen(item);
+                    if (sh_receipt_verify(&srv->rc_ring, item, ilen, now_ms, NULL)) {
+                        int an = snprintf(out + pos, sizeof(out) - pos, "%s\"%s\"",
+                                          first ? "" : ",", item);
+                        if (an > 0 && pos + (size_t)an + 4u < sizeof(out)) {
+                            pos += (size_t)an;
+                            first = false;
+                        }
+                    }
+                }
+                p = js_skip_ws(codes_v, codes_len, ve);
+                if (p < codes_len && codes_v[p] == ',') p = js_skip_ws(codes_v, codes_len, p + 1u);
+            }
+            if (pos + 2u < sizeof(out)) {
+                out[pos++] = ']';
+                out[pos++] = '}';
+                (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)out, pos, false);
+            }
+            return;
+        }
+        send_err_json(srv, idx, "ERR.BAD_MSG", "missing receipt", &insp);
+        return;
+    }
+    if (type_eq(&insp, "room.loadout") ||
+        type_eq(&insp, "room.ownership") ||
+        type_eq(&insp, "room.diy") ||
+        type_eq(&insp, "room.skins") ||
+        type_eq(&insp, "room.card") ||
+        type_eq(&insp, "room.trophies") ||
+        type_eq(&insp, "room.contentReady") ||
+        type_eq(&insp, "room.consent")) {
+        send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -2133,6 +2622,7 @@ static void handle_ws_text(
             return;
         }
         broadcast_room_state(srv, room_idx, now_ms);
+        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -2158,6 +2648,7 @@ static void handle_ws_text(
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
         }
+        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -2200,6 +2691,7 @@ static void handle_ws_text(
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
         }
+        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -2220,6 +2712,7 @@ static void handle_ws_text(
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
         }
+        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -2239,6 +2732,7 @@ static void handle_ws_text(
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
         }
+        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -2269,6 +2763,7 @@ static void handle_ws_text(
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
         }
+        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -2288,6 +2783,7 @@ static void handle_ws_text(
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
         }
+        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -2313,6 +2809,7 @@ static void handle_ws_text(
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
         }
+        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -2394,6 +2891,7 @@ static void handle_ws_text(
         if (srv->ds && srv->active_stage_count > 0) {
             int32_t st_idx = srv->active_stage_idxs[lcfg.match_id % (uint32_t)srv->active_stage_count];
             lcfg.shared_grid = &srv->ds->stages[st_idx].grid;
+            lcfg.stage_id = srv->ds->stages[st_idx].id;
         } else {
             lcfg.shared_grid = srv->default_grid;
         }
@@ -2406,8 +2904,14 @@ static void handle_ws_text(
         lcfg.battle_pool = srv->battle_pool;
         lcfg.state_delta = srv->delta;
         lcfg.start_ms = now_ms;
-        if (srv->ds && srv->ds->band_count > 0) {
-            lcfg.num_bands = srv->ds->band_count;
+        lcfg.difficulty = diff_to_str(r->difficulty);
+        if (srv->ds) {
+            if (srv->has_item_pool)         lcfg.item_id_strs = srv->item_id_ptrs;
+            if (srv->catalog.num_bonds > 0) lcfg.bond_id_strs = srv->bond_id_ptrs;
+            if (srv->ds->band_count > 0) {
+                lcfg.num_bands = srv->ds->band_count;
+                lcfg.band_id_strs = srv->band_id_ptrs;
+            }
         }
 
         int64_t opt_v = 0;
@@ -2430,12 +2934,31 @@ static void handle_ws_text(
         }
 
         ShRoomMatch *rm = &srv->room_matches[room_idx];
+        memset(rm, 0, sizeof(*rm));
         rm->lm = lm;
         rm->seat_count = num_players;
         rm->room_idx = room_idx;
+        rm->last_cp_phase = SH_PHASE_ENDED;
+        rm->last_cp_round = -1;
         for (int32_t ms = 0; ms < num_players; ms++) {
             rm->seat_sessions[ms] = seat_sessions[ms];
             int32_t sidx = seat_sessions[ms];
+            if (sidx >= 0) {
+                const ShSession *ps = sh_lobby_get_session(srv->lobby, sidx);
+                if (ps) sh_live_match_set_player_identity(lm, ms, ps->player_id, ps->name);
+            } else {
+                /* Populate bot identity from the room seat */
+                int32_t seen_b = 0;
+                for (uint8_t rs = 0; rs < r->capacity && rs < SH_LOBBY_MAX_SEATS; rs++) {
+                    if (r->seats[rs].occupied && r->seats[rs].is_bot) {
+                        if (seen_b == ms || (int32_t)rs == ms) {
+                            sh_live_match_set_player_identity(lm, ms, r->seats[rs].player_id, r->seats[rs].name);
+                            break;
+                        }
+                        seen_b++;
+                    }
+                }
+            }
             if (sidx >= 0 && (uint32_t)sidx < srv->session_map_cap) {
                 int32_t cidx = srv->session_to_conn[sidx];
                 if (cidx >= 0 && srv->conns[cidx].active) {
@@ -2469,6 +2992,13 @@ static void handle_ws_text(
             send_err_json(srv, idx, "ERR.SPECTATOR", "spectators cannot send game commands", &insp);
             return;
         }
+        if (type_eq(&insp, "g.bandFocus") || type_eq(&insp, "g.bandHold") ||
+            type_eq(&insp, "g.bandCancel") || type_eq(&insp, "g.bandSkip") ||
+            type_eq(&insp, "g.emote") || type_eq(&insp, "g.diyBring") ||
+            type_eq(&insp, "g.bondPlan")) {
+            send_ok_json(srv, idx, 0u, &insp);
+            return;
+        }
 
         ShLiveErr gerr = dispatch_game_json(rm->lm, seat, &insp, payload, payload_len, now_ms);
         if (gerr != SH_LIVE_OK) {
@@ -2478,6 +3008,19 @@ static void handle_ws_text(
 
         send_ok_json(srv, idx, 0u, &insp);
         flush_match_dirty(srv, rm, now_ms);
+        srv_persist_match_checkpoint(srv, rm);
+        if (type_eq(&insp, "g.watch") && rm->lm && rm->lm->phase == SH_PHASE_COMBAT) {
+            int32_t ws = rm->lm->seats[seat].watch_seat;
+            if (ws >= 0 && ws < rm->lm->match.num_players && rm->lm->battles[ws]) {
+                size_t flen = sh_live_match_emit_field_json(rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
+                if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
+                    flen = sh_live_match_emit_field_json(rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
+                }
+                if (flen > 0u && flen < srv->json_tmp_cap) {
+                    (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, flen, false);
+                }
+            }
+        }
         if (rm->lm && rm->lm->phase == SH_PHASE_ENDED) {
             room_match_finish(srv, room_idx, now_ms);
         }
@@ -2852,6 +3395,36 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
                 conn_close(srv, idx);
                 return;
             }
+            if (dec.op == SH_LINK_OP_DATA && dec.data_ptr && dec.data_len > 0u) {
+                ShFrameInspect linsp;
+                sh_net_inspect_frame(dec.data_ptr, dec.data_len, &linsp);
+                if (linsp.valid_object && linsp.has_type && type_eq(&linsp, "ping")) {
+                    char pong_json[256];
+                    int pn = (linsp.has_rid && linsp.rid_raw_len > 0u && linsp.rid_raw_len < 64u)
+                                 ? snprintf(pong_json, sizeof(pong_json),
+                                            "{\"t\":\"pong\",\"rid\":%.*s,\"loadState\":\"normal\",\"s\":%lld}",
+                                            (int)linsp.rid_raw_len, (const char *)linsp.rid_raw_ptr,
+                                            (long long)now_ms)
+                                 : snprintf(pong_json, sizeof(pong_json),
+                                            "{\"t\":\"pong\",\"loadState\":\"normal\",\"s\":%lld}",
+                                            (long long)now_ms);
+                    if (pn > 0 && (size_t)pn < sizeof(pong_json)) {
+                        uint8_t enc_buf[512];
+                        size_t elen = sh_link_encode_data(
+                            enc_buf, sizeof(enc_buf), dec.conn_id,
+                            (const uint8_t *)pong_json, (size_t)pn);
+                        if (elen > 0u) {
+                            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_BIN, enc_buf, elen, false);
+                        }
+                    }
+                } else if (dec.conn_id >= 1u && dec.conn_id <= srv->max_conns) {
+                    int32_t tidx = (int32_t)(dec.conn_id - 1u);
+                    if (tidx != idx && srv->conns[tidx].active && srv->conns[tidx].state == SH_CONN_WS) {
+                        (void)sh_server_send_text(
+                            srv, dec.conn_id, (const char *)dec.data_ptr, dec.data_len, false);
+                    }
+                }
+            }
             if (srv->cfg.on_cluster_frame) {
                 srv->cfg.on_cluster_frame(srv, c->conn_id, &dec, targets, srv->cfg.user_data);
             }
@@ -2866,6 +3439,8 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
 
         const uint8_t *msg_ptr = NULL;
         size_t msg_len = 0u;
+        bool msg_compressed = false;
+        bool frame_rsv1 = (frame.rsv & SH_WS_RSV1_BIT) != 0u;
 
         if (frame.opcode == SH_WS_OP_TEXT) {
             if (c->frag_active) {
@@ -2873,9 +3448,15 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
                 conn_close(srv, idx);
                 return;
             }
+            if (frame_rsv1 && !c->deflate_enabled) {
+                conn_send_ws_close(srv, idx, 1002u, "unexpected rsv1");
+                conn_close(srv, idx);
+                return;
+            }
             if (frame.fin) {
                 msg_ptr = mut_payload;
                 msg_len = plen;
+                msg_compressed = frame_rsv1;
             } else {
                 if (plen > srv->cfg.ws_max_payload) {
                     conn_send_ws_close(srv, idx, 1009u, "fragment too large");
@@ -2895,11 +3476,17 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
                 if (plen > 0u) memcpy(c->frag_buf, mut_payload, plen);
                 c->frag_len = plen;
                 c->frag_active = true;
+                c->frag_compressed = frame_rsv1;
                 continue;
             }
         } else if (frame.opcode == SH_WS_OP_CONT) {
             if (!c->frag_active) {
                 conn_send_ws_close(srv, idx, 1002u, "unexpected continuation");
+                conn_close(srv, idx);
+                return;
+            }
+            if (frame_rsv1) {
+                conn_send_ws_close(srv, idx, 1002u, "rsv1 on continuation");
                 conn_close(srv, idx);
                 return;
             }
@@ -2925,12 +3512,39 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
             if (!frame.fin) continue;
             msg_ptr = c->frag_buf;
             msg_len = c->frag_len;
+            msg_compressed = c->frag_compressed;
             c->frag_active = false;
+            c->frag_compressed = false;
             c->frag_len = 0u;
         } else {
             conn_send_ws_close(srv, idx, 1002u, "unsupported opcode");
             conn_close(srv, idx);
             return;
+        }
+
+        if (msg_compressed) {
+            size_t max_out = srv->cfg.ws_max_payload ? srv->cfg.ws_max_payload : SH_DEFLATE_DEFAULT_MAX_OUT;
+            ShWsDeflateCtx *dctx = srv_get_deflate_ctx(srv, c->deflate_srv_wb);
+            if (!dctx || !srv_ensure_u8_buf(&srv->inflate_buf, &srv->inflate_cap, max_out)) {
+                conn_send_ws_close(srv, idx, 1011u, "deflate unavailable");
+                conn_close(srv, idx);
+                return;
+            }
+            size_t inflated_len = 0u;
+            ShDeflateStatus dst = sh_ws_deflate_decompress(
+                dctx, msg_ptr, msg_len, srv->inflate_buf, srv->inflate_cap, max_out, &inflated_len);
+            if (dst == SH_DEFLATE_TOO_LARGE) {
+                conn_send_ws_close(srv, idx, 1009u, "decompressed payload too large");
+                conn_close(srv, idx);
+                return;
+            }
+            if (dst != SH_DEFLATE_OK) {
+                conn_send_ws_close(srv, idx, 1007u, "invalid deflate payload");
+                conn_close(srv, idx);
+                return;
+            }
+            msg_ptr = srv->inflate_buf;
+            msg_len = inflated_len;
         }
 
         if (!sh_utf8_valid(msg_ptr, msg_len)) {
@@ -2985,6 +3599,8 @@ static bool negotiate_ws_subprotocol(
     if (!hdr || hlen == 0u) return false;
 
     bool found_plain = false;
+    const char *lane_ptr = NULL;
+    size_t lane_len = 0u;
     size_t i = 0u;
     while (i < hlen) {
         while (i < hlen && (hdr[i] == ' ' || hdr[i] == '\t' || hdr[i] == ',')) i++;
@@ -2994,18 +3610,23 @@ static bool negotiate_ws_subprotocol(
         while (e > s && (hdr[e - 1u] == ' ' || hdr[e - 1u] == '\t')) e--;
         size_t n = e - s;
         if (n == 0u) continue;
-        if (n > 10u && n < out_cap && memcmp(hdr + s, "sp.lanes1.", 10u) == 0) {
-            memcpy(out, hdr + s, n);
-            out[n] = '\0';
-            *out_use_lanes = true;
-            return true;
-        }
         if (n == 8u && memcmp(hdr + s, "sp.plain", 8u) == 0) {
             found_plain = true;
+        } else if (!lane_ptr && n > 10u && n < out_cap && memcmp(hdr + s, "sp.lanes1.", 10u) == 0) {
+            lane_ptr = hdr + s;
+            lane_len = n;
         }
     }
+    /* Prefer sp.plain whenever offered (real browsers offer sp.plain alongside sp.lanes1.*) */
     if (found_plain && out_cap >= 9u) {
         memcpy(out, "sp.plain", 9u);
+        *out_use_lanes = false;
+        return true;
+    }
+    if (lane_ptr && lane_len > 0u && lane_len < out_cap) {
+        memcpy(out, lane_ptr, lane_len);
+        out[lane_len] = '\0';
+        *out_use_lanes = true;
         return true;
     }
     return false;
@@ -3015,16 +3636,29 @@ static const char *mime_for_path(const char *path) {
     const char *dot = strrchr(path, '.');
     if (!dot) return "application/octet-stream";
     if (strcasecmp(dot, ".html") == 0 || strcasecmp(dot, ".htm") == 0) return "text/html; charset=utf-8";
-    if (strcasecmp(dot, ".js") == 0 || strcasecmp(dot, ".mjs") == 0)   return "application/javascript; charset=utf-8";
-    if (strcasecmp(dot, ".css") == 0)  return "text/css; charset=utf-8";
-    if (strcasecmp(dot, ".wasm") == 0) return "application/wasm";
-    if (strcasecmp(dot, ".json") == 0) return "application/json; charset=utf-8";
-    if (strcasecmp(dot, ".png") == 0)  return "image/png";
-    if (strcasecmp(dot, ".webp") == 0) return "image/webp";
-    if (strcasecmp(dot, ".svg") == 0)  return "image/svg+xml";
+    if (strcasecmp(dot, ".js") == 0 || strcasecmp(dot, ".mjs") == 0)   return "text/javascript; charset=utf-8";
+    if (strcasecmp(dot, ".css") == 0)   return "text/css; charset=utf-8";
+    if (strcasecmp(dot, ".wasm") == 0)  return "application/wasm";
+    if (strcasecmp(dot, ".json") == 0)  return "application/json; charset=utf-8";
+    if (strcasecmp(dot, ".woff2") == 0) return "font/woff2";
+    if (strcasecmp(dot, ".woff") == 0)  return "font/woff";
+    if (strcasecmp(dot, ".ttf") == 0)   return "font/ttf";
+    if (strcasecmp(dot, ".otf") == 0)   return "font/otf";
+    if (strcasecmp(dot, ".png") == 0)   return "image/png";
+    if (strcasecmp(dot, ".webp") == 0)  return "image/webp";
+    if (strcasecmp(dot, ".svg") == 0)   return "image/svg+xml";
     if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) return "image/jpeg";
-    if (strcasecmp(dot, ".ico") == 0)  return "image/x-icon";
-    if (strcasecmp(dot, ".txt") == 0)  return "text/plain; charset=utf-8";
+    if (strcasecmp(dot, ".gif") == 0)   return "image/gif";
+    if (strcasecmp(dot, ".ico") == 0)   return "image/x-icon";
+    if (strcasecmp(dot, ".mp3") == 0)   return "audio/mpeg";
+    if (strcasecmp(dot, ".m4a") == 0)   return "audio/mp4";
+    if (strcasecmp(dot, ".aac") == 0)   return "audio/aac";
+    if (strcasecmp(dot, ".ogg") == 0 || strcasecmp(dot, ".oga") == 0) return "audio/ogg";
+    if (strcasecmp(dot, ".opus") == 0)  return "audio/opus";
+    if (strcasecmp(dot, ".wav") == 0)   return "audio/wav";
+    if (strcasecmp(dot, ".txt") == 0 || strcasecmp(dot, ".md") == 0 ||
+        strcasecmp(dot, ".atlas") == 0) return "text/plain; charset=utf-8";
+    if (strcasecmp(dot, ".skel") == 0 || strcasecmp(dot, ".bin") == 0) return "application/octet-stream";
     return "application/octet-stream";
 }
 
@@ -3033,6 +3667,14 @@ static int hex_val(char c) {
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+}
+
+static bool has_hex16_bust_prefix(const char *s) {
+    if (!s || s[0] != '~') return false;
+    for (int i = 1; i <= 16; i++) {
+        if (hex_val(s[i]) < 0) return false;
+    }
+    return s[17] == '/';
 }
 
 static bool sanitize_url_path(const char *raw, size_t rlen, char *out, size_t out_cap) {
@@ -3064,33 +3706,51 @@ static bool sanitize_url_path(const char *raw, size_t rlen, char *out, size_t ou
         size_t slen = (size_t)(p - seg);
         if (slen == 2u && seg[0] == '.' && seg[1] == '.') return false;
     }
-    if (o == 1u && out[0] == '/') {
-        snprintf(out, out_cap, "/index.html");
-    }
     return true;
 }
 
-static void send_http_response(
+static void send_http_response_ex(
     ShServer *srv, int32_t idx, int status, const char *status_text,
-    const char *content_type, const char *body, size_t body_len, bool close_conn)
+    const char *content_type, const char *extra_hdrs,
+    const char *body, size_t body_len, bool omit_content_len, bool close_conn)
 {
     ShConn *c = &srv->conns[idx];
-    char hdr[512];
-    int hlen = snprintf(
-        hdr, sizeof(hdr),
-        "HTTP/1.1 %d %s\r\n"
-        "Content-Type: %s\r\n"
-        "Content-Length: %zu\r\n"
-        "Connection: %s\r\n"
-        "\r\n",
-        status, status_text, content_type, body_len,
-        close_conn ? "close" : "keep-alive");
-    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) {
+    char hdr[1024];
+    int pos = snprintf(hdr, sizeof(hdr), "HTTP/1.1 %d %s\r\n", status, status_text);
+    if (pos <= 0 || (size_t)pos >= sizeof(hdr)) {
         conn_close(srv, idx);
         return;
     }
+    if (content_type && content_type[0]) {
+        int n = snprintf(hdr + pos, sizeof(hdr) - (size_t)pos, "Content-Type: %s\r\n", content_type);
+        if (n <= 0 || (size_t)(pos + n) >= sizeof(hdr)) { conn_close(srv, idx); return; }
+        pos += n;
+    }
+    if (!omit_content_len) {
+        int n = snprintf(hdr + pos, sizeof(hdr) - (size_t)pos, "Content-Length: %zu\r\n", body_len);
+        if (n <= 0 || (size_t)(pos + n) >= sizeof(hdr)) { conn_close(srv, idx); return; }
+        pos += n;
+    }
+    if (extra_hdrs && extra_hdrs[0]) {
+        int n = snprintf(hdr + pos, sizeof(hdr) - (size_t)pos, "%s", extra_hdrs);
+        if (n <= 0 || (size_t)(pos + n) >= sizeof(hdr)) { conn_close(srv, idx); return; }
+        pos += n;
+    }
+    int tail = snprintf(
+        hdr + pos, sizeof(hdr) - (size_t)pos,
+        "X-Content-Type-Options: nosniff\r\n"
+        "Referrer-Policy: same-origin\r\n"
+        "Connection: %s\r\n"
+        "\r\n",
+        close_conn ? "close" : "keep-alive");
+    if (tail <= 0 || (size_t)(pos + tail) >= sizeof(hdr)) {
+        conn_close(srv, idx);
+        return;
+    }
+    pos += tail;
+
     c->close_after_tx = close_conn;
-    if (!tx_ring_append(srv, c, (const uint8_t *)hdr, (size_t)hlen)) {
+    if (!tx_ring_append(srv, c, (const uint8_t *)hdr, (size_t)pos)) {
         conn_close(srv, idx);
         return;
     }
@@ -3103,83 +3763,184 @@ static void send_http_response(
     (void)conn_flush_tx(srv, idx);
 }
 
-static void handle_static_file(
-    ShServer *srv, int32_t idx, const char *path, size_t path_len, bool is_head, bool close_conn)
+static void send_http_response(
+    ShServer *srv, int32_t idx, int status, const char *status_text,
+    const char *content_type, const char *body, size_t body_len, bool close_conn)
 {
-    if (!srv->has_public_root) {
+    send_http_response_ex(srv, idx, status, status_text, content_type, NULL,
+                          body, body_len, false, close_conn);
+}
+
+/* Returns: 1 = satisfiable single byte range, 0 = ignore/no range, -1 = 416 unsatisfiable */
+static int parse_http_range(
+    const char *hdr, size_t hlen, size_t fsize, size_t *out_start, size_t *out_end)
+{
+    if (!hdr || hlen < 7u || strncasecmp(hdr, "bytes=", 6u) != 0) return 0;
+    const char *p = hdr + 6u;
+    const char *end = hdr + hlen;
+    if (memchr(p, ',', (size_t)(end - p)) != NULL) return 0; /* ignore multi-range */
+    const char *dash = (const char *)memchr(p, '-', (size_t)(end - p));
+    if (!dash) return 0;
+    if (fsize == 0u) return -1;
+
+    if (dash == p) {
+        /* Suffix range: bytes=-N */
+        const char *q = dash + 1u;
+        if (q >= end) return -1;
+        size_t suf = 0u;
+        while (q < end) {
+            if (*q < '0' || *q > '9') return 0;
+            if (suf > (SIZE_MAX / 10u)) return -1;
+            suf = suf * 10u + (size_t)(*q - '0');
+            q++;
+        }
+        if (suf == 0u) return -1;
+        *out_start = (suf >= fsize) ? 0u : (fsize - suf);
+        *out_end = fsize - 1u;
+        return 1;
+    }
+
+    size_t st = 0u;
+    for (const char *q = p; q < dash; q++) {
+        if (*q < '0' || *q > '9') return 0;
+        if (st > (SIZE_MAX / 10u)) return -1;
+        st = st * 10u + (size_t)(*q - '0');
+    }
+    if (st >= fsize) return -1;
+
+    size_t en = fsize - 1u;
+    if (dash + 1u < end) {
+        en = 0u;
+        for (const char *q = dash + 1u; q < end; q++) {
+            if (*q < '0' || *q > '9') return 0;
+            if (en > (SIZE_MAX / 10u)) return -1;
+            en = en * 10u + (size_t)(*q - '0');
+        }
+        if (en < st) return -1;
+        if (en >= fsize) en = fsize - 1u;
+    }
+    *out_start = st;
+    *out_end = en;
+    return 1;
+}
+
+static bool serve_file_from_root(
+    ShServer *srv, int32_t idx,
+    const char *root, size_t root_len, const char *rel_path,
+    bool is_head, const char *range_hdr, size_t range_len,
+    bool close_conn, bool *out_not_found)
+{
+    if (out_not_found) *out_not_found = false;
+    if (!root || root_len == 0u || !rel_path) {
+        if (out_not_found) { *out_not_found = true; return false; }
         const char *nf = "{\"error\":\"not found\"}";
-        send_http_response(srv, idx, 404, "Not Found", "application/json", nf, strlen(nf), close_conn);
-        return;
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), close_conn);
+        return false;
     }
 
-    char clean[PATH_MAX];
-    if (!sanitize_url_path(path, path_len, clean, sizeof(clean))) {
-        const char *fb = "{\"error\":\"forbidden\"}";
-        send_http_response(srv, idx, 403, "Forbidden", "application/json", fb, strlen(fb), close_conn);
-        return;
-    }
-
+    while (*rel_path == '/') rel_path++;
     char candidate[PATH_MAX];
-    int cn = snprintf(candidate, sizeof(candidate), "%s%s", srv->public_root, clean);
+    int cn = snprintf(candidate, sizeof(candidate), "%s/%s", root, rel_path);
     if (cn <= 0 || (size_t)cn >= sizeof(candidate)) {
         const char *fb = "{\"error\":\"forbidden\"}";
-        send_http_response(srv, idx, 403, "Forbidden", "application/json", fb, strlen(fb), close_conn);
-        return;
+        send_http_response(srv, idx, 403, "Forbidden", "application/json",
+                           is_head ? NULL : fb, strlen(fb), close_conn);
+        return false;
     }
 
     char resolved[PATH_MAX];
     if (!realpath(candidate, resolved)) {
+        if (out_not_found) { *out_not_found = true; return false; }
         const char *nf = "{\"error\":\"not found\"}";
-        send_http_response(srv, idx, 404, "Not Found", "application/json", nf, strlen(nf), close_conn);
-        return;
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), close_conn);
+        return false;
     }
-    if (strncmp(resolved, srv->public_root, srv->public_root_len) != 0 ||
-        (resolved[srv->public_root_len] != '/' && resolved[srv->public_root_len] != '\0')) {
+    if (strncmp(resolved, root, root_len) != 0 ||
+        (resolved[root_len] != '/' && resolved[root_len] != '\0')) {
         const char *fb = "{\"error\":\"forbidden\"}";
-        send_http_response(srv, idx, 403, "Forbidden", "application/json", fb, strlen(fb), close_conn);
-        return;
+        send_http_response(srv, idx, 403, "Forbidden", "application/json",
+                           is_head ? NULL : fb, strlen(fb), close_conn);
+        return false;
     }
 
     int fd = open(resolved, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
+        if (out_not_found) { *out_not_found = true; return false; }
         const char *nf = "{\"error\":\"not found\"}";
-        send_http_response(srv, idx, 404, "Not Found", "application/json", nf, strlen(nf), close_conn);
-        return;
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), close_conn);
+        return false;
     }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
+        if (out_not_found) { *out_not_found = true; return false; }
         const char *nf = "{\"error\":\"not found\"}";
-        send_http_response(srv, idx, 404, "Not Found", "application/json", nf, strlen(nf), close_conn);
-        return;
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), close_conn);
+        return false;
     }
 
     ShConn *c = &srv->conns[idx];
     const char *mime = mime_for_path(resolved);
     size_t fsize = (size_t)st.st_size;
+    size_t rstart = 0u, rend = (fsize > 0u) ? (fsize - 1u) : 0u;
+    int rstatus = 0;
+    if (range_hdr && range_len > 0u) {
+        rstatus = parse_http_range(range_hdr, range_len, fsize, &rstart, &rend);
+    }
+    if (rstatus < 0) {
+        close(fd);
+        char extra[128];
+        snprintf(extra, sizeof(extra), "Content-Range: bytes */%zu\r\n", fsize);
+        send_http_response_ex(srv, idx, 416, "Range Not Satisfiable", "text/plain",
+                              extra, NULL, 0u, false, close_conn);
+        return true;
+    }
 
-    char hdr[512];
-    int hlen = snprintf(
-        hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: %s\r\n"
-        "Content-Length: %zu\r\n"
-        "X-Content-Type-Options: nosniff\r\n"
-        "Connection: %s\r\n"
-        "\r\n",
-        mime, fsize, close_conn ? "close" : "keep-alive");
+    size_t send_len = (rstatus == 1) ? (rend - rstart + 1u) : fsize;
+    char hdr[768];
+    int hlen = 0;
+    if (rstatus == 1) {
+        hlen = snprintf(
+            hdr, sizeof(hdr),
+            "HTTP/1.1 206 Partial Content\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %zu\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Range: bytes %zu-%zu/%zu\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Referrer-Policy: same-origin\r\n"
+            "Connection: %s\r\n"
+            "\r\n",
+            mime, send_len, rstart, rend, fsize, close_conn ? "close" : "keep-alive");
+    } else {
+        hlen = snprintf(
+            hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %zu\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Referrer-Policy: same-origin\r\n"
+            "Connection: %s\r\n"
+            "\r\n",
+            mime, send_len, close_conn ? "close" : "keep-alive");
+    }
     if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) {
         close(fd);
         conn_close(srv, idx);
-        return;
+        return false;
     }
 
     c->close_after_tx = close_conn;
-    if (!is_head && fsize > 0u) {
+    if (!is_head && send_len > 0u) {
         fd_set_cork(c, true);
         c->static_fd = fd;
-        c->static_offset = 0;
-        c->static_remaining = fsize;
+        c->static_offset = (off_t)rstart;
+        c->static_remaining = send_len;
     } else {
         close(fd);
         srv->stats.static_files_served++;
@@ -3187,9 +3948,420 @@ static void handle_static_file(
 
     if (!tx_ring_append(srv, c, (const uint8_t *)hdr, (size_t)hlen)) {
         conn_close(srv, idx);
-        return;
+        return false;
     }
     (void)conn_flush_tx(srv, idx);
+    return true;
+}
+
+static bool http_check_same_origin(
+    const char *host, size_t host_len,
+    const char *origin, size_t origin_len,
+    const char *sec_fetch_site, size_t sfs_len)
+{
+    if (sec_fetch_site && sfs_len > 0u) {
+        bool ok_sfs =
+            (sfs_len == 11u && strncasecmp(sec_fetch_site, "same-origin", 11u) == 0) ||
+            (sfs_len == 4u  && strncasecmp(sec_fetch_site, "none", 4u) == 0);
+        if (!ok_sfs) return false;
+    }
+    if (origin && origin_len > 0u) {
+        const char *scheme_end = NULL;
+        if (origin_len > 7u && strncasecmp(origin, "http://", 7u) == 0) {
+            scheme_end = origin + 7u;
+        } else if (origin_len > 8u && strncasecmp(origin, "https://", 8u) == 0) {
+            scheme_end = origin + 8u;
+        } else {
+            return false;
+        }
+        const char *oend = origin + origin_len;
+        const char *slash = (const char *)memchr(scheme_end, '/', (size_t)(oend - scheme_end));
+        if (slash) oend = slash;
+        size_t ohost_len = (size_t)(oend - scheme_end);
+        if (!host || host_len == 0u || ohost_len != host_len) return false;
+        if (strncasecmp(scheme_end, host, host_len) != 0) return false;
+    }
+    return true;
+}
+
+static bool rx_buf_ensure(ShServer *srv, ShConn *c, size_t min_free);
+
+static bool parse_u64_ascii(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0u || len > 18u) return false;
+    uint64_t v = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10u + (uint64_t)(s[i] - '0');
+    }
+    *out = v;
+    return true;
+}
+
+static void copy_hdr_val(const char *val, size_t vlen, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0u) return;
+    if (!val || vlen == 0u || vlen >= dst_cap) {
+        dst[0] = '\0';
+        return;
+    }
+    memcpy(dst, val, vlen);
+    dst[vlen] = '\0';
+}
+
+static bool parse_cookie_value(
+    const char *cookie_hdr, size_t cookie_len, const char *name,
+    char *out, size_t out_cap)
+{
+    if (!cookie_hdr || cookie_len == 0u || !name || !out || out_cap == 0u) return false;
+    size_t nlen = strlen(name);
+    size_t i = 0u;
+    while (i < cookie_len) {
+        while (i < cookie_len && (cookie_hdr[i] == ' ' || cookie_hdr[i] == '\t' || cookie_hdr[i] == ';')) i++;
+        size_t s = i;
+        while (i < cookie_len && cookie_hdr[i] != ';') i++;
+        size_t e = i;
+        while (e > s && (cookie_hdr[e - 1u] == ' ' || cookie_hdr[e - 1u] == '\t')) e--;
+        if (e - s > nlen + 1u &&
+            memcmp(cookie_hdr + s, name, nlen) == 0 &&
+            cookie_hdr[s + nlen] == '=') {
+            const char *v = cookie_hdr + s + nlen + 1u;
+            size_t vl = (size_t)((cookie_hdr + e) - v);
+            if (vl > 0u && vl < out_cap) {
+                memcpy(out, v, vl);
+                out[vl] = '\0';
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void srv_handle_cluster_rpc(
+    ShServer *srv, int32_t idx, const uint8_t *body, size_t body_len,
+    int64_t now_ms, bool conn_close_hdr)
+{
+    char method[64] = "";
+    if (!js_get_string(body, body_len, "method", method, sizeof(method)) &&
+        !js_get_string(body, body_len, "op", method, sizeof(method))) {
+        const char *bad = "{\"ok\":false,\"err\":\"missing_method\"}";
+        send_http_response(srv, idx, 400, "Bad Request", "application/json",
+                           bad, strlen(bad), conn_close_hdr);
+        return;
+    }
+
+    if (strcmp(method, "health") == 0) {
+        ShServerStats st;
+        sh_server_get_stats(srv, &st);
+        bool maint = srv->has_online_limit && srv->online_limit.values.maintenance;
+        char resp[512];
+        int n = snprintf(
+            resp, sizeof(resp),
+            "{\"ok\":true,\"role\":\"%s\",\"nodeId\":\"%s\",\"online\":%u,"
+            "\"rooms\":%u,\"activeMatches\":%u,\"maintenance\":%s}",
+            srv_role_str(srv->cfg.role), srv->node_id,
+            st.online, st.rooms, st.active_matches, maint ? "true" : "false");
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              resp, (size_t)n, false, conn_close_hdr);
+        return;
+    }
+
+    if (strcmp(method, "match.status") == 0) {
+        ShServerStats st;
+        sh_server_get_stats(srv, &st);
+        char resp[256];
+        int n = snprintf(
+            resp, sizeof(resp),
+            "{\"ok\":true,\"activeMatches\":%u,\"rooms\":%u,\"preparedMatches\":%llu}",
+            st.active_matches, st.rooms, (unsigned long long)srv->prepared_matches);
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              resp, (size_t)n, false, conn_close_hdr);
+        return;
+    }
+
+    if (strcmp(method, "ticket.issue") == 0) {
+        ShTicketClaims claims;
+        memset(&claims, 0, sizeof(claims));
+        if (!js_get_string(body, body_len, "sessionId", claims.session_id, sizeof(claims.session_id)) ||
+            claims.session_id[0] == '\0') {
+            snprintf(claims.session_id, sizeof(claims.session_id), "sess-%llu",
+                     (unsigned long long)(++srv->auto_pid_seq));
+        }
+        if (!js_get_string(body, body_len, "roomCode", claims.room_code, sizeof(claims.room_code)) ||
+            claims.room_code[0] == '\0') {
+            snprintf(claims.room_code, sizeof(claims.room_code), "AAAA");
+        }
+        if (!js_get_string(body, body_len, "assignmentId", claims.assignment_id, sizeof(claims.assignment_id)) ||
+            claims.assignment_id[0] == '\0') {
+            snprintf(claims.assignment_id, sizeof(claims.assignment_id), "asgn-%llu",
+                     (unsigned long long)(++srv->auto_pid_seq));
+        }
+        if (!js_get_string(body, body_len, "nodeId", claims.node_id, sizeof(claims.node_id)) ||
+            claims.node_id[0] == '\0') {
+            snprintf(claims.node_id, sizeof(claims.node_id), "%s", srv->node_id);
+        }
+        if (!js_get_string(body, body_len, "role", claims.role, sizeof(claims.role)) ||
+            claims.role[0] == '\0') {
+            snprintf(claims.role, sizeof(claims.role), "player");
+        }
+        if (!js_get_string(body, body_len, "build", claims.build, sizeof(claims.build)) ||
+            claims.build[0] == '\0') {
+            snprintf(claims.build, sizeof(claims.build), "stronghold-c1");
+        }
+        int64_t proto = 1;
+        if (js_get_i64(body, body_len, "protocol", &proto) && proto > 0) {
+            claims.protocol = proto;
+        } else {
+            claims.protocol = 1;
+        }
+
+        char ticket[SH_TICKET_MAX_BYTES + 1u];
+        size_t tlen = sh_ticket_sign(&srv->ticket_auth, &claims, now_ms, NULL, ticket, sizeof(ticket));
+        if (tlen == 0u) {
+            const char *bad = "{\"ok\":false,\"err\":\"invalid_ticket_claims\"}";
+            send_http_response(srv, idx, 400, "Bad Request", "application/json",
+                               bad, strlen(bad), conn_close_hdr);
+            return;
+        }
+        char resp[SH_TICKET_MAX_BYTES + 128u];
+        int n = snprintf(resp, sizeof(resp), "{\"ok\":true,\"ticket\":\"%s\"}", ticket);
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              resp, (size_t)n, false, conn_close_hdr);
+        return;
+    }
+
+    const char *unk = "{\"ok\":false,\"err\":\"unknown_method\"}";
+    send_http_response(srv, idx, 400, "Bad Request", "application/json",
+                       unk, strlen(unk), conn_close_hdr);
+}
+
+static void srv_handle_cluster_prepare(
+    ShServer *srv, int32_t idx, const uint8_t *body, size_t body_len,
+    int64_t now_ms, bool conn_close_hdr)
+{
+    uint32_t match_id = 0u;
+    int64_t mid_v = 0;
+    if (js_get_i64(body, body_len, "matchId", &mid_v) && mid_v > 0 && mid_v <= UINT32_MAX) {
+        match_id = (uint32_t)mid_v;
+        if (match_id > srv->next_match_id) srv->next_match_id = match_id;
+    } else {
+        match_id = ++srv->next_match_id;
+    }
+
+    char sess_id[SH_PLAYER_ID_MAX];
+    if (!js_get_string(body, body_len, "sessionId", sess_id, sizeof(sess_id)) || sess_id[0] == '\0') {
+        snprintf(sess_id, sizeof(sess_id), "p%u", match_id);
+    }
+    char pname[SH_PLAYER_NAME_MAX];
+    if (!js_get_string(body, body_len, "playerName", pname, sizeof(pname)) || pname[0] == '\0') {
+        snprintf(pname, sizeof(pname), "%s", sess_id);
+    }
+
+    ShLobbyErr lerr = SH_LOBBY_OK;
+    int32_t sidx = sh_lobby_register_session(srv->lobby, sess_id, pname, 0u, false, now_ms, &lerr);
+    if (sidx < 0 || !session_map_ensure(srv, sidx)) {
+        const char *err_b = "{\"ok\":false,\"err\":\"session_alloc_failed\"}";
+        send_http_response(srv, idx, 500, "Internal Server Error", "application/json",
+                           err_b, strlen(err_b), conn_close_hdr);
+        return;
+    }
+
+    ShLobbyRoomCreateOpts ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.mode = SH_ROOM_SOLO;
+    ropts.difficulty = SH_DIFF_NORMAL;
+    ropts.source = SH_SRC_PRIVATE;
+    ropts.capacity = 1u;
+    ropts.enemy_hp_mul_x100 = 100u;
+    ropts.enemy_atk_mul_x100 = 100u;
+
+    char mode_s[16] = "";
+    if (js_get_string(body, body_len, "mode", mode_s, sizeof(mode_s))) {
+        if (strcasecmp(mode_s, "coop") == 0) {
+            ropts.mode = SH_ROOM_COOP;
+            ropts.capacity = SH_LOBBY_DEFAULT_CAPACITY;
+        }
+    }
+    char diff_s[16] = "";
+    if (js_get_string(body, body_len, "difficulty", diff_s, sizeof(diff_s))) {
+        uint8_t d = SH_DIFF_NORMAL;
+        if (parse_difficulty_str(diff_s, &d)) ropts.difficulty = d;
+    }
+    char fixed_code[8] = "";
+    if (js_get_string(body, body_len, "roomCode", fixed_code, sizeof(fixed_code)) &&
+        strlen(fixed_code) == 4u) {
+        for (int k = 0; k < 4; k++) fixed_code[k] = (char)toupper((unsigned char)fixed_code[k]);
+        if (sh_room_code_valid(fixed_code)) ropts.fixed_code = fixed_code;
+    }
+    int64_t bots = 0;
+    if (js_get_i64(body, body_len, "bots", &bots) && bots > 0 && bots < SH_LOBBY_MAX_SEATS) {
+        ropts.mode = SH_ROOM_COOP;
+        if (ropts.capacity < (uint8_t)(1 + bots)) ropts.capacity = (uint8_t)(1 + bots);
+    }
+
+    int32_t room_idx = sh_lobby_create_room(srv->lobby, sidx, &ropts, now_ms, &lerr);
+    if (room_idx < 0 || !room_match_ensure(srv, room_idx)) {
+        sh_lobby_unregister_session(srv->lobby, sidx, now_ms);
+        const char *err_b = "{\"ok\":false,\"err\":\"room_alloc_failed\"}";
+        send_http_response(srv, idx, 500, "Internal Server Error", "application/json",
+                           err_b, strlen(err_b), conn_close_hdr);
+        return;
+    }
+    for (int64_t b = 0; b < bots; b++) {
+        char bname[32];
+        snprintf(bname, sizeof(bname), "Bot%lld", (long long)(b + 1));
+        int8_t bseat = -1;
+        (void)sh_lobby_add_bot(srv->lobby, sidx, bname, NULL, &bseat);
+    }
+
+    const ShRoom *r = sh_lobby_get_room(srv->lobby, room_idx);
+    if (!r || sh_lobby_start_match(srv->lobby, room_idx, now_ms) != SH_LOBBY_OK) {
+        sh_lobby_unregister_session(srv->lobby, sidx, now_ms);
+        const char *err_b = "{\"ok\":false,\"err\":\"match_start_failed\"}";
+        send_http_response(srv, idx, 500, "Internal Server Error", "application/json",
+                           err_b, strlen(err_b), conn_close_hdr);
+        return;
+    }
+
+    uint32_t player_ids[SH_MAX_PLAYER_CAPACITY];
+    uint8_t is_bot_flags[SH_MAX_PLAYER_CAPACITY];
+    int32_t seat_sessions[SH_MAX_PLAYER_CAPACITY];
+    int32_t num_players = 0;
+    for (uint8_t i = 0; i < r->capacity && num_players < SH_MAX_PLAYER_CAPACITY; i++) {
+        const ShSeat *st = &r->seats[i];
+        if (!st->occupied || st->left) continue;
+        if (st->is_bot) {
+            is_bot_flags[num_players] = 1u;
+            seat_sessions[num_players] = -1;
+            player_ids[num_players] = 100000u + (uint32_t)num_players + 1u;
+        } else {
+            is_bot_flags[num_players] = 0u;
+            seat_sessions[num_players] = st->session_idx;
+            const ShSession *ms = sh_lobby_get_session(srv->lobby, st->session_idx);
+            player_ids[num_players] = (ms && ms->session_id > 0u)
+                                          ? ms->session_id
+                                          : (uint32_t)(num_players + 1);
+        }
+        num_players++;
+    }
+
+    ShLiveMatchConfig lcfg;
+    sh_live_match_config_default(&lcfg);
+    lcfg.match_id = match_id;
+    uint32_t seed = (uint32_t)((uint64_t)now_ms ^ ((uint64_t)match_id * UINT64_C(2654435761)));
+    lcfg.seed = seed ? seed : 1u;
+    lcfg.num_players = num_players;
+    lcfg.player_ids = player_ids;
+    lcfg.is_bot_flags = is_bot_flags;
+    lcfg.catalog = &srv->catalog;
+    lcfg.init_item_pool = srv->has_item_pool ? &srv->init_item_pool : NULL;
+    lcfg.gd = srv->gd;
+    lcfg.chess_def_ids = srv->has_chess_def_ids ? srv->chess_def_ids : NULL;
+    if (srv->ds && srv->active_stage_count > 0) {
+        int32_t st_idx = srv->active_stage_idxs[match_id % (uint32_t)srv->active_stage_count];
+        lcfg.shared_grid = &srv->ds->stages[st_idx].grid;
+        lcfg.stage_id = srv->ds->stages[st_idx].id;
+    } else {
+        lcfg.shared_grid = srv->default_grid;
+    }
+    lcfg.shared_wave = (srv->round_wave_count > 0) ? srv->round_waves[0] : NULL;
+    lcfg.boss_wave = srv->boss_wave;
+    lcfg.round_waves = (srv->round_wave_count > 0)
+                           ? (const ShWaveTemplate *const *)srv->round_waves
+                           : NULL;
+    lcfg.round_wave_count = srv->round_wave_count;
+    lcfg.battle_pool = srv->battle_pool;
+    lcfg.state_delta = srv->delta;
+    lcfg.start_ms = now_ms;
+    lcfg.difficulty = diff_to_str(r->difficulty);
+    if (srv->ds) {
+        if (srv->has_item_pool)         lcfg.item_id_strs = srv->item_id_ptrs;
+        if (srv->catalog.num_bonds > 0) lcfg.bond_id_strs = srv->bond_id_ptrs;
+        if (srv->ds->band_count > 0) {
+            lcfg.num_bands = srv->ds->band_count;
+            lcfg.band_id_strs = srv->band_id_ptrs;
+        }
+    }
+    int64_t opt_v = 0;
+    if (js_get_i64(body, body_len, "maxRounds", &opt_v) && opt_v >= 1 && opt_v <= 20) {
+        lcfg.max_rounds = (int32_t)opt_v;
+        lcfg.boss_round = (int32_t)opt_v;
+    }
+    if (js_get_i64(body, body_len, "bossRound", &opt_v) && opt_v >= 0 && opt_v <= lcfg.max_rounds) {
+        lcfg.boss_round = (int32_t)opt_v;
+    }
+    if (js_get_i64(body, body_len, "resultMs", &opt_v) && opt_v >= 50 && opt_v <= 60000) {
+        lcfg.result_ms = opt_v;
+    }
+
+    ShLiveMatch *lm = sh_live_match_create(&lcfg);
+    if (!lm) {
+        (void)sh_lobby_end_match(srv->lobby, room_idx, now_ms);
+        sh_lobby_unregister_session(srv->lobby, sidx, now_ms);
+        const char *err_b = "{\"ok\":false,\"err\":\"live_match_init_failed\"}";
+        send_http_response(srv, idx, 500, "Internal Server Error", "application/json",
+                           err_b, strlen(err_b), conn_close_hdr);
+        return;
+    }
+
+    ShRoomMatch *rm = &srv->room_matches[room_idx];
+    memset(rm, 0, sizeof(*rm));
+    rm->lm = lm;
+    rm->seat_count = num_players;
+    rm->room_idx = room_idx;
+    rm->prepared = true;
+    rm->cluster_bound = false;
+    rm->last_cp_phase = SH_PHASE_ENDED;
+    rm->last_cp_round = -1;
+    for (int32_t ms = 0; ms < num_players; ms++) {
+        rm->seat_sessions[ms] = seat_sessions[ms];
+        if (seat_sessions[ms] >= 0) {
+            const ShSession *ps = sh_lobby_get_session(srv->lobby, seat_sessions[ms]);
+            if (ps) sh_live_match_set_player_identity(lm, ms, ps->player_id, ps->name);
+        }
+    }
+
+    char room_code_str[5];
+    sh_room_code_unpack(r->code_key, room_code_str);
+    snprintf(rm->ticket_claims.session_id, sizeof(rm->ticket_claims.session_id), "%s", sess_id);
+    snprintf(rm->ticket_claims.room_code, sizeof(rm->ticket_claims.room_code), "%s", room_code_str);
+    if (!js_get_string(body, body_len, "assignmentId", rm->ticket_claims.assignment_id,
+                       sizeof(rm->ticket_claims.assignment_id)) ||
+        rm->ticket_claims.assignment_id[0] == '\0') {
+        snprintf(rm->ticket_claims.assignment_id, sizeof(rm->ticket_claims.assignment_id),
+                 "asgn-%u", match_id);
+    }
+    snprintf(rm->ticket_claims.node_id, sizeof(rm->ticket_claims.node_id), "%s", srv->node_id);
+    snprintf(rm->ticket_claims.role, sizeof(rm->ticket_claims.role), "player");
+    snprintf(rm->ticket_claims.build, sizeof(rm->ticket_claims.build), "stronghold-c1");
+    rm->ticket_claims.protocol = 1;
+
+    char ticket[SH_TICKET_MAX_BYTES + 1u];
+    size_t tlen = sh_ticket_sign(
+        &srv->ticket_auth, &rm->ticket_claims, now_ms, NULL, ticket, sizeof(ticket));
+    if (tlen == 0u) {
+        room_match_dispose(srv, room_idx);
+        (void)sh_lobby_end_match(srv->lobby, room_idx, now_ms);
+        sh_lobby_unregister_session(srv->lobby, sidx, now_ms);
+        const char *err_b = "{\"ok\":false,\"err\":\"ticket_sign_failed\"}";
+        send_http_response(srv, idx, 500, "Internal Server Error", "application/json",
+                           err_b, strlen(err_b), conn_close_hdr);
+        return;
+    }
+
+    srv->active_matches++;
+    srv->prepared_matches++;
+
+    char resp[SH_TICKET_MAX_BYTES + 256u];
+    int n = snprintf(
+        resp, sizeof(resp),
+        "{\"ok\":true,\"roomIdx\":%d,\"roomCode\":\"%s\",\"matchId\":%u,"
+        "\"assignmentId\":\"%s\",\"ticket\":\"%s\"}",
+        room_idx, room_code_str, match_id, rm->ticket_claims.assignment_id, ticket);
+    send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                          "Cache-Control: no-store\r\n",
+                          resp, (size_t)n, false, conn_close_hdr);
 }
 
 static void conn_process_http(ShServer *srv, int32_t idx) {
@@ -3243,9 +4415,17 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
     const char *ver = sp2 + 1;
     size_t ver_len = (size_t)(rl_end - ver);
 
+    /* Reject oversized URLs (> 4096 bytes) with 414 URI Too Long */
+    if (target_len > 4096u) {
+        const char *msg = "URI Too Long\n";
+        send_http_response(srv, idx, 414, "URI Too Long", "text/plain", msg, strlen(msg), true);
+        return;
+    }
+
     bool is_get  = (method_len == 3u && memcmp(method, "GET", 3u) == 0);
     bool is_head = (method_len == 4u && memcmp(method, "HEAD", 4u) == 0);
-    if (!is_get && !is_head) {
+    bool is_post = (method_len == 4u && memcmp(method, "POST", 4u) == 0);
+    if (!is_get && !is_head && !is_post) {
         send_http_response(srv, idx, 405, "Method Not Allowed", "text/plain",
                            "Method Not Allowed", 18u, true);
         return;
@@ -3266,6 +4446,40 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
     size_t ws_ver_len = 0u;
     const char *ws_proto = NULL;
     size_t ws_proto_len = 0u;
+    char ws_ext_buf[512];
+    size_t ws_ext_len = 0u;
+    ws_ext_buf[0] = '\0';
+    const char *host_hdr = NULL;
+    size_t host_len = 0u;
+    const char *origin_hdr = NULL;
+    size_t origin_len = 0u;
+    const char *sfs_hdr = NULL;
+    size_t sfs_len = 0u;
+    const char *range_hdr = NULL;
+    size_t range_len = 0u;
+    const char *cookie_hdr = NULL;
+    size_t cookie_len = 0u;
+    const char *rpc_scope_hdr = NULL;
+    size_t rpc_scope_len = 0u;
+    const char *rpc_ts_hdr = NULL;
+    size_t rpc_ts_len = 0u;
+    const char *rpc_nonce_hdr = NULL;
+    size_t rpc_nonce_len = 0u;
+    const char *rpc_sig_hdr = NULL;
+    size_t rpc_sig_len = 0u;
+    const char *link_scope_hdr = NULL;
+    size_t link_scope_len = 0u;
+    const char *link_ts_hdr = NULL;
+    size_t link_ts_len = 0u;
+    const char *link_nonce_hdr = NULL;
+    size_t link_nonce_len = 0u;
+    const char *link_sig_hdr = NULL;
+    size_t link_sig_len = 0u;
+    const char *link_proof_hdr = NULL;
+    size_t link_proof_len = 0u;
+    bool has_content_len = false;
+    uint64_t content_len = 0u;
+    bool bad_content_len = false;
 
     const char *line = rl_end + 2;
     const char *hdr_end = (const char *)end - 2;
@@ -3295,18 +4509,116 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
             } else if (klen == 22u && strncasecmp(line, "Sec-WebSocket-Protocol", 22u) == 0) {
                 ws_proto = val;
                 ws_proto_len = vlen;
+            } else if (klen == 24u && strncasecmp(line, "Sec-WebSocket-Extensions", 24u) == 0) {
+                if (vlen > 0u && ws_ext_len + vlen + 3u < sizeof(ws_ext_buf)) {
+                    if (ws_ext_len > 0u) {
+                        ws_ext_buf[ws_ext_len++] = ',';
+                        ws_ext_buf[ws_ext_len++] = ' ';
+                    }
+                    memcpy(ws_ext_buf + ws_ext_len, val, vlen);
+                    ws_ext_len += vlen;
+                    ws_ext_buf[ws_ext_len] = '\0';
+                }
+            } else if (klen == 4u && strncasecmp(line, "Host", 4u) == 0) {
+                host_hdr = val;
+                host_len = vlen;
+            } else if (klen == 6u && strncasecmp(line, "Origin", 6u) == 0) {
+                origin_hdr = val;
+                origin_len = vlen;
+            } else if (klen == 14u && strncasecmp(line, "Sec-Fetch-Site", 14u) == 0) {
+                sfs_hdr = val;
+                sfs_len = vlen;
+            } else if (klen == 5u && strncasecmp(line, "Range", 5u) == 0) {
+                range_hdr = val;
+                range_len = vlen;
+            } else if (klen == 6u && strncasecmp(line, "Cookie", 6u) == 0) {
+                cookie_hdr = val;
+                cookie_len = vlen;
+            } else if (klen == 14u && strncasecmp(line, "Content-Length", 14u) == 0) {
+                if (!parse_u64_ascii(val, vlen, &content_len)) {
+                    bad_content_len = true;
+                }
+                has_content_len = true;
+            } else if (klen == 23u && strncasecmp(line, "X-Ark-Cluster-Rpc-Scope", 23u) == 0) {
+                rpc_scope_hdr = val;
+                rpc_scope_len = vlen;
+            } else if ((klen == 20u && strncasecmp(line, "X-Ark-Cluster-Rpc-Ts", 20u) == 0) ||
+                       (klen == 22u && strncasecmp(line, "X-Ark-Cluster-Rpc-Time", 22u) == 0)) {
+                rpc_ts_hdr = val;
+                rpc_ts_len = vlen;
+            } else if (klen == 23u && strncasecmp(line, "X-Ark-Cluster-Rpc-Nonce", 23u) == 0) {
+                rpc_nonce_hdr = val;
+                rpc_nonce_len = vlen;
+            } else if ((klen == 21u && strncasecmp(line, "X-Ark-Cluster-Rpc-Sig", 21u) == 0) ||
+                       (klen == 27u && strncasecmp(line, "X-Ark-Cluster-Rpc-Signature", 27u) == 0)) {
+                rpc_sig_hdr = val;
+                rpc_sig_len = vlen;
+            } else if (klen == 24u && strncasecmp(line, "X-Ark-Cluster-Link-Scope", 24u) == 0) {
+                link_scope_hdr = val;
+                link_scope_len = vlen;
+            } else if ((klen == 21u && strncasecmp(line, "X-Ark-Cluster-Link-Ts", 21u) == 0) ||
+                       (klen == 23u && strncasecmp(line, "X-Ark-Cluster-Link-Time", 23u) == 0)) {
+                link_ts_hdr = val;
+                link_ts_len = vlen;
+            } else if (klen == 24u && strncasecmp(line, "X-Ark-Cluster-Link-Nonce", 24u) == 0) {
+                link_nonce_hdr = val;
+                link_nonce_len = vlen;
+            } else if ((klen == 22u && strncasecmp(line, "X-Ark-Cluster-Link-Sig", 22u) == 0) ||
+                       (klen == 28u && strncasecmp(line, "X-Ark-Cluster-Link-Signature", 28u) == 0)) {
+                link_sig_hdr = val;
+                link_sig_len = vlen;
+            } else if (klen == 24u && strncasecmp(line, "X-Ark-Cluster-Link-Proof", 24u) == 0) {
+                link_proof_hdr = val;
+                link_proof_len = vlen;
             }
         }
         line = next + 2;
     }
 
-    srv->stats.http_requests++;
+    /* Decode & validate URL path (rejecting traversal '..' with 403) */
+    char clean_path[PATH_MAX];
+    if (!sanitize_url_path(target, path_len, clean_path, sizeof(clean_path))) {
+        size_t rem = c->rx_len - hdr_total;
+        if (rem > 0u) memmove(c->rx_buf, c->rx_buf + hdr_total, rem);
+        c->rx_len = rem;
+        const char *fb = "{\"error\":\"forbidden\"}";
+        send_http_response(srv, idx, 403, "Forbidden", "application/json",
+                           is_head ? NULL : fb, strlen(fb), true);
+        return;
+    }
+    size_t clean_len = strlen(clean_path);
 
-    /* ---- WebSocket upgrade: /ws or /_cluster/link ---- */
-    bool is_ws_path = (path_len == 3u && memcmp(target, "/ws", 3u) == 0);
-    bool is_cluster_path = (path_len == 14u && memcmp(target, "/_cluster/link", 14u) == 0);
+    /* Reject /studio unconditionally with 404 */
+    if ((clean_len == 7u && memcmp(clean_path, "/studio", 7u) == 0) ||
+        (clean_len > 7u && memcmp(clean_path, "/studio/", 8u) == 0)) {
+        size_t rem = c->rx_len - hdr_total;
+        if (rem > 0u) memmove(c->rx_buf, c->rx_buf + hdr_total, rem);
+        c->rx_len = rem;
+        const char *nf = "{\"error\":\"not found\"}";
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+        return;
+    }
 
-    if (is_ws_path || is_cluster_path) {
+    /* ---- 1. WebSocket upgrade: /ws, /_cluster/game, or /_cluster/link ---- */
+    bool is_ws_path = (clean_len == 3u && memcmp(clean_path, "/ws", 3u) == 0);
+    bool is_cluster_game = (clean_len == 14u && memcmp(clean_path, "/_cluster/game", 14u) == 0);
+    bool is_cluster_path = (clean_len == 14u && memcmp(clean_path, "/_cluster/link", 14u) == 0);
+
+    if ((is_ws_path && srv->cfg.role == SH_ROLE_GAME_NODE) ||
+        (is_cluster_game && srv->cfg.role != SH_ROLE_GAME_NODE && srv->cfg.role != SH_ROLE_STANDALONE) ||
+        (is_cluster_path && srv->cfg.role != SH_ROLE_COORDINATOR && srv->cfg.role != SH_ROLE_STANDALONE)) {
+        size_t rem = c->rx_len - hdr_total;
+        if (rem > 0u) memmove(c->rx_buf, c->rx_buf + hdr_total, rem);
+        c->rx_len = rem;
+        const char *nf = "{\"error\":\"not found\"}";
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+        return;
+    }
+
+    if (is_ws_path || is_cluster_game || is_cluster_path) {
+        srv->stats.http_requests++;
         bool ver_ok = (ws_ver && ws_ver_len == 2u && memcmp(ws_ver, "13", 2u) == 0);
         char accept_key[29];
         if (!is_get || !has_upgrade_ws || !has_conn_upgrade || !ver_ok ||
@@ -3316,37 +4628,127 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
             return;
         }
 
+        int64_t now_ms = srv_now_ms();
+        char link_resp_proof[65];
+        link_resp_proof[0] = '\0';
+
+        if (is_cluster_path) {
+            if (!srv->has_cluster_auth) {
+                const char *fb = "{\"error\":\"cluster secret not configured\"}";
+                send_http_response(srv, idx, 403, "Forbidden", "application/json", fb, strlen(fb), true);
+                return;
+            }
+            bool link_ok = false;
+            if (link_sig_hdr && link_sig_len > 0u) {
+                ShRpcHeaders lhdrs;
+                memset(&lhdrs, 0, sizeof(lhdrs));
+                if (link_scope_hdr && link_scope_len > 0u) {
+                    copy_hdr_val(link_scope_hdr, link_scope_len, lhdrs.scope, sizeof(lhdrs.scope));
+                } else {
+                    snprintf(lhdrs.scope, sizeof(lhdrs.scope), "%s", srv->link_auth.scope);
+                }
+                copy_hdr_val(link_ts_hdr, link_ts_len, lhdrs.time_str, sizeof(lhdrs.time_str));
+                copy_hdr_val(link_nonce_hdr, link_nonce_len, lhdrs.nonce, sizeof(lhdrs.nonce));
+                copy_hdr_val(link_sig_hdr, link_sig_len, lhdrs.signature, sizeof(lhdrs.signature));
+                char accepted_nonce[33];
+                if (sh_link_verify(&srv->link_auth, &lhdrs, now_ms, accepted_nonce)) {
+                    (void)sh_link_proof(&srv->link_auth, accepted_nonce, link_resp_proof);
+                    link_ok = true;
+                }
+            } else if (link_proof_hdr && link_proof_len > 0u && link_nonce_hdr && link_nonce_len > 0u) {
+                char nonce_s[33], proof_s[65];
+                copy_hdr_val(link_nonce_hdr, link_nonce_len, nonce_s, sizeof(nonce_s));
+                copy_hdr_val(link_proof_hdr, link_proof_len, proof_s, sizeof(proof_s));
+                if (sh_link_verify_proof(&srv->link_auth, nonce_s, proof_s)) {
+                    uint8_t nbytes[16];
+                    size_t ndec = 0u;
+                    if (sh_hex_decode_lower(nonce_s, strlen(nonce_s), nbytes, sizeof(nbytes), &ndec) &&
+                        ndec == 16u &&
+                        sh_nonce_cache_check_and_insert(
+                            &srv->link_auth.nonces, nbytes, now_ms, now_ms + srv->link_auth.max_age_ms)) {
+                        memcpy(link_resp_proof, proof_s, sizeof(link_resp_proof));
+                        link_ok = true;
+                    }
+                }
+            }
+            if (!link_ok) {
+                const char *unauth = "{\"error\":\"unauthorized\"}";
+                send_http_response(srv, idx, 401, "Unauthorized", "application/json",
+                                   unauth, strlen(unauth), true);
+                return;
+            }
+        }
+
+        /* Extract optional signed identity cookie on /ws for match receipts */
+        bool has_id_sub = false;
+        char id_sub[23];
+        id_sub[0] = '\0';
+        if (is_ws_path && cookie_hdr && cookie_len > 0u) {
+            char ctok[SH_IDENTITY_MAX_LEN + 1u];
+            if (parse_cookie_value(cookie_hdr, cookie_len, "sp_id", ctok, sizeof(ctok)) ||
+                parse_cookie_value(cookie_hdr, cookie_len, "sh_id", ctok, sizeof(ctok))) {
+                ShIdentity vid;
+                if (sh_identity_verify(&srv->id_ring, ctok, strlen(ctok), now_ms, &vid)) {
+                    memcpy(id_sub, vid.sub, 23u);
+                    has_id_sub = true;
+                }
+            }
+        }
+
         bool use_lanes = false;
         char sel_proto[SH_SERVER_SUBPROTO_MAX];
         bool has_sel_proto = negotiate_ws_subprotocol(
             ws_proto, ws_proto_len, sel_proto, sizeof(sel_proto), &use_lanes);
 
-        char resp[512];
-        int rlen = 0;
-        if (has_sel_proto) {
-            rlen = snprintf(
-                resp, sizeof(resp),
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                "Sec-WebSocket-Accept: %s\r\n"
-                "Sec-WebSocket-Protocol: %s\r\n"
-                "\r\n",
-                accept_key, sel_proto);
-        } else {
-            rlen = snprintf(
-                resp, sizeof(resp),
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                "Sec-WebSocket-Accept: %s\r\n"
-                "\r\n",
-                accept_key);
+        bool deflate_ok = false;
+        ShWsDeflateOffer deflate_offer;
+        memset(&deflate_offer, 0, sizeof(deflate_offer));
+        char ext_resp[256];
+        ext_resp[0] = '\0';
+        if ((is_ws_path || is_cluster_game) && srv->cfg.ws_compression && ws_ext_len > 0u) {
+            if (sh_ws_deflate_negotiate(ws_ext_buf, true, &deflate_offer, ext_resp, sizeof(ext_resp))) {
+                if (srv_get_deflate_ctx(srv, deflate_offer.server_max_window_bits) != NULL) {
+                    deflate_ok = true;
+                }
+            }
         }
+
+        char resp[1024];
+        int rlen = snprintf(
+            resp, sizeof(resp),
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: %s\r\n",
+            accept_key);
         if (rlen <= 0 || (size_t)rlen >= sizeof(resp)) {
             conn_close(srv, idx);
             return;
         }
+        if (link_resp_proof[0] != '\0') {
+            int n = snprintf(resp + rlen, sizeof(resp) - (size_t)rlen,
+                             "X-Ark-Cluster-Link-Proof: %s\r\n", link_resp_proof);
+            if (n <= 0 || (size_t)(rlen + n) >= sizeof(resp)) { conn_close(srv, idx); return; }
+            rlen += n;
+        }
+        if (has_sel_proto) {
+            int n = snprintf(resp + rlen, sizeof(resp) - (size_t)rlen,
+                             "Sec-WebSocket-Protocol: %s\r\n", sel_proto);
+            if (n <= 0 || (size_t)(rlen + n) >= sizeof(resp)) { conn_close(srv, idx); return; }
+            rlen += n;
+        }
+        if (deflate_ok) {
+            int n = snprintf(resp + rlen, sizeof(resp) - (size_t)rlen,
+                             "Sec-WebSocket-Extensions: %s\r\n", ext_resp);
+            if (n <= 0 || (size_t)(rlen + n) >= sizeof(resp)) { conn_close(srv, idx); return; }
+            rlen += n;
+        }
+        if ((size_t)rlen + 2u >= sizeof(resp)) {
+            conn_close(srv, idx);
+            return;
+        }
+        resp[rlen++] = '\r';
+        resp[rlen++] = '\n';
 
         /* Consume HTTP header bytes, preserving any pipelined WS bytes */
         size_t rem = c->rx_len - hdr_total;
@@ -3354,16 +4756,20 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         c->rx_len = rem;
 
         c->state = is_cluster_path ? SH_CONN_CLUSTER : SH_CONN_WS;
+        c->is_cluster_game = is_cluster_game;
+        c->has_identity = has_id_sub;
+        if (has_id_sub) memcpy(c->identity_sub, id_sub, 23u);
         c->alive = true;
         c->close_after_tx = false;
+        c->deflate_enabled = deflate_ok;
+        c->deflate_srv_wb = deflate_ok ? deflate_offer.server_max_window_bits : SH_DEFLATE_MAX_WINDOW_BITS;
         if (has_sel_proto) {
             snprintf(c->subprotocol, sizeof(c->subprotocol), "%s", sel_proto);
         }
-        int64_t now_ms = srv_now_ms();
         sh_ratelimit_init(&c->rl, (uint64_t)now_ms,
                           srv->cfg.has_rate_limit_cfg ? &srv->cfg.rate_limit_cfg : NULL);
 
-        if (is_ws_path && use_lanes) {
+        if ((is_ws_path || is_cluster_game) && use_lanes) {
             c->use_lanes = true;
             sh_lane_bundle_init(&c->lanes);
             (void)sh_lane_add(&c->lanes, 0, (uint64_t)now_ms);
@@ -3383,36 +4789,270 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         return;
     }
 
-    /* Consume HTTP header bytes for non-upgrade requests */
-    char saved_path[PATH_MAX];
-    size_t copy_plen = path_len < (sizeof(saved_path) - 1u) ? path_len : (sizeof(saved_path) - 1u);
-    memcpy(saved_path, target, copy_plen);
-    saved_path[copy_plen] = '\0';
+    /* ---- 2. POST Routes: /_cluster/rpc, /_cluster/rpc/prepare, /api/identity ---- */
+    if (is_post) {
+        bool is_rpc = (clean_len == 13u && memcmp(clean_path, "/_cluster/rpc", 13u) == 0);
+        bool is_rpc_prepare = (clean_len == 21u && memcmp(clean_path, "/_cluster/rpc/prepare", 21u) == 0);
+        bool is_identity = (clean_len == 13u && memcmp(clean_path, "/api/identity", 13u) == 0);
 
+        if (is_rpc || is_rpc_prepare) {
+            bool role_ok = is_rpc
+                               ? (srv->cfg.role == SH_ROLE_COORDINATOR ||
+                                  srv->cfg.role == SH_ROLE_GAME_NODE ||
+                                  srv->cfg.role == SH_ROLE_STANDALONE)
+                               : (srv->cfg.role == SH_ROLE_GAME_NODE ||
+                                  srv->cfg.role == SH_ROLE_STANDALONE);
+            if (!role_ok) {
+                size_t rem = c->rx_len - hdr_total;
+                if (rem > 0u) memmove(c->rx_buf, c->rx_buf + hdr_total, rem);
+                c->rx_len = rem;
+                const char *nf = "{\"error\":\"not found\"}";
+                send_http_response(srv, idx, 404, "Not Found", "application/json", nf, strlen(nf), true);
+                return;
+            }
+            if (!srv->has_cluster_auth) {
+                size_t rem = c->rx_len - hdr_total;
+                if (rem > 0u) memmove(c->rx_buf, c->rx_buf + hdr_total, rem);
+                c->rx_len = rem;
+                const char *fb = "{\"ok\":false,\"err\":\"cluster_secret_not_configured\"}";
+                send_http_response(srv, idx, 403, "Forbidden", "application/json", fb, strlen(fb), true);
+                return;
+            }
+            if (bad_content_len) {
+                send_http_response(srv, idx, 400, "Bad Request", "text/plain", "Bad Content-Length", 18u, true);
+                return;
+            }
+            size_t max_body = is_rpc_prepare ? SH_RPC_PREPARE_MAX_BYTES : SH_RPC_MAX_BYTES;
+            if (content_len > max_body) {
+                send_http_response(srv, idx, 413, "Payload Too Large", "text/plain", "Payload Too Large", 17u, true);
+                return;
+            }
+            size_t need_total = hdr_total + (size_t)content_len;
+            if (c->rx_len < need_total) {
+                c->http_max_rx = need_total + 64u;
+                if (!rx_buf_ensure(srv, c, need_total - c->rx_len)) {
+                    send_http_response(srv, idx, 500, "Internal Server Error", "text/plain", "OOM", 3u, true);
+                }
+                return;
+            }
+
+            srv->stats.http_requests++;
+
+            ShRpcHeaders rhdrs;
+            memset(&rhdrs, 0, sizeof(rhdrs));
+            if (rpc_scope_hdr && rpc_scope_len > 0u) {
+                copy_hdr_val(rpc_scope_hdr, rpc_scope_len, rhdrs.scope, sizeof(rhdrs.scope));
+            } else {
+                snprintf(rhdrs.scope, sizeof(rhdrs.scope), "%s", srv->rpc_auth.scope);
+            }
+            copy_hdr_val(rpc_ts_hdr, rpc_ts_len, rhdrs.time_str, sizeof(rhdrs.time_str));
+            copy_hdr_val(rpc_nonce_hdr, rpc_nonce_len, rhdrs.nonce, sizeof(rhdrs.nonce));
+            copy_hdr_val(rpc_sig_hdr, rpc_sig_len, rhdrs.signature, sizeof(rhdrs.signature));
+
+            size_t body_len = (size_t)content_len;
+            uint8_t *body_copy = (uint8_t *)malloc(body_len + 1u);
+            if (!body_copy) {
+                send_http_response(srv, idx, 500, "Internal Server Error", "text/plain", "OOM", 3u, true);
+                return;
+            }
+            if (body_len > 0u) {
+                memcpy(body_copy, c->rx_buf + hdr_total, body_len);
+            }
+            body_copy[body_len] = '\0';
+
+            size_t rem = c->rx_len - need_total;
+            if (rem > 0u) memmove(c->rx_buf, c->rx_buf + need_total, rem);
+            c->rx_len = rem;
+            c->http_max_rx = 0u;
+
+            int64_t now_ms = srv_now_ms();
+            if (!sh_rpc_verify(&srv->rpc_auth, clean_path, &rhdrs, body_copy, body_len, now_ms)) {
+                free(body_copy);
+                const char *unauth = "{\"ok\":false,\"err\":\"unauthorized\"}";
+                send_http_response(srv, idx, 401, "Unauthorized", "application/json",
+                                   unauth, strlen(unauth), conn_close_hdr);
+                return;
+            }
+
+            if (is_rpc_prepare) {
+                srv_handle_cluster_prepare(srv, idx, body_copy, body_len, now_ms, conn_close_hdr);
+            } else {
+                srv_handle_cluster_rpc(srv, idx, body_copy, body_len, now_ms, conn_close_hdr);
+            }
+            free(body_copy);
+            return;
+        }
+
+        if (srv->cfg.role == SH_ROLE_INGRESS || srv->cfg.role == SH_ROLE_GAME_NODE) {
+            size_t rem = c->rx_len - hdr_total;
+            if (rem > 0u) memmove(c->rx_buf, c->rx_buf + hdr_total, rem);
+            c->rx_len = rem;
+            const char *nf = "{\"error\":\"not found\"}";
+            send_http_response(srv, idx, 404, "Not Found", "application/json", nf, strlen(nf), true);
+            return;
+        }
+        if (!is_identity) {
+            size_t rem = c->rx_len - hdr_total;
+            if (rem > 0u) memmove(c->rx_buf, c->rx_buf + hdr_total, rem);
+            c->rx_len = rem;
+            send_http_response(srv, idx, 405, "Method Not Allowed", "text/plain",
+                               "Method Not Allowed", 18u, true);
+            return;
+        }
+        if (bad_content_len) {
+            send_http_response(srv, idx, 400, "Bad Request", "text/plain", "Bad Content-Length", 18u, true);
+            return;
+        }
+        if (content_len > 1024u) {
+            send_http_response(srv, idx, 413, "Payload Too Large", "text/plain", "Payload Too Large", 17u, true);
+            return;
+        }
+        if (c->rx_len < hdr_total + (size_t)content_len) {
+            /* Wait for full POST body */
+            return;
+        }
+
+        srv->stats.http_requests++;
+
+        /* Copy cookie & body before consuming rx_buf */
+        char cookie_tok[SH_IDENTITY_MAX_LEN + 1u];
+        cookie_tok[0] = '\0';
+        if (cookie_hdr && cookie_len > 0u) {
+            if (!parse_cookie_value(cookie_hdr, cookie_len, "sp_id", cookie_tok, sizeof(cookie_tok))) {
+                (void)parse_cookie_value(cookie_hdr, cookie_len, "sh_id", cookie_tok, sizeof(cookie_tok));
+            }
+        }
+
+        uint8_t body_buf[1025];
+        if (content_len > 0u) {
+            memcpy(body_buf, c->rx_buf + hdr_total, (size_t)content_len);
+        }
+        body_buf[content_len] = '\0';
+
+        bool same_origin = http_check_same_origin(host_hdr, host_len, origin_hdr, origin_len, sfs_hdr, sfs_len);
+
+        size_t total_consumed = hdr_total + (size_t)content_len;
+        size_t rem = c->rx_len - total_consumed;
+        if (rem > 0u) memmove(c->rx_buf, c->rx_buf + total_consumed, rem);
+        c->rx_len = rem;
+
+        if (!same_origin) {
+            const char *fb = "{\"error\":\"forbidden\"}";
+            send_http_response(srv, idx, 403, "Forbidden", "application/json", fb, strlen(fb), conn_close_hdr);
+            return;
+        }
+
+        if (has_content_len && content_len > 0u) {
+            bool valid_json = false;
+            if (sh_utf8_valid(body_buf, (size_t)content_len)) {
+                size_t s = js_skip_ws(body_buf, (size_t)content_len, 0u);
+                if (s < (size_t)content_len && body_buf[s] == '{') {
+                    size_t e = js_skip_value(body_buf, (size_t)content_len, s);
+                    if (e != SIZE_MAX && js_skip_ws(body_buf, (size_t)content_len, e) == (size_t)content_len) {
+                        valid_json = true;
+                    }
+                }
+            }
+            if (!valid_json) {
+                const char *bad = "{\"error\":\"invalid json\"}";
+                send_http_response(srv, idx, 400, "Bad Request", "application/json", bad, strlen(bad), conn_close_hdr);
+                return;
+            }
+        }
+
+        int64_t now_ms = srv_now_ms();
+        ShIdentity prev_id;
+        bool has_prev = false;
+        if (cookie_tok[0] != '\0' &&
+            sh_identity_verify(&srv->id_ring, cookie_tok, strlen(cookie_tok), now_ms, &prev_id)) {
+            has_prev = true;
+        } else if (content_len > 0u) {
+            char body_id[SH_IDENTITY_MAX_LEN + 1u];
+            if (js_get_string(body_buf, (size_t)content_len, "id", body_id, sizeof(body_id)) &&
+                body_id[0] != '\0' &&
+                sh_identity_verify(&srv->id_ring, body_id, strlen(body_id), now_ms, &prev_id)) {
+                has_prev = true;
+            }
+        }
+
+        ShIdentity issued;
+        if (has_prev && strcmp(prev_id.k, srv->id_ring.gens[0].label) == 0) {
+            issued = prev_id;
+        } else if (!sh_identity_issue(&srv->id_ring, has_prev ? &prev_id : NULL, now_ms, NULL, &issued)) {
+            const char *err_b = "{\"ok\":false,\"err\":\"identity_issue_failed\"}";
+            send_http_response(srv, idx, 500, "Internal Server Error", "application/json",
+                               err_b, strlen(err_b), conn_close_hdr);
+            return;
+        }
+
+        char extra_hdrs[512];
+        snprintf(extra_hdrs, sizeof(extra_hdrs),
+                 "Cache-Control: no-store\r\n"
+                 "Set-Cookie: sp_id=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000\r\n",
+                 issued.token);
+        char body_resp[512];
+        int bn = snprintf(body_resp, sizeof(body_resp),
+                          "{\"ok\":true,\"id\":\"%s\",\"sub\":\"%s\"}",
+                          issued.token, issued.sub);
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              extra_hdrs, body_resp, (size_t)bn, false, conn_close_hdr);
+        return;
+    }
+
+    /* Copy Range header before consuming rx_buf */
+    char saved_range[128];
+    size_t saved_range_len = 0u;
+    if (range_hdr && range_len > 0u && range_len < sizeof(saved_range)) {
+        memcpy(saved_range, range_hdr, range_len);
+        saved_range[range_len] = '\0';
+        saved_range_len = range_len;
+    }
+
+    /* Consume HTTP header bytes for GET / HEAD requests */
     size_t rem = c->rx_len - hdr_total;
     if (rem > 0u) memmove(c->rx_buf, c->rx_buf + hdr_total, rem);
     c->rx_len = rem;
 
-    /* ---- GET /healthz ---- */
-    if (copy_plen == 8u && memcmp(saved_path, "/healthz", 8u) == 0) {
+    srv->stats.http_requests++;
+
+    /* ---- 5. GET/HEAD /healthz ---- */
+    if (clean_len == 8u && memcmp(clean_path, "/healthz", 8u) == 0) {
+        if (!srv->cfg.allow_healthz_on_all_roles &&
+            (srv->cfg.role == SH_ROLE_INGRESS || srv->cfg.role == SH_ROLE_GAME_NODE)) {
+            const char *nf = "{\"error\":\"not found\"}";
+            send_http_response(srv, idx, 404, "Not Found", "application/json",
+                               is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+            return;
+        }
         ShServerStats st;
         sh_server_get_stats(srv, &st);
-        char body[512];
+        int64_t up_sec = st.uptime_ms / 1000;
+        bool maint = srv->has_online_limit && srv->online_limit.values.maintenance;
+        int32_t max_online = srv->has_online_limit ? srv->online_limit.values.limit : 0;
+        char body[1024];
         int n = snprintf(
             body, sizeof(body),
-            "{\"ok\":true,\"online\":%u,\"rooms\":%u,\"activeConns\":%u,"
-            "\"active_matches\":%u,\"data_loaded\":%s,\"stages\":%u,\"chess\":%u,"
-            "\"uptimeMs\":%lld}",
-            st.online, st.rooms, st.active_conns,
-            st.active_matches, st.data_loaded ? "true" : "false", st.stages, st.chess,
-            (long long)st.uptime_ms);
-        send_http_response(srv, idx, 200, "OK", "application/json",
-                           is_head ? NULL : body, (size_t)n, conn_close_hdr);
+            "{\"ok\":true,\"version\":1,\"app\":\"0.4.0\",\"role\":\"%s\",\"nodeId\":\"%s\","
+            "\"uptimeSec\":%lld,\"uptimeMs\":%lld,\"build\":\"stronghold-c1\","
+            "\"online\":%u,\"rooms\":%u,\"activeConns\":%u,\"active_matches\":%u,"
+            "\"maintenance\":%s,\"maxOnline\":%d,"
+            "\"data_loaded\":%s,\"dataLoaded\":%s,\"persistBackend\":\"%s\","
+            "\"stages\":%u,\"chess\":%u}",
+            srv_role_str(srv->cfg.role), srv->node_id,
+            (long long)up_sec, (long long)st.uptime_ms,
+            st.online, st.rooms, st.active_conns, st.active_matches,
+            maint ? "true" : "false", (int)max_online,
+            st.data_loaded ? "true" : "false", st.data_loaded ? "true" : "false",
+            srv_persist_backend_str(srv),
+            st.stages, st.chess);
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              is_head ? NULL : body, (size_t)n, false, conn_close_hdr);
         return;
     }
 
-    /* ---- GET /metrics ---- */
-    if (copy_plen == 8u && memcmp(saved_path, "/metrics", 8u) == 0) {
+    /* ---- 6. GET/HEAD /metrics ---- */
+    if (clean_len == 8u && memcmp(clean_path, "/metrics", 8u) == 0) {
         ShServerStats st;
         sh_server_get_stats(srv, &st);
         char body[1536];
@@ -3436,13 +5076,206 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
             (unsigned long long)st.heartbeat_closes, (unsigned long long)st.http_requests,
             (unsigned long long)st.static_files_served, (unsigned long long)st.rss_kb,
             (long long)st.uptime_ms);
-        send_http_response(srv, idx, 200, "OK", "application/json",
-                           is_head ? NULL : body, (size_t)n, conn_close_hdr);
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              is_head ? NULL : body, (size_t)n, false, conn_close_hdr);
         return;
     }
 
-    /* ---- Zero-copy static file server ---- */
-    handle_static_file(srv, idx, saved_path, copy_plen, is_head, conn_close_hdr);
+    /* Cluster ingress & game-node roles return 404 for all non-cluster HTTP routes */
+    if (srv->cfg.role == SH_ROLE_INGRESS || srv->cfg.role == SH_ROLE_GAME_NODE) {
+        const char *nf = "{\"error\":\"not found\"}";
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+        return;
+    }
+
+    /* ---- 3. GET/HEAD /client-build ---- */
+    if (clean_len == 13u && memcmp(clean_path, "/client-build", 13u) == 0) {
+        static const char body[] = "{\"build\":\"stronghold-c1\"}";
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
+        return;
+    }
+
+    /* ---- 4. GET/HEAD /code-source.json ---- */
+    if (clean_len == 17u && memcmp(clean_path, "/code-source.json", 17u) == 0) {
+        static const char body[] = "null";
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
+        return;
+    }
+
+    /* ---- 7. GET/HEAD /packs/index.json ---- */
+    if (clean_len == 17u && memcmp(clean_path, "/packs/index.json", 17u) == 0) {
+        static const char body[] = "{\"version\":1,\"app\":\"0.4.0\",\"packs\":[]}";
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
+        return;
+    }
+
+    /* ---- 8. GET/HEAD /plugins/index.json ---- */
+    if (clean_len == 19u && memcmp(clean_path, "/plugins/index.json", 19u) == 0) {
+        static const char body[] =
+            "{\"version\":2,\"app\":\"0.4.0\","
+            "\"vanilla\":\"0000000000000000000000000000000000000000000000000000000000000000\","
+            "\"plugins\":[]}";
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
+        return;
+    }
+
+    /* ---- 9. GET/HEAD /data.js ---- */
+    if (clean_len == 8u && memcmp(clean_path, "/data.js", 8u) == 0) {
+        static const char body[] =
+            "import { getSimData } from './sim/simdata.js';\n"
+            "export function getData() { return getSimData() || {}; }\n"
+            "export function resetData() {}\n";
+        send_http_response_ex(srv, idx, 200, "OK", "text/javascript; charset=utf-8",
+                              "Cache-Control: no-store\r\n",
+                              is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
+        return;
+    }
+
+    /* ---- 10. GET/HEAD /CHANGELOG.md ---- */
+    if (clean_len == 13u && memcmp(clean_path, "/CHANGELOG.md", 13u) == 0) {
+        if (srv->has_repo_root) {
+            (void)serve_file_from_root(srv, idx, srv->repo_root, srv->repo_root_len,
+                                       "CHANGELOG.md", is_head,
+                                       saved_range_len ? saved_range : NULL, saved_range_len,
+                                       conn_close_hdr, NULL);
+        } else {
+            const char *nf = "{\"error\":\"not found\"}";
+            send_http_response(srv, idx, 404, "Not Found", "application/json",
+                               is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+        }
+        return;
+    }
+
+    /* ---- 11. GET/HEAD /media/<rest> ---- */
+    if (clean_len > 7u && memcmp(clean_path, "/media/", 7u) == 0) {
+        const char *rest = clean_path + 7u;
+        if (has_hex16_bust_prefix(rest)) {
+            rest += 18u;
+        }
+        if (rest[0] != '\0' && srv->has_public_root) {
+            static const char *const audio_exts[] = {
+                "", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav"
+            };
+            char rel[PATH_MAX];
+            for (size_t ei = 0u; ei < sizeof(audio_exts) / sizeof(audio_exts[0]); ei++) {
+                if (ei == 0u && strchr(rest, '.') == NULL) continue;
+                int rn = snprintf(rel, sizeof(rel), "assets/audio/%s%s", rest, audio_exts[ei]);
+                if (rn <= 0 || (size_t)rn >= sizeof(rel)) continue;
+                bool not_found = false;
+                if (serve_file_from_root(srv, idx, srv->public_root, srv->public_root_len,
+                                         rel, is_head,
+                                         saved_range_len ? saved_range : NULL, saved_range_len,
+                                         conn_close_hdr, &not_found)) {
+                    return;
+                }
+                if (!not_found) return; /* error response already sent */
+            }
+        }
+        const char *nf = "{\"error\":\"not found\"}";
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+        return;
+    }
+
+    /* ---- 12. GET/HEAD /data/<file> ---- */
+    if (clean_len > 6u && memcmp(clean_path, "/data/", 6u) == 0) {
+        const char *rel = clean_path + 6u;
+        bool not_found = true;
+        if (srv->has_data_root) {
+            if (serve_file_from_root(srv, idx, srv->data_root, srv->data_root_len,
+                                     rel, is_head,
+                                     saved_range_len ? saved_range : NULL, saved_range_len,
+                                     conn_close_hdr, &not_found)) {
+                return;
+            }
+            if (!not_found) return;
+        }
+        if (strcmp(rel, "local-assets.json") == 0 ||
+            strcmp(rel, "local-fx.json") == 0 ||
+            strcmp(rel, "local-fx-collab.json") == 0) {
+            static const char fb_json[] = "{\"version\":1,\"source\":\"none\",\"count\":0,\"groups\":{}}";
+            send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                                  "Cache-Control: no-store\r\n",
+                                  is_head ? NULL : fb_json, sizeof(fb_json) - 1u, false, conn_close_hdr);
+            return;
+        }
+        const char *nf = "{\"error\":\"not found\"}";
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+        return;
+    }
+
+    /* ---- 13. GET/HEAD /shared/<path> ---- */
+    if (clean_len > 8u && memcmp(clean_path, "/shared/", 8u) == 0) {
+        if (srv->has_shared_root) {
+            (void)serve_file_from_root(srv, idx, srv->shared_root, srv->shared_root_len,
+                                       clean_path + 8u, is_head,
+                                       saved_range_len ? saved_range : NULL, saved_range_len,
+                                       conn_close_hdr, NULL);
+        } else {
+            const char *nf = "{\"error\":\"not found\"}";
+            send_http_response(srv, idx, 404, "Not Found", "application/json",
+                               is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+        }
+        return;
+    }
+
+    /* ---- 14. GET/HEAD /sim/<path> (.js ONLY, strictly deny nodedata.js) ---- */
+    if (clean_len > 5u && memcmp(clean_path, "/sim/", 5u) == 0) {
+        const char *rel = clean_path + 5u;
+        size_t rlen = strlen(rel);
+        const char *slash = strrchr(rel, '/');
+        const char *base = slash ? (slash + 1) : rel;
+        bool is_js = (rlen > 3u && strcasecmp(rel + rlen - 3u, ".js") == 0);
+        bool is_nodedata = (strcasecmp(base, "nodedata.js") == 0);
+        if (is_js && !is_nodedata && srv->has_sim_root) {
+            (void)serve_file_from_root(srv, idx, srv->sim_root, srv->sim_root_len,
+                                       rel, is_head,
+                                       saved_range_len ? saved_range : NULL, saved_range_len,
+                                       conn_close_hdr, NULL);
+        } else {
+            const char *nf = "{\"error\":\"not found\"}";
+            send_http_response(srv, idx, 404, "Not Found", "application/json",
+                               is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+        }
+        return;
+    }
+
+    /* ---- 15. GET/HEAD / or /<path> from public_dir (with /assets/~hex/ & /fonts/~hex/ strip) ---- */
+    if (!srv->has_public_root) {
+        const char *nf = "{\"error\":\"not found\"}";
+        send_http_response(srv, idx, 404, "Not Found", "application/json",
+                           is_head ? NULL : nf, strlen(nf), conn_close_hdr);
+        return;
+    }
+
+    char pub_rel[PATH_MAX];
+    if (clean_len == 1u && clean_path[0] == '/') {
+        snprintf(pub_rel, sizeof(pub_rel), "index.html");
+    } else if (clean_len > 26u && memcmp(clean_path, "/assets/", 8u) == 0 &&
+               has_hex16_bust_prefix(clean_path + 8u)) {
+        snprintf(pub_rel, sizeof(pub_rel), "assets/%s", clean_path + 26u);
+    } else if (clean_len > 25u && memcmp(clean_path, "/fonts/", 7u) == 0 &&
+               has_hex16_bust_prefix(clean_path + 7u)) {
+        snprintf(pub_rel, sizeof(pub_rel), "fonts/%s", clean_path + 25u);
+    } else {
+        snprintf(pub_rel, sizeof(pub_rel), "%s", clean_path + 1u);
+    }
+
+    (void)serve_file_from_root(srv, idx, srv->public_root, srv->public_root_len,
+                               pub_rel, is_head,
+                               saved_range_len ? saved_range : NULL, saved_range_len,
+                               conn_close_hdr, NULL);
 }
 
 /* =========================================================================
@@ -3452,6 +5285,9 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
 static bool rx_buf_ensure(ShServer *srv, ShConn *c, size_t min_free) {
     if (c->rx_cap - c->rx_len >= min_free) return true;
     size_t max_rx = srv->cfg.ws_max_payload + 32u;
+    if (c->state == SH_CONN_HTTP && c->http_max_rx > max_rx) {
+        max_rx = c->http_max_rx;
+    }
     if (max_rx < SH_SRV_RX_SLAB_BYTES) max_rx = SH_SRV_RX_SLAB_BYTES;
     if (c->rx_cap >= max_rx) return false;
     size_t ncap = c->rx_cap ? c->rx_cap * 2u : SH_SRV_RX_SLAB_BYTES;
@@ -3586,6 +5422,11 @@ static void srv_on_timer_tick(ShServer *srv) {
 
     int64_t now_ms = srv_now_ms();
 
+    /* 0. OnlineLimit hot-reload check (internally throttled to 5s poll_ms) */
+    if (srv->has_online_limit) {
+        (void)sh_online_limit_poll(&srv->online_limit, now_ms, false);
+    }
+
     /* 1. 30-slice round-robin heartbeat wheel: ping 1/30th of active WS sockets per tick */
     uint32_t slice = srv->hb_cursor;
     srv->hb_cursor = (srv->hb_cursor + 1u) % srv->hb_slices;
@@ -3660,9 +5501,11 @@ static void srv_on_match_tick(ShServer *srv) {
     for (uint32_t ridx = 0u; ridx < srv->room_match_cap; ridx++) {
         ShRoomMatch *rm = &srv->room_matches[ridx];
         if (!rm->lm) continue;
+        if (rm->prepared && !rm->cluster_bound) continue;
 
         ShMatchEmitCtx ectx = { .srv = srv, .rm = rm };
         sh_live_match_tick(rm->lm, now_ms, match_emit_cb, &ectx);
+        srv_persist_match_checkpoint(srv, rm);
 
         if (rm->lm && rm->lm->phase == SH_PHASE_ENDED) {
             room_match_finish(srv, (int32_t)ridx, now_ms);
@@ -3673,6 +5516,28 @@ static void srv_on_match_tick(ShServer *srv) {
 /* =========================================================================
  * Part 9: Public ShServer API
  * ========================================================================= */
+
+static bool resolve_dir_root(const char *path, char out[PATH_MAX], size_t *out_len) {
+    if (!path || !path[0]) return false;
+    if (!realpath(path, out)) return false;
+    struct stat st;
+    if (stat(out, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    size_t n = strlen(out);
+    while (n > 1u && out[n - 1u] == '/') {
+        out[--n] = '\0';
+    }
+    *out_len = n;
+    return true;
+}
+
+static bool resolve_repo_subdir(
+    const char *repo_root, const char *sub, char out[PATH_MAX], size_t *out_len)
+{
+    char joined[PATH_MAX];
+    int n = snprintf(joined, sizeof(joined), "%s/%s", repo_root, sub);
+    if (n <= 0 || (size_t)n >= sizeof(joined)) return false;
+    return resolve_dir_root(joined, out, out_len);
+}
 
 SH_API void sh_server_config_default(ShServerConfig *cfg) {
     if (!cfg) return;
@@ -3686,6 +5551,8 @@ SH_API void sh_server_config_default(ShServerConfig *cfg) {
     cfg->heartbeat_tick_ms = SH_SERVER_HEARTBEAT_TICK_MS;
     cfg->match_tick_ms = SH_SERVER_MATCH_TICK_MS;
     cfg->reuse_port = true;
+    cfg->ws_compression = true;
+    cfg->role = SH_ROLE_STANDALONE;
 }
 
 SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
@@ -3711,15 +5578,94 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
     srv->wakeup_fd = -1;
     srv->started_mono_ms = srv_mono_ms();
     atomic_init(&srv->stop_flag, false);
+    atomic_init(&srv->force_limit_poll, false);
+    atomic_init(&srv->limit_poll_gen, 0u);
+
+    const char *nid = (srv->cfg.node_id && srv->cfg.node_id[0] != '\0') ? srv->cfg.node_id : "node-1";
+    snprintf(srv->node_id, sizeof(srv->node_id), "%s", nid);
+
+    if (!srv_init_keyring(&srv->id_ring, srv->cfg.identity_secret, "k1") ||
+        !srv_init_keyring(&srv->rc_ring, srv->cfg.result_secret, "r1")) {
+        sh_server_destroy(srv);
+        return NULL;
+    }
+
+    if (srv->cfg.cluster_secret && srv->cfg.cluster_secret[0] != '\0') {
+        size_t slen = strlen(srv->cfg.cluster_secret);
+        uint8_t derived[SH_SHA256_DIGEST_SIZE];
+        const uint8_t *ckey = (const uint8_t *)srv->cfg.cluster_secret;
+        size_t ckey_len = slen;
+        if (slen < SH_SHA256_DIGEST_SIZE) {
+            sh_sha256((const uint8_t *)srv->cfg.cluster_secret, slen, derived);
+            ckey = derived;
+            ckey_len = sizeof(derived);
+        }
+        if (!sh_ticket_authority_init(&srv->ticket_auth, ckey, ckey_len, NULL,
+                                      SH_TICKET_DEFAULT_TTL_MS, SH_TICKET_MAX_FUTURE_SKEW_MS) ||
+            !sh_rpc_auth_init(&srv->rpc_auth, ckey, ckey_len, srv->node_id,
+                              SH_RPC_DEFAULT_MAX_AGE_MS, SH_RPC_DEFAULT_MAX_FUTURE_MS,
+                              SH_NONCE_DEFAULT_CAPACITY) ||
+            !sh_link_auth_init(&srv->link_auth, ckey, ckey_len, srv->node_id,
+                               SH_RPC_DEFAULT_MAX_AGE_MS, SH_RPC_DEFAULT_MAX_FUTURE_MS,
+                               SH_NONCE_DEFAULT_CAPACITY)) {
+            sh_server_destroy(srv);
+            return NULL;
+        }
+        srv->has_cluster_auth = true;
+    }
+
+    if (srv->cfg.limit_file && srv->cfg.limit_file[0] != '\0') {
+        if (!sh_online_limit_init(&srv->online_limit, srv->cfg.limit_file,
+                                  SH_ONLINE_LIMIT_DEFAULT_POLL_MS, NULL, NULL)) {
+            sh_server_destroy(srv);
+            return NULL;
+        }
+        srv->has_online_limit = true;
+        (void)sh_online_limit_poll(&srv->online_limit, srv_now_ms(), true);
+    }
+
+    if ((srv->cfg.redis_url && srv->cfg.redis_url[0] != '\0') ||
+        (srv->cfg.disk_persist_dir && srv->cfg.disk_persist_dir[0] != '\0')) {
+        ShPersisterConfig pcfg;
+        sh_persister_config_default(&pcfg);
+        pcfg.redis_url = srv->cfg.redis_url;
+        pcfg.disk_dir = srv->cfg.disk_persist_dir;
+        pcfg.fallback_to_disk = true;
+        srv->persister = sh_persister_create(&pcfg);
+        if (!srv->persister) {
+            sh_server_destroy(srv);
+            return NULL;
+        }
+    }
+
+    srv->data_dir_explicit = (srv->cfg.data_dir != NULL && srv->cfg.data_dir[0] != '\0');
+
+    if (srv->cfg.repo_dir && srv->cfg.repo_dir[0]) {
+        srv->has_repo_root = resolve_dir_root(srv->cfg.repo_dir, srv->repo_root, &srv->repo_root_len);
+    }
 
     if (srv->cfg.public_dir && srv->cfg.public_dir[0]) {
-        if (realpath(srv->cfg.public_dir, srv->public_root)) {
-            srv->public_root_len = strlen(srv->public_root);
-            while (srv->public_root_len > 1u && srv->public_root[srv->public_root_len - 1u] == '/') {
-                srv->public_root[--srv->public_root_len] = '\0';
-            }
-            srv->has_public_root = true;
-        }
+        srv->has_public_root = resolve_dir_root(srv->cfg.public_dir, srv->public_root, &srv->public_root_len);
+    } else if (srv->has_repo_root) {
+        srv->has_public_root = resolve_repo_subdir(srv->repo_root, "public", srv->public_root, &srv->public_root_len);
+    }
+
+    if (srv->cfg.data_dir && srv->cfg.data_dir[0]) {
+        srv->has_data_root = resolve_dir_root(srv->cfg.data_dir, srv->data_root, &srv->data_root_len);
+    } else if (srv->has_repo_root) {
+        srv->has_data_root = resolve_repo_subdir(srv->repo_root, "data", srv->data_root, &srv->data_root_len);
+    }
+
+    if (srv->cfg.shared_dir && srv->cfg.shared_dir[0]) {
+        srv->has_shared_root = resolve_dir_root(srv->cfg.shared_dir, srv->shared_root, &srv->shared_root_len);
+    } else if (srv->has_repo_root) {
+        srv->has_shared_root = resolve_repo_subdir(srv->repo_root, "shared", srv->shared_root, &srv->shared_root_len);
+    }
+
+    if (srv->cfg.sim_dir && srv->cfg.sim_dir[0]) {
+        srv->has_sim_root = resolve_dir_root(srv->cfg.sim_dir, srv->sim_root, &srv->sim_root_len);
+    } else if (srv->has_repo_root) {
+        srv->has_sim_root = resolve_repo_subdir(srv->repo_root, "server/sim", srv->sim_root, &srv->sim_root_len);
     }
 
     srv->max_conns = srv->cfg.max_conns;
@@ -3876,12 +5822,35 @@ SH_API void sh_server_destroy(ShServer *srv) {
     if (srv->mm)    sh_mm_destroy(srv->mm);
     if (srv->lobby) sh_lobby_destroy(srv->lobby);
 
+    if (srv->has_cluster_auth) {
+        sh_rpc_auth_destroy(&srv->rpc_auth);
+        sh_link_auth_destroy(&srv->link_auth);
+        srv->has_cluster_auth = false;
+    }
+    if (srv->persister) {
+        sh_persister_destroy(srv->persister);
+        srv->persister = NULL;
+    }
+    free(srv->cp_buf);
+    srv->cp_buf = NULL;
+    srv->cp_cap = 0u;
+
+    for (int i = 0; i < 16; i++) {
+        if (srv->deflate_ctxs[i]) {
+            sh_ws_deflate_destroy(srv->deflate_ctxs[i]);
+            srv->deflate_ctxs[i] = NULL;
+        }
+    }
+
     free(srv->conns);
     free(srv->conn_free);
     free(srv->fd_to_conn);
     free(srv->session_to_conn);
     free(srv->hb_heads);
     free(srv->bcast_buf);
+    free(srv->bcast_comp_buf);
+    free(srv->deflate_buf);
+    free(srv->inflate_buf);
     free(srv->json_tmp);
     free(srv);
 }
@@ -3986,6 +5955,12 @@ SH_API int sh_server_step(ShServer *srv, int timeout_ms) {
         if (fd == srv->wakeup_fd) {
             uint64_t v = 0;
             while (read(srv->wakeup_fd, &v, sizeof(v)) > 0) {}
+            if (atomic_exchange_explicit(&srv->force_limit_poll, false, memory_order_acq_rel)) {
+                if (srv->has_online_limit) {
+                    (void)sh_online_limit_poll(&srv->online_limit, srv_now_ms(), true);
+                }
+                atomic_fetch_add_explicit(&srv->limit_poll_gen, 1u, memory_order_release);
+            }
             continue;
         }
 
@@ -4057,12 +6032,53 @@ SH_API ShStateDelta *sh_server_state_delta(ShServer *srv) {
     return srv ? srv->delta : NULL;
 }
 
+SH_API void sh_server_poll_online_limit(ShServer *srv) {
+    if (!srv || !srv->has_online_limit) return;
+    uint64_t gen = atomic_load_explicit(&srv->limit_poll_gen, memory_order_acquire);
+    atomic_store_explicit(&srv->force_limit_poll, true, memory_order_release);
+    if (srv->wakeup_fd >= 0) {
+        uint64_t one = 1u;
+        ssize_t r = write(srv->wakeup_fd, &one, sizeof(one));
+        (void)r;
+    }
+    int64_t deadline = srv_mono_ms() + 500;
+    while (atomic_load_explicit(&srv->limit_poll_gen, memory_order_acquire) == gen &&
+           srv_mono_ms() < deadline) {
+        struct timespec ts = { 0, 1000000L }; /* 1 ms */
+        nanosleep(&ts, NULL);
+    }
+}
+
+static bool ws_json_should_compress(const char *utf8, size_t len) {
+    if (!utf8 || len < 10u) return false;
+    const uint8_t *v = NULL;
+    size_t vl = 0u;
+    if (!js_find_field((const uint8_t *)utf8, len, "t", &v, &vl)) return false;
+    if (vl < 2u || v[0] != '"' || v[vl - 1u] != '"') return false;
+    return sh_net_is_compressible_type(v + 1u, vl - 2u);
+}
+
 SH_API bool sh_server_send_text(
     ShServer *srv, uint32_t conn_id, const char *utf8, size_t len, bool droppable_snap)
 {
     if (!srv || conn_id == 0u || conn_id > srv->max_conns || (!utf8 && len > 0u)) return false;
     int32_t idx = (int32_t)(conn_id - 1u);
-    return conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)utf8, len, droppable_snap);
+    ShConn *c = &srv->conns[idx];
+    if (c->active && c->state == SH_CONN_WS && c->deflate_enabled &&
+        len > 0u && ws_json_should_compress(utf8, len)) {
+        ShWsDeflateCtx *dctx = srv_get_deflate_ctx(srv, c->deflate_srv_wb);
+        size_t need_comp = len + 128u;
+        if (dctx && srv_ensure_u8_buf(&srv->deflate_buf, &srv->deflate_cap, need_comp)) {
+            size_t comp_len = 0u;
+            if (sh_ws_deflate_compress(dctx, (const uint8_t *)utf8, len,
+                                       srv->deflate_buf, srv->deflate_cap, &comp_len) == SH_DEFLATE_OK) {
+                return conn_send_ws_frame_ex(srv, idx, SH_WS_OP_TEXT, true,
+                                             srv->deflate_buf, comp_len, droppable_snap);
+            }
+        }
+    }
+    return conn_send_ws_frame_ex(srv, idx, SH_WS_OP_TEXT, false,
+                                 (const uint8_t *)utf8, len, droppable_snap);
 }
 
 SH_API uint32_t sh_server_broadcast_text(
@@ -4071,29 +6087,88 @@ SH_API uint32_t sh_server_broadcast_text(
 {
     if (!srv || !conn_ids || count == 0u || (!utf8 && len > 0u)) return 0u;
 
-    size_t need = len + SH_WS_MAX_HEADER_LEN;
-    if (need > srv->bcast_cap) {
-        size_t ncap = srv->bcast_cap ? srv->bcast_cap : SH_SRV_BROADCAST_INIT_CAP;
-        while (ncap < need) ncap *= 2u;
-        uint8_t *nb = (uint8_t *)realloc(srv->bcast_buf, ncap);
-        if (!nb) return 0u;
-        srv->bcast_buf = nb;
-        srv->bcast_cap = ncap;
-    }
+    bool compressible = (len > 0u) && ws_json_should_compress(utf8, len);
+    bool need_plain = false;
+    uint32_t wb_mask = 0u;
 
-    /* Encode the RFC 6455 TEXT frame ONCE into shared scratch buffer */
-    size_t frame_len = sh_ws_frame_encode(
-        srv->bcast_buf, srv->bcast_cap, SH_WS_OP_TEXT, true, false,
-        (const uint8_t *)utf8, len);
-    if (frame_len == 0u) return 0u;
-
-    uint32_t sent = 0u;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t cid = conn_ids[i];
         if (cid == 0u || cid > srv->max_conns) continue;
-        int32_t idx = (int32_t)(cid - 1u);
-        if (conn_send_preencoded_ws(srv, idx, srv->bcast_buf, frame_len, droppable_snap)) {
-            sent++;
+        const ShConn *c = &srv->conns[cid - 1u];
+        if (!c->active || (c->state != SH_CONN_WS && c->state != SH_CONN_CLUSTER)) continue;
+        if (compressible && c->state == SH_CONN_WS && c->deflate_enabled) {
+            uint8_t wb = c->deflate_srv_wb;
+            if (wb < SH_DEFLATE_MIN_WINDOW_BITS || wb > SH_DEFLATE_MAX_WINDOW_BITS) {
+                wb = SH_DEFLATE_MAX_WINDOW_BITS;
+            }
+            wb_mask |= (UINT32_C(1) << wb);
+        } else {
+            need_plain = true;
+        }
+    }
+
+    uint32_t sent = 0u;
+    size_t plain_frame_len = 0u;
+
+    /* Encode plain RFC 6455 TEXT frame ONCE if any plain recipient exists */
+    if (need_plain) {
+        size_t need = len + SH_WS_MAX_HEADER_LEN;
+        if (!srv_ensure_u8_buf(&srv->bcast_buf, &srv->bcast_cap, need)) return 0u;
+        plain_frame_len = sh_ws_frame_encode(
+            srv->bcast_buf, srv->bcast_cap, SH_WS_OP_TEXT, true, false,
+            (const uint8_t *)utf8, len);
+        if (plain_frame_len > 0u) {
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t cid = conn_ids[i];
+                if (cid == 0u || cid > srv->max_conns) continue;
+                int32_t idx = (int32_t)(cid - 1u);
+                const ShConn *c = &srv->conns[idx];
+                if (!c->active) continue;
+                if (compressible && c->state == SH_CONN_WS && c->deflate_enabled) continue;
+                if (conn_send_preencoded_ws(srv, idx, srv->bcast_buf, plain_frame_len, droppable_snap)) {
+                    sent++;
+                }
+            }
+        }
+    }
+
+    /* Encode compressed RFC 7692 TEXT frame ONCE per active server_max_window_bits */
+    if (compressible && wb_mask != 0u) {
+        for (uint8_t wb = SH_DEFLATE_MIN_WINDOW_BITS; wb <= SH_DEFLATE_MAX_WINDOW_BITS; wb++) {
+            if ((wb_mask & (UINT32_C(1) << wb)) == 0u) continue;
+            ShWsDeflateCtx *dctx = srv_get_deflate_ctx(srv, wb);
+            size_t comp_len = 0u;
+            size_t comp_frame_len = 0u;
+            if (dctx && srv_ensure_u8_buf(&srv->deflate_buf, &srv->deflate_cap, len + 128u) &&
+                sh_ws_deflate_compress(dctx, (const uint8_t *)utf8, len,
+                                       srv->deflate_buf, srv->deflate_cap, &comp_len) == SH_DEFLATE_OK &&
+                srv_ensure_u8_buf(&srv->bcast_comp_buf, &srv->bcast_comp_cap, comp_len + SH_WS_MAX_HEADER_LEN)) {
+                comp_frame_len = sh_ws_frame_encode(
+                    srv->bcast_comp_buf, srv->bcast_comp_cap, SH_WS_OP_TEXT, true, true,
+                    srv->deflate_buf, comp_len);
+            }
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t cid = conn_ids[i];
+                if (cid == 0u || cid > srv->max_conns) continue;
+                int32_t idx = (int32_t)(cid - 1u);
+                const ShConn *c = &srv->conns[idx];
+                if (!c->active || c->state != SH_CONN_WS || !c->deflate_enabled) continue;
+                uint8_t cwb = c->deflate_srv_wb;
+                if (cwb < SH_DEFLATE_MIN_WINDOW_BITS || cwb > SH_DEFLATE_MAX_WINDOW_BITS) {
+                    cwb = SH_DEFLATE_MAX_WINDOW_BITS;
+                }
+                if (cwb != wb) continue;
+                if (comp_frame_len > 0u) {
+                    if (conn_send_preencoded_ws(srv, idx, srv->bcast_comp_buf, comp_frame_len, droppable_snap)) {
+                        sent++;
+                    }
+                } else {
+                    if (conn_send_ws_frame_ex(srv, idx, SH_WS_OP_TEXT, false,
+                                              (const uint8_t *)utf8, len, droppable_snap)) {
+                        sent++;
+                    }
+                }
+            }
         }
     }
     return sent;

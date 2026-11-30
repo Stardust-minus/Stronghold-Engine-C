@@ -297,13 +297,14 @@ typedef struct EmitStats {
     int32_t count_public;
     int32_t count_private;
     int32_t count_result;
+    int32_t count_b_start;
     int32_t count_snap;
     int32_t count_sync;
     int32_t count_damage;
     int32_t count_ev;
     int32_t count_ext;
     int32_t count_invalid_json;
-    char    last_result[4096];
+    char    last_result[16384];
 } EmitStats;
 
 static void capture_emit(void *ctx, int32_t target, const char *msg_type,
@@ -317,6 +318,7 @@ static void capture_emit(void *ctx, int32_t target, const char *msg_type,
     }
     if (strcmp(msg_type, "m.public") == 0)       st->count_public++;
     else if (strcmp(msg_type, "m.private") == 0) st->count_private++;
+    else if (strcmp(msg_type, "b.start") == 0)   st->count_b_start++;
     else if (strcmp(msg_type, "m.result") == 0) {
         st->count_result++;
         size_t cp = json_len < sizeof(st->last_result) - 1u ? json_len : sizeof(st->last_result) - 1u;
@@ -633,6 +635,7 @@ static void test_full_solo_match(const TestFixture *f) {
     CHECK(es.count_invalid_json == 0);
     CHECK(es.count_public > 0);
     CHECK(es.count_private > 0);
+    CHECK(es.count_b_start > 0);
     CHECK(es.count_snap > 0);
     CHECK(es.count_sync > 0);
     CHECK(es.count_damage > 0);
@@ -715,6 +718,7 @@ static void test_full_4p_coop_match_with_pool(const TestFixture *f) {
     CHECK(es.count_invalid_json == 0);
     CHECK(es.count_public > 0);
     CHECK(es.count_private > 0);
+    CHECK(es.count_b_start > 0);
     CHECK(es.count_snap > 0);
     CHECK(es.count_sync > 0);
     CHECK(es.count_damage > 0);
@@ -908,10 +912,12 @@ static void test_checkpoint_determinism(const TestFixture *f) {
     CHECK(orig->phase == SH_PHASE_ENDED);
     CHECK(restored->phase == SH_PHASE_ENDED);
 
-    char r1[4096], r2[4096];
+    char r1[16384], r2[16384];
     size_t l1 = sh_live_match_emit_result_json(orig, r1, sizeof(r1));
     size_t l2 = sh_live_match_emit_result_json(restored, r2, sizeof(r2));
+    CHECK(l1 > 0u && l1 < sizeof(r1));
     CHECK(l1 == l2 && memcmp(r1, r2, l1) == 0);
+    CHECK(json_is_valid(r1, l1));
     CHECK(orig->team_lp == restored->team_lp);
     CHECK(orig->victory == restored->victory);
     CHECK(orig->rounds_passed == restored->rounds_passed);
@@ -926,6 +932,370 @@ static void test_checkpoint_determinism(const TestFixture *f) {
 
     sh_live_match_destroy(orig);
     sh_live_match_destroy(restored);
+}
+
+/* =========================================================================
+ * Test 6: Real-Browser S2C Wire Schema Contract (m.public / m.private /
+ *         b.start / m.result) & C2S Browser Aliases
+ * ========================================================================= */
+
+static void assert_has_all_keys(const char *json, size_t len, const char *const *keys) {
+    CHECK(json_is_valid(json, len));
+    for (int32_t i = 0; keys[i] != NULL; i++) {
+        if (strstr(json, keys[i]) == NULL) {
+            fprintf(stderr, "[MISSING KEY] %s\nPayload: %.500s\n", keys[i], json);
+            CHECK(strstr(json, keys[i]) != NULL);
+        }
+        g_pass++;
+    }
+}
+
+static void test_browser_wire_schema_contract(const TestFixture *f) {
+    static const char *const PUBLIC_KEYS[] = {
+        "\"t\":\"m.public\"",
+        "\"matchId\":\"m_601\"",
+        "\"phase\":",
+        "\"round\":",
+        "\"lastRound\":2",
+        "\"deadline\":",
+        "\"serverNow\":",
+        "\"modeId\":\"mode_single_funny\"",
+        "\"difficulty\":\"FUNNY\"",
+        "\"experimental\":{}",
+        "\"stageId\":\"act1autochess_m01\"",
+        "\"setupRevision\":0",
+        "\"rerollVote\":null",
+        "\"kickVote\":null",
+        "\"speedVote\":{\"agreed\":",
+        "\"voters\":",
+        "\"ids\":[",
+        "\"need\":",
+        "\"next\":false",
+        "\"on\":",
+        "\"speed\":",
+        "\"factions\":[",
+        "\"disabledBonds\":[",
+        "\"drawnDisabledBonds\":[",
+        "\"bannedChess\":[",
+        "\"bossId\":\"boss_1\"",
+        "\"hiddenBossId\":null",
+        "\"bossRound\":2",
+        "\"hiddenRound\":3",
+        "\"bossPairs\":null",
+        "\"spRound\":",
+        "\"combatMode\":\"server\"",
+        "\"localReplica\":false",
+        "\"paused\":false",
+        "\"teamLp\":",
+        "\"revival\":{\"enabled\":false,\"cost\":20,\"minDonorLp\":10,\"windowOpen\":false,\"deadline\":0,\"matchId\":\"m_601\"",
+        "\"eligible\":[]}",
+        "\"players\":[{",
+        "\"playerId\":\"doc_hero\"",
+        "\"seat\":0",
+        "\"name\":\"DoctorZero\"",
+        "\"isBot\":false",
+        "\"connected\":true",
+        "\"alive\":true",
+        "\"left\":false",
+        "\"revived\":false",
+        "\"pendingDeath\":false",
+        "\"revivalUnavailableReason\":null",
+        "\"lp\":",
+        "\"hp\":",
+        "\"bandId\":",
+        "\"bondPlan\":null",
+        "\"shopLevel\":",
+        "\"level\":",
+        "\"gold\":",
+        "\"boardCount\":",
+        "\"ready\":",
+        "\"bonds\":[",
+        "\"fieldId\":\"f0\"",
+        "\"status\":",
+        "\"autoplay\":false",
+        "\"fields\":[{\"fieldId\":\"f0\",\"kind\":",
+        "\"players\":[\"doc_hero\"]",
+        "\"live\":",
+        "\"progress\":{\"gt\":",
+        "\"killed\":",
+        "\"total\":",
+        "\"resolved\":",
+        "\"leaks\":",
+        "\"done\":",
+        NULL
+    };
+
+    static const char *const PRIVATE_KEYS[] = {
+        "\"t\":\"m.private\"",
+        "\"playerId\":\"doc_hero\"",
+        "\"ack\":",
+        "\"seat\":0",
+        "\"alive\":true",
+        "\"pendingDeath\":false",
+        "\"revivalUnavailableReason\":null",
+        "\"lp\":",
+        "\"funds\":",
+        "\"gold\":",
+        "\"level\":",
+        "\"xp\":",
+        "\"bandId\":",
+        "\"ready\":",
+        "\"canReady\":",
+        "\"personalChoice\":null",
+        "\"shop\":{\"level\":",
+        "\"maxLevel\":6",
+        "\"upgradePrice\":",
+        "\"refreshPrice\":",
+        "\"freeRefreshes\":",
+        "\"frozen\":",
+        "\"refreshSeq\":",
+        "\"specialRefresh\":false",
+        "\"specialRefreshArmed\":false",
+        "\"layout\":{\"chess\":",
+        "\"item\":",
+        "\"next\":",
+        "\"slots\":[",
+        "\"rewardOffer\":null}",
+        "\"hand\":[",
+        "\"temp\":[",
+        "\"board\":[",
+        "\"boardOps\":[]",
+        "\"prepMapChars\":[]",
+        "\"deployCap\":",
+        "\"deployCount\":",
+        "\"bonds\":[",
+        "\"effects\":[",
+        "\"nextEnemies\":[]",
+        "\"loadout\":{}",
+        "\"skins\":{}",
+        "\"ops\":{}",
+        "\"standIns\":[]",
+        "\"diy\":{}",
+        "\"diyBanned\":[]",
+        "\"stats\":{\"dmgDealt\":",
+        "\"kills\":",
+        "\"leaks\":",
+        "\"gold\":",
+        "\"refreshes\":",
+        "\"merges\":",
+        NULL
+    };
+
+    static const char *const B_START_KEYS[] = {
+        "\"t\":\"b.start\"",
+        "\"battleId\":\"m_601.",
+        "\"fieldId\":\"f0\"",
+        "\"kind\":",
+        "\"spec\":{\"battleId\":",
+        "\"stageId\":\"act1autochess_m01\"",
+        "\"modeId\":\"mode_single_funny\"",
+        "\"difficulty\":\"FUNNY\"",
+        "\"round\":",
+        "\"seed\":",
+        "\"timeLimit\":",
+        "\"rect\":{\"r0\":0,\"r1\":",
+        "\"players\":[{\"playerId\":\"doc_hero\"",
+        "\"boss\":",
+        "\"waves\":[]}",
+        "\"authoritative\":false",
+        "\"startAt\":",
+        "\"serverNow\":",
+        "\"elapsed\":",
+        "\"speed\":",
+        "\"watch\":false",
+        "\"done\":",
+        NULL
+    };
+
+    static const char *const RESULT_KEYS[] = {
+        "\"t\":\"m.result\"",
+        "\"matchId\":\"m_601\"",
+        "\"victory\":",
+        "\"roundsPassed\":",
+        "\"lastRound\":2",
+        "\"hiddenReached\":false",
+        "\"hiddenCleared\":false",
+        "\"reason\":",
+        "\"teamLp\":",
+        "\"modeId\":\"mode_single_funny\"",
+        "\"difficulty\":\"FUNNY\"",
+        "\"stageId\":\"act1autochess_m01\"",
+        "\"bossId\":\"boss_1\"",
+        "\"hiddenBossId\":null",
+        "\"seed\":6060",
+        "\"durationMs\":",
+        "\"players\":[{\"playerId\":\"doc_hero\"",
+        "\"name\":\"DoctorZero\"",
+        "\"alive\":",
+        "\"lp\":",
+        "\"bandId\":\"band_1\"",
+        "\"lineup\":[",
+        "\"bonds\":[",
+        "\"stats\":{\"dmgDealt\":",
+        "\"itemsEquipped\":",
+        "\"bossDamage\":",
+        "\"activatedLayers\":0",
+        "\"lpLost\":",
+        "\"perfectRounds\":",
+        "\"title\":null",
+        "\"trophies\":0",
+        "\"reward\":0",
+        NULL
+    };
+
+    ShLiveMatchConfig cfg;
+    sh_live_match_config_default(&cfg);
+    cfg.match_id = 601u;
+    cfg.seed = 6060u;
+    cfg.num_players = 1;
+    uint32_t pids[1] = { 7001u };
+    uint8_t bots[1] = { 0u };
+    const char *pid_strs[1] = { "doc_hero" };
+    const char *names[1] = { "DoctorZero" };
+    cfg.player_ids = pids;
+    cfg.is_bot_flags = bots;
+    cfg.player_id_strs = pid_strs;
+    cfg.player_names = names;
+    cfg.catalog = &f->cat;
+    cfg.init_item_pool = &f->item_pool;
+    cfg.gd = f->gd;
+    cfg.chess_def_ids = f->chess_def_ids;
+    cfg.shared_grid = &f->grid;
+    cfg.max_rounds = 2;
+    cfg.boss_round = 2;
+    cfg.team_lp = 60;
+    cfg.shared_boss_hp = 4000.0;
+    cfg.result_ms = 200;
+    cfg.start_ms = 1700000000000LL;
+
+    ShLiveMatch *lm = sh_live_match_create(&cfg);
+    CHECK(lm != NULL);
+
+    char buf[16384];
+    int64_t now = cfg.start_ms;
+
+    /* 1. INFO_CHECK m.public & m.private */
+    size_t len = sh_live_match_emit_public_json(lm, now, buf, sizeof(buf));
+    CHECK(len > 0u && len < sizeof(buf));
+    assert_has_all_keys(buf, len, PUBLIC_KEYS);
+    CHECK(strstr(buf, "\"phase\":\"INFO_CHECK\"") != NULL);
+    CHECK(strstr(buf, "\"status\":\"deciding\"") != NULL);
+    /* Verify size query (cap == 0) & tiny truncation safety */
+    CHECK(sh_live_match_emit_public_json(lm, now, NULL, 0u) == len);
+    char tiny[16];
+    CHECK(sh_live_match_emit_public_json(lm, now, tiny, sizeof(tiny)) == len);
+    CHECK(tiny[sizeof(tiny) - 1u] == '\0');
+
+    len = sh_live_match_emit_private_json(lm, 0, buf, sizeof(buf));
+    CHECK(len > 0u && len < sizeof(buf));
+    assert_has_all_keys(buf, len, PRIVATE_KEYS);
+    CHECK(sh_live_match_emit_private_json(lm, 0, NULL, 0u) == len);
+
+    /* 2. Browser g.infoReady -> BAND_DRAFT (must contain "draft":{...}) */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.infoReady\",\"rid\":11}", now + 10) == SH_LIVE_OK);
+    CHECK(lm->phase == SH_PHASE_BAND_DRAFT);
+    CHECK(lm->last_ack[0] == 11u);
+    len = sh_live_match_emit_public_json(lm, now + 10, buf, sizeof(buf));
+    assert_has_all_keys(buf, len, PUBLIC_KEYS);
+    CHECK(strstr(buf, "\"draft\":{\"order\":[\"doc_hero\"]") != NULL);
+    CHECK(strstr(buf, "\"turn\":\"doc_hero\"") != NULL);
+    CHECK(strstr(buf, "\"picks\":{}") != NULL);
+
+    /* 3. Browser g.band with string bandId -> SP_DRAFT (must contain "sp":{...}) */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.band\",\"bandId\":\"band_1\",\"rid\":12}", now + 20) == SH_LIVE_OK);
+    CHECK(lm->phase == SH_PHASE_SP_DRAFT);
+    CHECK(lm->seats[0].band_id == 1);
+    len = sh_live_match_emit_public_json(lm, now + 20, buf, sizeof(buf));
+    assert_has_all_keys(buf, len, PUBLIC_KEYS);
+    CHECK(strstr(buf, "\"sp\":{\"family\":\"standard\"") != NULL);
+    CHECK(strstr(buf, "\"cards\":[{\"idx\":0,\"id\":\"sp_0\"") != NULL);
+    CHECK(strstr(buf, "\"bandId\":\"band_1\"") != NULL);
+
+    /* 4. SP_DRAFT -> ROUND_START -> PREP */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.pickSp\",\"sp\":0,\"rid\":13}", now + 30) == SH_LIVE_OK);
+    EmitStats es = {0};
+    sh_live_match_tick(lm, now + 40, capture_emit, &es);
+    CHECK(lm->phase == SH_PHASE_PREP);
+
+    /* Buy a unit, verify "hand":[{"uid":...}, levelUp via g.levelUp, place via browser g.move nested "to" */
+    lm->match.players[0].gold = 30;
+    CHECK(send_json(lm, 0, "{\"t\":\"g.buy\",\"slot\":0,\"rid\":14}", now + 50) == SH_LIVE_OK);
+    len = sh_live_match_emit_private_json(lm, 0, buf, sizeof(buf));
+    assert_has_all_keys(buf, len, PRIVATE_KEYS);
+    CHECK(strstr(buf, "\"ack\":14") != NULL);
+    CHECK(strstr(buf, "\"hand\":[{\"uid\":") != NULL);
+
+    uint32_t uid = 0u;
+    for (int32_t i = 0; i < SH_MATCH_HAND_SLOTS; i++) {
+        if (lm->match.players[0].hand[i].active) { uid = lm->match.players[0].hand[i].uid; break; }
+    }
+    CHECK(uid > 0u);
+
+    char move_cmd[160];
+    snprintf(move_cmd, sizeof(move_cmd),
+             "{\"t\":\"g.move\",\"uid\":%u,\"to\":{\"area\":\"board\",\"row\":9,\"col\":5},\"dir\":\"LEFT\",\"rid\":15}",
+             uid);
+    CHECK(send_json(lm, 0, move_cmd, now + 60) == SH_LIVE_OK);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.levelUp\",\"rid\":16}", now + 65) == SH_LIVE_OK);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.speedVote\",\"agree\":true,\"rid\":17}", now + 70) == SH_LIVE_OK);
+    CHECK(lm->combat_speed == 2);
+
+    len = sh_live_match_emit_private_json(lm, 0, buf, sizeof(buf));
+    assert_has_all_keys(buf, len, PRIVATE_KEYS);
+    CHECK(strstr(buf, "\"ack\":17") != NULL);
+    CHECK(strstr(buf, "\"board\":[{\"uid\":") != NULL);
+    CHECK(strstr(buf, "\"row\":9,\"col\":5,\"r\":9,\"c\":5,\"dir\":\"LEFT\"") != NULL);
+    CHECK(strstr(buf, "\"deployCount\":1") != NULL);
+
+    /* 5. Ready -> COMBAT (round 1 normal) -> emit b.start & verify schema */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.ready\",\"rid\":18}", now + 80) == SH_LIVE_OK);
+    CHECK(lm->phase == SH_PHASE_COMBAT);
+
+    len = sh_live_match_emit_b_start_json(lm, 0, now + 80, buf, sizeof(buf));
+    CHECK(len > 0u && len < sizeof(buf));
+    assert_has_all_keys(buf, len, B_START_KEYS);
+    CHECK(strstr(buf, "\"kind\":\"normal\"") != NULL);
+    CHECK(sh_live_match_emit_b_start_json(lm, 0, now + 80, NULL, 0u) == len);
+
+    /* Tick through round 1 & boss round 2 until ENDED */
+    now += 100;
+    bool checked_boss_public = false;
+    bool checked_boss_bstart = false;
+    for (int32_t iter = 0; iter < 5000 && lm->phase != SH_PHASE_ENDED; iter++) {
+        if (lm->phase == SH_PHASE_PREP) {
+            CHECK(send_json(lm, 0, "{\"t\":\"g.setSpeed\",\"speed\":4}", now) == SH_LIVE_OK);
+            human_play_prep_via_json(lm, 0, now);
+            if (lm->round == lm->boss_round) {
+                len = sh_live_match_emit_public_json(lm, now, buf, sizeof(buf));
+                assert_has_all_keys(buf, len, PUBLIC_KEYS);
+                CHECK(strstr(buf, "\"bossHp\":{\"hp\":") != NULL);
+                checked_boss_public = true;
+
+                len = sh_live_match_emit_b_start_json(lm, 0, now, buf, sizeof(buf));
+                assert_has_all_keys(buf, len, B_START_KEYS);
+                CHECK(strstr(buf, "\"kind\":\"boss\"") != NULL);
+                CHECK(strstr(buf, "\"boss\":{\"bossId\":\"boss_1\"") != NULL);
+                checked_boss_bstart = true;
+            }
+        }
+        now += 250;
+        sh_live_match_tick(lm, now, capture_emit, &es);
+    }
+
+    CHECK(lm->phase == SH_PHASE_ENDED);
+    CHECK(checked_boss_public);
+    CHECK(checked_boss_bstart);
+    CHECK(es.count_invalid_json == 0);
+    CHECK(es.count_b_start >= 2);
+    CHECK(es.count_result == 1);
+
+    /* 6. Verify m.result schema & overflow safety */
+    len = sh_live_match_emit_result_json(lm, buf, sizeof(buf));
+    CHECK(len > 0u && len < sizeof(buf));
+    assert_has_all_keys(buf, len, RESULT_KEYS);
+    CHECK(sh_live_match_emit_result_json(lm, NULL, 0u) == len);
+
+    sh_live_match_destroy(lm);
 }
 
 /* =========================================================================
@@ -1037,6 +1407,9 @@ int main(void) {
 
     test_checkpoint_determinism(&f);
     printf("[OK] Test 5: CRC-32 mid-match checkpoint save & restore determinism\n");
+
+    test_browser_wire_schema_contract(&f);
+    printf("[OK] Test 6: Real-browser S2C wire schema contract (m.public/m.private/b.start/m.result)\n");
 
     bench_100_4p_bot_matches(&f);
 

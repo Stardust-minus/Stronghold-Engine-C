@@ -72,10 +72,13 @@ CORE_SRCS := \
 	src/core/content_rules.c \
 	src/core/content_tokens.c \
 	src/core/content_kits.c \
-	src/core/live_match.c
+	src/core/live_match.c \
+	src/core/crypto_sha256.c \
+	src/core/cluster_ops.c \
+	src/core/persist_redis.c
 
 ifeq ($(UNAME_S),Linux)
-  CORE_SRCS += src/core/epoll_server.c
+  CORE_SRCS += src/core/ws_deflate.c src/core/epoll_server.c
 endif
 
 WASM_CORE_SRCS := \
@@ -110,7 +113,8 @@ CTESTS := $(BUILD_DIR)/test_core $(BUILD_DIR)/test_pool $(BUILD_DIR)/test_lobby 
           $(BUILD_DIR)/test_net $(BUILD_DIR)/test_match_pool $(BUILD_DIR)/test_bot \
           $(BUILD_DIR)/test_wire $(BUILD_DIR)/test_hooks $(BUILD_DIR)/test_mechanics \
           $(BUILD_DIR)/test_skills $(BUILD_DIR)/test_data $(BUILD_DIR)/test_content_core \
-          $(BUILD_DIR)/test_content_rules $(BUILD_DIR)/test_kits $(BUILD_DIR)/test_live_match
+          $(BUILD_DIR)/test_content_rules $(BUILD_DIR)/test_kits $(BUILD_DIR)/test_live_match \
+          $(BUILD_DIR)/test_cluster $(BUILD_DIR)/test_persist
 ifeq ($(UNAME_S),Linux)
   CTESTS += $(BUILD_DIR)/test_server
 endif
@@ -143,23 +147,23 @@ $(LIB_A): $(CORE_OBJS) $(RL_OBJS)
 	$(AR) rcs $@ $^
 
 $(LIB_SO): $(CORE_OBJS) $(RL_OBJS)
-	$(CC) -O3 -flto=auto -pthread -fno-semantic-interposition -Wl,-Bsymbolic -shared -o $@ $^ -lm
+	$(CC) -O3 -flto=auto -pthread -fno-semantic-interposition -Wl,-Bsymbolic -shared -o $@ $^ -lm -ldl
 
 $(ADDON): src/bindings/napi/addon.c $(CORE_OBJS) $(RL_OBJS)
 	@if [ ! -f "$(NODE_INC)/node_api.h" ]; then \
 		echo "ERROR: node_api.h not found at $(NODE_INC)/node_api.h (pass NODE_INC=/path/to/include/node)"; \
 		exit 1; \
 	fi
-	$(CC) $(DET_FLAGS) -pthread -Wl,-Bsymbolic -I"$(NODE_INC)" -DNAPI_VERSION=8 -shared -o $@ $< $(CORE_OBJS) $(RL_OBJS) -lm
+	$(CC) $(DET_FLAGS) -pthread -Wl,-Bsymbolic -I"$(NODE_INC)" -DNAPI_VERSION=8 -shared -o $@ $< $(CORE_OBJS) $(RL_OBJS) -lm -ldl
 
 $(SERVER): src/server_main.c $(LIB_A)
-	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -o $@
+	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -ldl -o $@
 
 $(BUILD_DIR)/test_%: test/c/test_%.c $(LIB_A)
-	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -o $@
+	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -ldl -o $@
 
 $(BUILD_DIR)/bench_%: test/bench/bench_%.c $(LIB_A)
-	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -o $@
+	$(CC) $(DET_FLAGS) -pthread $< $(LIB_A) -lm -ldl -o $@
 
 test: all
 	for t in $(CTESTS); do ./$$t; done

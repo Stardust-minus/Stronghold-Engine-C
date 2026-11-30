@@ -18,16 +18,62 @@ static void on_shutdown_signal(int sig) {
     }
 }
 
+static const char *role_to_str(ShServerRole r) {
+    switch (r) {
+        case SH_ROLE_STANDALONE:  return "standalone";
+        case SH_ROLE_INGRESS:     return "ingress";
+        case SH_ROLE_COORDINATOR: return "coordinator";
+        case SH_ROLE_GAME_NODE:   return "game-node";
+        default:                  return "standalone";
+    }
+}
+
+static bool parse_role_arg(const char *s, ShServerRole *out) {
+    if (!s || !s[0]) return false;
+    if (strcmp(s, "standalone") == 0)  { *out = SH_ROLE_STANDALONE;  return true; }
+    if (strcmp(s, "ingress") == 0)     { *out = SH_ROLE_INGRESS;     return true; }
+    if (strcmp(s, "coordinator") == 0) { *out = SH_ROLE_COORDINATOR; return true; }
+    if (strcmp(s, "game-node") == 0 || strcmp(s, "gamenode") == 0) {
+        *out = SH_ROLE_GAME_NODE;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_onoff_arg(const char *s, bool *out) {
+    if (!s || !s[0]) return false;
+    if (strcmp(s, "on") == 0 || strcmp(s, "true") == 0 || strcmp(s, "1") == 0) {
+        *out = true;
+        return true;
+    }
+    if (strcmp(s, "off") == 0 || strcmp(s, "false") == 0 || strcmp(s, "0") == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [options]\n"
-            "  --port <port>        TCP listen port (default: %u)\n"
-            "  --host <addr>        Bind address or 'any' / 'localhost' (default: any)\n"
-            "  --public <dir>       Static web assets directory (optional)\n"
-            "  --data <dir>         GameData JSON directory (optional; built-in synthetic if omitted)\n"
-            "  --max-conns <n>      Maximum concurrent sockets (default: %u)\n"
-            "  --threads <n>        Worker pool threads hint (default: 1)\n"
-            "  -h, --help           Show this help message\n",
+            "  --port <port>               TCP listen port (default: %u)\n"
+            "  --host <addr>               Bind address or 'any' / 'localhost' (default: any)\n"
+            "  --repo <dir>                Repo root containing public/, data/, shared/, server/sim/\n"
+            "  --public <dir>              Static web assets directory (optional)\n"
+            "  --data <dir>                GameData JSON directory (optional; built-in synthetic if omitted)\n"
+            "  --ws-compression <on|off>   Enable RFC 7692 permessage-deflate (default: on)\n"
+            "  --role <role>               standalone | ingress | coordinator | game-node (default: standalone)\n"
+            "  --node-id <id>              Cluster node identifier (default: node-1; env: ARK_NODE_ID)\n"
+            "  --cluster-secret <str>      Cluster HMAC secret (env: ARK_CLUSTER_SECRET)\n"
+            "  --identity-key <str>        Identity signing key/keyring (env: ARK_IDENTITY_SECRET)\n"
+            "  --result-key <str>          Match receipt signing key/keyring (env: ARK_RESULT_SECRET)\n"
+            "  --limit-file <path>         OnlineLimit hot-reload JSON file (env: ARK_ONLINE_LIMIT_FILE)\n"
+            "  --redis-url <url>           Redis/Valkey URL (env: REDIS_URL)\n"
+            "  --disk-persist <dir>        Atomic local disk persistence directory (env: ARK_PERSIST_DIR)\n"
+            "  --allow-healthz-all <on|off> Allow /healthz on ingress/game-node roles (default: off)\n"
+            "  --max-conns <n>             Maximum concurrent sockets (default: %u)\n"
+            "  --threads <n>               Worker pool threads hint (default: 1)\n"
+            "  -h, --help                  Show this help message\n",
             prog, SH_SERVER_DEFAULT_PORT, SH_SERVER_DEFAULT_MAX_CONNS);
 }
 
@@ -60,10 +106,41 @@ int main(int argc, char **argv) {
             cfg.port = (uint16_t)v;
         } else if (strcmp(arg, "--host") == 0 && i + 1 < argc) {
             cfg.bind_host = argv[++i];
+        } else if (strcmp(arg, "--repo") == 0 && i + 1 < argc) {
+            cfg.repo_dir = argv[++i];
         } else if (strcmp(arg, "--public") == 0 && i + 1 < argc) {
             cfg.public_dir = argv[++i];
         } else if (strcmp(arg, "--data") == 0 && i + 1 < argc) {
             cfg.data_dir = argv[++i];
+        } else if (strcmp(arg, "--ws-compression") == 0 && i + 1 < argc) {
+            if (!parse_onoff_arg(argv[++i], &cfg.ws_compression)) {
+                fprintf(stderr, "Invalid --ws-compression value (expected on|off)\n");
+                return 2;
+            }
+        } else if (strcmp(arg, "--role") == 0 && i + 1 < argc) {
+            if (!parse_role_arg(argv[++i], &cfg.role)) {
+                fprintf(stderr, "Invalid --role value (expected standalone|ingress|coordinator|game-node)\n");
+                return 2;
+            }
+        } else if (strcmp(arg, "--node-id") == 0 && i + 1 < argc) {
+            cfg.node_id = argv[++i];
+        } else if (strcmp(arg, "--cluster-secret") == 0 && i + 1 < argc) {
+            cfg.cluster_secret = argv[++i];
+        } else if (strcmp(arg, "--identity-key") == 0 && i + 1 < argc) {
+            cfg.identity_secret = argv[++i];
+        } else if (strcmp(arg, "--result-key") == 0 && i + 1 < argc) {
+            cfg.result_secret = argv[++i];
+        } else if (strcmp(arg, "--limit-file") == 0 && i + 1 < argc) {
+            cfg.limit_file = argv[++i];
+        } else if (strcmp(arg, "--redis-url") == 0 && i + 1 < argc) {
+            cfg.redis_url = argv[++i];
+        } else if (strcmp(arg, "--disk-persist") == 0 && i + 1 < argc) {
+            cfg.disk_persist_dir = argv[++i];
+        } else if (strcmp(arg, "--allow-healthz-all") == 0 && i + 1 < argc) {
+            if (!parse_onoff_arg(argv[++i], &cfg.allow_healthz_on_all_roles)) {
+                fprintf(stderr, "Invalid --allow-healthz-all value (expected on|off)\n");
+                return 2;
+            }
         } else if (strcmp(arg, "--max-conns") == 0 && i + 1 < argc) {
             uint32_t v = 0;
             if (!parse_u32_arg(argv[++i], &v) || v == 0u || v > 1000000u) {
@@ -83,6 +160,36 @@ int main(int argc, char **argv) {
             print_usage(argv[0]);
             return 2;
         }
+    }
+
+    /* Fall back to environment variables when CLI flags are omitted */
+    if (!cfg.cluster_secret) {
+        const char *env = getenv("ARK_CLUSTER_SECRET");
+        if (env && env[0]) cfg.cluster_secret = env;
+    }
+    if (!cfg.identity_secret) {
+        const char *env = getenv("ARK_IDENTITY_SECRET");
+        if (env && env[0]) cfg.identity_secret = env;
+    }
+    if (!cfg.result_secret) {
+        const char *env = getenv("ARK_RESULT_SECRET");
+        if (env && env[0]) cfg.result_secret = env;
+    }
+    if (!cfg.limit_file) {
+        const char *env = getenv("ARK_ONLINE_LIMIT_FILE");
+        if (env && env[0]) cfg.limit_file = env;
+    }
+    if (!cfg.redis_url) {
+        const char *env = getenv("REDIS_URL");
+        if (env && env[0]) cfg.redis_url = env;
+    }
+    if (!cfg.disk_persist_dir) {
+        const char *env = getenv("ARK_PERSIST_DIR");
+        if (env && env[0]) cfg.disk_persist_dir = env;
+    }
+    if (!cfg.node_id) {
+        const char *env = getenv("ARK_NODE_ID");
+        if (env && env[0]) cfg.node_id = env;
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -111,13 +218,17 @@ int main(int argc, char **argv) {
     ShServerStats init_st;
     sh_server_get_stats(srv, &init_st);
     fprintf(stdout,
-            "stronghold_server listening on port %u (max_conns=%u, threads=%u, data_loaded=%s, stages=%u, chess=%u%s%s)\n",
+            "stronghold_server listening on port %u (role=%s, ws_compression=%s, max_conns=%u, threads=%u, data_loaded=%s, stages=%u, chess=%u%s%s%s%s)\n",
             (unsigned)sh_server_port(srv),
+            role_to_str(cfg.role),
+            cfg.ws_compression ? "on" : "off",
             (unsigned)cfg.max_conns,
             (unsigned)cfg.worker_threads,
             init_st.data_loaded ? "true" : "false",
             (unsigned)init_st.stages,
             (unsigned)init_st.chess,
+            cfg.repo_dir ? ", repo=" : "",
+            cfg.repo_dir ? cfg.repo_dir : "",
             cfg.public_dir ? ", public=" : "",
             cfg.public_dir ? cfg.public_dir : "");
     fflush(stdout);

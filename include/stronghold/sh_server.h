@@ -60,11 +60,21 @@ typedef void (*ShServerClusterFrameFn)(
     const ShLinkFanoutTarget *targets,
     void *user_data);
 
+typedef enum ShServerRole {
+    SH_ROLE_STANDALONE  = 0,
+    SH_ROLE_INGRESS     = 1,
+    SH_ROLE_COORDINATOR = 2,
+    SH_ROLE_GAME_NODE   = 3
+} ShServerRole;
+
 typedef struct ShServerConfig {
     const char            *bind_host;          /* NULL / "" / "any" -> INADDR_ANY; "localhost" -> loopback */
     uint16_t               port;               /* 0 -> OS ephemeral port */
+    const char            *repo_dir;           /* Optional repo root (auto-populates public/data/shared/sim dirs) */
     const char            *public_dir;         /* Optional static asset directory (NULL disables static files) */
     const char            *data_dir;           /* Optional game data directory (NULL uses built-in synthetic data) */
+    const char            *shared_dir;         /* Optional /shared/ JS directory */
+    const char            *sim_dir;            /* Optional /sim/ JS directory */
     uint32_t               max_conns;          /* 0 -> SH_SERVER_DEFAULT_MAX_CONNS (16384) */
     uint32_t               worker_threads;     /* Optional worker thread hint */
     size_t                 ws_max_payload;     /* 0 -> 64 KiB */
@@ -76,6 +86,8 @@ typedef struct ShServerConfig {
     bool                   reuse_port;         /* Enable SO_REUSEPORT */
     bool                   bind_loopback;      /* Force INADDR_LOOPBACK when bind_host is NULL */
     bool                   disable_rate_limit; /* Disable per-connection token bucket (for benchmarks) */
+    bool                   ws_compression;     /* Enable RFC 7692 permessage-deflate (default: true) */
+    ShServerRole           role;               /* Server role (standalone|ingress|coordinator|game-node) */
     bool                   has_rate_limit_cfg;
     ShRateLimitConfig      rate_limit_cfg;
     bool                   has_lobby_caps;
@@ -84,6 +96,16 @@ typedef struct ShServerConfig {
     ShMmConfig             mm_cfg;
     ShServerClusterFrameFn on_cluster_frame;   /* Optional hook for /_cluster/link frames */
     void                  *user_data;
+
+    /* Production cluster auth, ops, persistence & identity fields (all default NULL/0/false) */
+    const char            *cluster_secret;     /* Shared cluster HMAC secret (--cluster-secret / ARK_CLUSTER_SECRET) */
+    const char            *identity_secret;    /* Identity keyring/secret (--identity-key / ARK_IDENTITY_SECRET) */
+    const char            *result_secret;      /* Receipt keyring/secret (--result-key / ARK_RESULT_SECRET) */
+    const char            *limit_file;         /* OnlineLimit hot-reload JSON file (--limit-file / ARK_ONLINE_LIMIT_FILE) */
+    const char            *redis_url;          /* Redis/Valkey URL (--redis-url / REDIS_URL) */
+    const char            *disk_persist_dir;   /* Atomic local disk persist dir (--disk-persist / ARK_PERSIST_DIR) */
+    const char            *node_id;            /* Node identifier (--node-id, default "node-1") */
+    bool                   allow_healthz_on_all_roles; /* Default false: ingress/game-node return 404 on /healthz */
 } ShServerConfig;
 
 typedef struct ShServerStats {
@@ -150,6 +172,9 @@ SH_API void sh_server_get_stats(const ShServer *srv, ShServerStats *out_stats);
 SH_API ShLobby      *sh_server_lobby(ShServer *srv);
 SH_API ShMatchmaker *sh_server_matchmaker(ShServer *srv);
 SH_API ShStateDelta *sh_server_state_delta(ShServer *srv);
+
+/* Thread-safe immediate OnlineLimit hot-reload trigger (wakes epoll reactor). */
+SH_API void          sh_server_poll_online_limit(ShServer *srv);
 
 /* =========================================================================
  * Zero-Alloc WebSocket Messaging & Single-Buffer Broadcast

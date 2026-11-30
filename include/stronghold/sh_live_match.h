@@ -35,6 +35,9 @@ extern "C" {
 
 #define SH_EMIT_ALL                 (-1)
 
+#define SH_LIVE_ID_MAX              64
+#define SH_LIVE_NAME_MAX            64
+
 #define SH_LIVE_CHECKPOINT_MAGIC    UINT32_C(0x53484C4D) /* "SHLM" */
 #define SH_LIVE_CHECKPOINT_VERSION  UINT32_C(1)
 
@@ -127,6 +130,7 @@ typedef struct ShMatchCmd {
     int32_t        c;          /* target board col (SH_BOARD_C0..SH_BOARD_C1) */
     uint8_t        dir;        /* ShDir (0..3) */
     int32_t        value;      /* speed (1/2/4), lock (-1 toggle, 0 off, 1 on), ready (0/1) */
+    uint32_t       rid;        /* optional client request id for m.private.ack */
 } ShMatchCmd;
 
 /* =========================================================================
@@ -154,6 +158,23 @@ typedef struct ShLiveSeat {
     int32_t        rounds_lost;
     int32_t        bot_refine_moves; /* cumulative sh_bot_refine_formation accepted moves */
     ShBattleResult last_result;
+
+    /* Browser wire metadata & per-match telemetry (appended for ABI compatibility) */
+    char           band_id_str[SH_LIVE_ID_MAX];
+    int32_t        gold_spent;
+    int32_t        refreshes;
+    int32_t        merges;
+    int32_t        items_equipped;
+    int32_t        lp_lost;
+    int32_t        perfect_rounds;
+    int32_t        eliminated_round;
+    double         total_dmg_dealt;
+    bool           connected;
+    bool           autoplay;
+    bool           revived;
+    bool           pending_death;
+    bool           speed_vote;
+    int32_t        emitted_unit_count;
 } ShLiveSeat;
 
 typedef struct ShLiveMatchConfig {
@@ -200,6 +221,19 @@ typedef struct ShLiveMatchConfig {
     int64_t                      combat_timeout_ms;  /* default 180000 */
     int64_t                      result_ms;          /* default 5000 */
     int64_t                      start_ms;           /* initial timestamp */
+
+    /* Optional browser wire metadata (NULL uses browser-valid defaults) */
+    const char                  *mode_id;            /* default "mode_single_funny" (1p) / "mode_coop_normal" */
+    const char                  *difficulty;         /* default "FUNNY" (1p) / "NORMAL" */
+    const char                  *stage_id;           /* default "act1autochess_m01" */
+    const char                  *boss_id;            /* default "boss_1" */
+    const char                  *hidden_boss_id;     /* default NULL */
+    int32_t                      hidden_round;       /* <= 0 defaults to max_rounds + 1 */
+    const char *const           *player_id_strs;     /* optional [num_players] canonical string playerIds */
+    const char *const           *player_names;       /* optional [num_players] display names */
+    const char *const           *band_id_strs;       /* optional [num_bands] string bandIds */
+    const char *const           *bond_id_strs;       /* optional [catalog->num_bonds] string bondIds */
+    const char *const           *item_id_strs;       /* optional [item_pool.num_items] string itemIds */
 } ShLiveMatchConfig;
 
 typedef struct ShLiveMatch {
@@ -246,6 +280,22 @@ typedef struct ShLiveMatch {
     /* Reusable scratch buffer for wire frame emission */
     char                  *emit_buf;
     size_t                 emit_buf_cap;
+
+    /* Browser wire metadata & per-seat string identities (appended for ABI compatibility) */
+    char                   mode_id[SH_LIVE_ID_MAX];
+    char                   difficulty[SH_LIVE_ID_MAX];
+    char                   stage_id[SH_LIVE_ID_MAX];
+    char                   boss_id[SH_LIVE_ID_MAX];
+    char                   hidden_boss_id[SH_LIVE_ID_MAX];
+    char                   player_ids[SH_MAX_PLAYER_CAPACITY][SH_LIVE_ID_MAX];
+    char                   player_names[SH_MAX_PLAYER_CAPACITY][SH_LIVE_NAME_MAX];
+    uint32_t               last_ack[SH_MAX_PLAYER_CAPACITY];
+    int32_t                hidden_round;
+    int32_t                setup_revision;
+    int64_t                match_started_ms;
+    uint32_t               battle_seq;
+    bool                   paused;
+    bool                   b_start_pending;
 } ShLiveMatch;
 
 /* =========================================================================
@@ -261,6 +311,11 @@ SH_API void          sh_live_match_destroy(ShLiveMatch *lm);
 /* Optional socket binding for ShStateDelta integration */
 SH_API void          sh_live_match_bind_socket(ShLiveMatch *lm, int32_t seat, uint32_t socket_id);
 SH_API void          sh_live_match_unbind_socket(ShLiveMatch *lm, int32_t seat);
+
+/* Optional per-seat string playerId and display name override */
+SH_API void          sh_live_match_set_player_identity(ShLiveMatch *lm, int32_t seat,
+                                                       const char *player_id_str,
+                                                       const char *name);
 
 /* =========================================================================
  * C2S Command Execution & Direct Raw JSON g.* Routing
@@ -300,6 +355,10 @@ SH_API size_t        sh_live_match_emit_public_json(const ShLiveMatch *lm, int64
                                                     char *buf, size_t cap);
 SH_API size_t        sh_live_match_emit_private_json(const ShLiveMatch *lm, int32_t seat,
                                                      char *buf, size_t cap);
+SH_API size_t        sh_live_match_emit_b_start_json(const ShLiveMatch *lm, int32_t seat,
+                                                     int64_t now_ms, char *buf, size_t cap);
+SH_API size_t        sh_live_match_emit_field_json(const ShLiveMatch *lm, int32_t seat,
+                                                   char *buf, size_t cap);
 SH_API size_t        sh_live_match_emit_result_json(const ShLiveMatch *lm,
                                                     char *buf, size_t cap);
 
