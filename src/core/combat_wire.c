@@ -752,7 +752,7 @@ size_t sh_wire_emit_sync(const ShBattle *b, const char *battle_id,
 }
 
 /* =========================================================================
- * C3. Direct Linear-Memory b.damage Encoder (server/sim/damageBoard.js)
+ * C3. Direct Linear-Memory m.damage Encoder (match damageBoard format)
  * ========================================================================= */
 
 typedef struct OpDmgRow {
@@ -765,35 +765,17 @@ typedef struct OpDmgRow {
     int32_t kills;
 } OpDmgRow;
 
-size_t sh_wire_emit_damage(const ShBattle *b, const char *field_id,
-                           const char *kind, int32_t round_num,
-                           const ShGameData *gd,
-                           char *out, size_t cap) {
-    ShBuf w;
-    buf_init(&w, out, cap);
-    if (!b) return buf_finish(&w);
-
-    BUF_LIT(&w, "{\"t\":\"b.damage\",\"fieldId\":");
-    buf_json_str(&w, field_id ? field_id : "");
-    BUF_LIT(&w, ",\"kind\":");
-    buf_json_str(&w, kind ? kind : "normal");
-    BUF_LIT(&w, ",\"round\":");
-    buf_i64(&w, round_num);
-    BUF_LIT(&w, ",\"gt\":");
-    buf_r3(&w, b->time);
-    BUF_LIT(&w, ",\"owners\":[");
-
+static void emit_owner_damage_row(ShBuf *w, const ShBattle *b, int32_t pi,
+                                  const char *pid_str, const char *pname_str,
+                                  int32_t seat_idx, const ShGameData *gd) {
     OpDmgRow ops[SH_MAX_ALLIES];
+    int32_t op_count = 0;
+    double other_dmg = 0.0;
+    double other_heal = 0.0;
+    double total_dmg = 0.0;
+    double total_heal = 0.0;
 
-    for (int32_t pi = 0; pi < b->player_count; pi++) {
-        if (pi > 0) buf_char(&w, ',');
-
-        int32_t op_count = 0;
-        double other_dmg = 0.0;
-        double other_heal = 0.0;
-        double total_dmg = 0.0;
-        double total_heal = 0.0;
-
+    if (b && pi >= 0 && pi < b->player_count) {
         /* Pass 1: collect primary operators belonging to player pi */
         for (int32_t i = 0; i < b->ally_count; i++) {
             int32_t slot = b->ally_slots[i];
@@ -837,69 +819,196 @@ size_t sh_wire_emit_damage(const ShBattle *b, const char *field_id,
                 other_heal += u->stat_heal;
             }
         }
+    }
 
-        for (int32_t j = 0; j < op_count; j++) {
-            total_dmg  += ops[j].dmg;
-            total_heal += ops[j].heal;
+    for (int32_t j = 0; j < op_count; j++) {
+        total_dmg  += ops[j].dmg;
+        total_heal += ops[j].heal;
+    }
+    total_dmg  += other_dmg;
+    total_heal += other_heal;
+
+    /* Insertion sort operators descending by damage, then healing, then id */
+    for (int32_t j = 1; j < op_count; j++) {
+        OpDmgRow key = ops[j];
+        int32_t k = j - 1;
+        while (k >= 0 &&
+               (ops[k].dmg < key.dmg ||
+                (ops[k].dmg == key.dmg && ops[k].heal < key.heal) ||
+                (ops[k].dmg == key.dmg && ops[k].heal == key.heal && ops[k].id > key.id))) {
+            ops[k + 1] = ops[k];
+            k--;
         }
-        total_dmg  += other_dmg;
-        total_heal += other_heal;
+        ops[k + 1] = key;
+    }
 
-        /* Insertion sort operators descending by damage, then healing, then id */
-        for (int32_t j = 1; j < op_count; j++) {
-            OpDmgRow key = ops[j];
-            int32_t k = j - 1;
-            while (k >= 0 &&
-                   (ops[k].dmg < key.dmg ||
-                    (ops[k].dmg == key.dmg && ops[k].heal < key.heal) ||
-                    (ops[k].dmg == key.dmg && ops[k].heal == key.heal && ops[k].id > key.id))) {
-                ops[k + 1] = ops[k];
-                k--;
-            }
-            ops[k + 1] = key;
+    char pid_fallback[32];
+    const char *pid_use = pid_str;
+    if (!pid_use || !pid_use[0]) {
+        ShBuf pb;
+        buf_init(&pb, pid_fallback, sizeof(pid_fallback));
+        if (b && pi >= 0 && pi < b->player_count) {
+            buf_i64(&pb, b->players[pi].id);
+        } else {
+            buf_i64(&pb, seat_idx >= 0 ? seat_idx : 0);
         }
+        buf_finish(&pb);
+        pid_use = pid_fallback;
+    }
 
-        BUF_LIT(&w, "{\"playerId\":\"");
-        buf_i64(&w, b->players[pi].id);
-        BUF_LIT(&w, "\",\"total\":");
-        buf_i64(&w, round_i64_nonneg(total_dmg));
-        BUF_LIT(&w, ",\"healing\":");
-        buf_i64(&w, round_i64_nonneg(total_heal));
-        BUF_LIT(&w, ",\"operators\":[");
+    BUF_LIT(w, "{\"playerId\":");
+    buf_json_str(w, pid_use);
+    if (pname_str && pname_str[0]) {
+        BUF_LIT(w, ",\"name\":");
+        buf_json_str(w, pname_str);
+    }
+    if (seat_idx >= 0) {
+        BUF_LIT(w, ",\"seat\":");
+        buf_i64(w, seat_idx);
+    }
+    BUF_LIT(w, ",\"total\":");
+    buf_i64(w, round_i64_nonneg(total_dmg));
+    BUF_LIT(w, ",\"healing\":");
+    buf_i64(w, round_i64_nonneg(total_heal));
+    BUF_LIT(w, ",\"seconds\":");
+    buf_r3(w, b ? b->time : 0.0);
+    BUF_LIT(w, ",\"operators\":[");
 
-        for (int32_t j = 0; j < op_count; j++) {
-            if (j > 0) buf_char(&w, ',');
-            const ShUnitDefEntry *def = gd ? sh_gd_get_unit(gd, ops[j].def_id) : NULL;
-            BUF_LIT(&w, "{\"id\":");
-            buf_i64(&w, ops[j].id);
-            BUF_LIT(&w, ",\"opId\":");
-            if (def && def->id_str[0]) {
-                buf_json_str(&w, def->id_str);
-            } else {
-                buf_char(&w, '"');
-                buf_i64(&w, ops[j].def_id);
-                buf_char(&w, '"');
-            }
-            BUF_LIT(&w, ",\"damage\":");
-            buf_i64(&w, round_i64_nonneg(ops[j].dmg));
-            BUF_LIT(&w, ",\"healing\":");
-            buf_i64(&w, round_i64_nonneg(ops[j].heal));
-            BUF_LIT(&w, ",\"kills\":");
-            buf_i64(&w, ops[j].kills);
-            BUF_LIT(&w, ",\"taken\":");
-            buf_i64(&w, round_i64_nonneg(ops[j].taken));
-            buf_char(&w, '}');
+    for (int32_t j = 0; j < op_count; j++) {
+        if (j > 0) buf_char(w, ',');
+        const ShUnitDefEntry *def = gd ? sh_gd_get_unit(gd, ops[j].def_id) : NULL;
+        char op_key[96];
+        ShBuf kb;
+        buf_init(&kb, op_key, sizeof(op_key));
+        BUF_LIT(&kb, "[\"");
+        for (const char *p = pid_use; *p; p++) {
+            if (*p != '"' && *p != '\\') buf_char(&kb, *p);
         }
+        BUF_LIT(&kb, "\",\"unit:");
+        buf_i64(&kb, ops[j].id);
+        BUF_LIT(&kb, "\"]");
+        buf_finish(&kb);
 
-        BUF_LIT(&w, "],\"otherDamage\":");
-        buf_i64(&w, round_i64_nonneg(other_dmg));
-        BUF_LIT(&w, ",\"otherHealing\":");
-        buf_i64(&w, round_i64_nonneg(other_heal));
-        buf_char(&w, '}');
+        BUF_LIT(w, "{\"key\":");
+        buf_json_str(w, op_key);
+        BUF_LIT(w, ",\"uid\":");
+        buf_i64(w, ops[j].id);
+        BUF_LIT(w, ",\"id\":");
+        buf_i64(w, ops[j].id);
+        BUF_LIT(w, ",\"defId\":");
+        if (def && def->id_str[0]) {
+            buf_json_str(w, def->id_str);
+        } else {
+            buf_char(w, '"');
+            buf_i64(w, ops[j].def_id);
+            buf_char(w, '"');
+        }
+        BUF_LIT(w, ",\"opId\":");
+        if (def && def->id_str[0]) {
+            buf_json_str(w, def->id_str);
+        } else {
+            buf_char(w, '"');
+            buf_i64(w, ops[j].def_id);
+            buf_char(w, '"');
+        }
+        BUF_LIT(w, ",\"damage\":");
+        buf_i64(w, round_i64_nonneg(ops[j].dmg));
+        BUF_LIT(w, ",\"healing\":");
+        buf_i64(w, round_i64_nonneg(ops[j].heal));
+        BUF_LIT(w, ",\"kills\":");
+        buf_i64(w, ops[j].kills);
+        BUF_LIT(w, ",\"taken\":");
+        buf_i64(w, round_i64_nonneg(ops[j].taken));
+        buf_char(w, '}');
+    }
+
+    BUF_LIT(w, "],\"otherDamage\":");
+    buf_i64(w, round_i64_nonneg(other_dmg));
+    BUF_LIT(w, ",\"otherHealing\":");
+    buf_i64(w, round_i64_nonneg(other_heal));
+    buf_char(w, '}');
+}
+
+size_t sh_wire_emit_match_damage(const ShBattle *b, const char *match_id,
+                                 const char *phase, int32_t round_num,
+                                 bool frozen,
+                                 const char *const *player_ids,
+                                 const char *const *player_names,
+                                 const int32_t *player_seats,
+                                 int32_t player_str_count,
+                                 const ShGameData *gd,
+                                 char *out, size_t cap) {
+    ShBuf w;
+    buf_init(&w, out, cap);
+    if (!b) return buf_finish(&w);
+
+    BUF_LIT(&w, "{\"t\":\"m.damage\",\"matchId\":");
+    buf_json_str(&w, match_id ? match_id : "");
+    BUF_LIT(&w, ",\"round\":");
+    buf_i64(&w, round_num > 0 ? round_num : 1);
+    BUF_LIT(&w, ",\"phase\":");
+    buf_json_str(&w, phase ? phase : "normal");
+    BUF_LIT(&w, ",\"status\":");
+    buf_json_str(&w, frozen ? "frozen" : "live");
+    BUF_LIT(&w, ",\"available\":true,\"owners\":[");
+
+    for (int32_t pi = 0; pi < b->player_count; pi++) {
+        if (pi > 0) buf_char(&w, ',');
+        const char *pid_s = (player_ids && pi < player_str_count) ? player_ids[pi] : NULL;
+        const char *pname_s = (player_names && pi < player_str_count) ? player_names[pi] : NULL;
+        int32_t seat_i = (player_seats && pi < player_str_count) ? player_seats[pi] : pi;
+        emit_owner_damage_row(&w, b, pi, pid_s, pname_s, seat_i, gd);
     }
 
     BUF_LIT(&w, "]}");
     return buf_finish(&w);
+}
+
+size_t sh_wire_emit_match_damage_multi(const ShBattle *const *battles,
+                                       int32_t seat_count,
+                                       const char *match_id,
+                                       const char *phase, int32_t round_num,
+                                       bool frozen,
+                                       const char *const *player_ids,
+                                       const char *const *player_names,
+                                       const ShGameData *gd,
+                                       char *out, size_t cap) {
+    ShBuf w;
+    buf_init(&w, out, cap);
+    if (!battles || seat_count <= 0) return buf_finish(&w);
+
+    BUF_LIT(&w, "{\"t\":\"m.damage\",\"matchId\":");
+    buf_json_str(&w, match_id ? match_id : "");
+    BUF_LIT(&w, ",\"round\":");
+    buf_i64(&w, round_num > 0 ? round_num : 1);
+    BUF_LIT(&w, ",\"phase\":");
+    buf_json_str(&w, phase ? phase : "normal");
+    BUF_LIT(&w, ",\"status\":");
+    buf_json_str(&w, frozen ? "frozen" : "live");
+    BUF_LIT(&w, ",\"available\":true,\"owners\":[");
+
+    bool first = true;
+    for (int32_t s = 0; s < seat_count; s++) {
+        const ShBattle *b = battles[s];
+        if (!b) continue;
+        if (!first) buf_char(&w, ',');
+        first = false;
+        const char *pid_s = player_ids ? player_ids[s] : NULL;
+        const char *pname_s = player_names ? player_names[s] : NULL;
+        emit_owner_damage_row(&w, b, 0, pid_s, pname_s, s, gd);
+    }
+
+    BUF_LIT(&w, "]}");
+    return buf_finish(&w);
+}
+
+size_t sh_wire_emit_damage(const ShBattle *b, const char *field_id,
+                           const char *kind, int32_t round_num,
+                           const ShGameData *gd,
+                           char *out, size_t cap) {
+    return sh_wire_emit_match_damage(b, field_id, kind, round_num,
+                                     b ? b->finished : false,
+                                     NULL, NULL, NULL, 0, gd, out, cap);
 }
 
 /* =========================================================================

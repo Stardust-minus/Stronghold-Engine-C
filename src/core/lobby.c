@@ -183,6 +183,49 @@ static const char *sh_diff_str(uint8_t d) {
     }
 }
 
+SH_API const char *sh_lobby_mode_id(uint8_t mode, uint8_t difficulty) {
+    if (mode == SH_ROOM_SOLO) {
+        switch (difficulty) {
+            case SH_DIFF_FUNNY:  return "mode_single_funny";
+            case SH_DIFF_NORMAL: return "mode_single_normal";
+            case SH_DIFF_HARD:   return "mode_single_hard";
+            case SH_DIFF_ABYSS:  return "mode_single_abyss";
+            default:             return "mode_single_funny";
+        }
+    }
+    switch (difficulty) {
+        case SH_DIFF_FUNNY:  return "mode_multi_funny";
+        case SH_DIFF_NORMAL: return "mode_multi_normal";
+        case SH_DIFF_HARD:   return "mode_multi_hard";
+        case SH_DIFF_ABYSS:  return "mode_multi_abyss";
+        default:             return "mode_multi_normal";
+    }
+}
+
+static bool sh_parse_mode_id(const char *mode_id, uint8_t *out_mode, uint8_t *out_diff) {
+    if (!mode_id || !mode_id[0]) return false;
+    uint8_t mode = SH_ROOM_COOP;
+    const char *suf = NULL;
+    if (strncmp(mode_id, "mode_single_", 12) == 0) {
+        mode = SH_ROOM_SOLO;
+        suf = mode_id + 12;
+    } else if (strncmp(mode_id, "mode_multi_", 11) == 0) {
+        mode = SH_ROOM_COOP;
+        suf = mode_id + 11;
+    } else {
+        return false;
+    }
+    uint8_t diff = SH_DIFF_NORMAL;
+    if (strcmp(suf, "funny") == 0)       diff = SH_DIFF_FUNNY;
+    else if (strcmp(suf, "normal") == 0) diff = SH_DIFF_NORMAL;
+    else if (strcmp(suf, "hard") == 0)   diff = SH_DIFF_HARD;
+    else if (strcmp(suf, "abyss") == 0)  diff = SH_DIFF_ABYSS;
+    else return false;
+    if (out_mode) *out_mode = mode;
+    if (out_diff) *out_diff = diff;
+    return true;
+}
+
 static void jb_experimental(ShJsonBuf *jb, uint32_t exp_flags, uint8_t mode, uint8_t capacity,
                             uint16_t hp_mul_x100, uint16_t atk_mul_x100) {
     uint32_t f = sh_exp_canonicalize(exp_flags, mode, capacity);
@@ -1601,7 +1644,17 @@ SH_API int32_t sh_lobby_create_room(ShLobby *lobby, int32_t host_session_idx,
     r->enemy_hp_mul_x100 = norm_mul(opts->enemy_hp_mul_x100);
     r->enemy_atk_mul_x100 = norm_mul(opts->enemy_atk_mul_x100);
     r->version_hash = opts->version_hash;
-    if (opts->version_str) sh_strlcpy_safe(r->version_str, sizeof(r->version_str), opts->version_str);
+    if (opts->version_str && opts->version_str[0]) {
+        sh_strlcpy_safe(r->version_str, sizeof(r->version_str), opts->version_str);
+    } else {
+        sh_strlcpy_safe(r->version_str, sizeof(r->version_str), SH_LOBBY_DEFAULT_VERSION);
+    }
+    if (opts->mode_id && opts->mode_id[0]) {
+        sh_strlcpy_safe(r->mode_id, sizeof(r->mode_id), opts->mode_id);
+    } else {
+        sh_strlcpy_safe(r->mode_id, sizeof(r->mode_id), sh_lobby_mode_id(mode, opts->difficulty));
+    }
+    r->solo_unlimited = (mode == SH_ROOM_SOLO && opts->solo_unlimited) ? 1u : 0u;
     r->test = opts->test ? 1u : 0u;
     r->modded = opts->modded ? 1u : 0u;
     r->ai_picks_last = (mode == SH_ROOM_COOP) ? 1u : 0u;
@@ -1718,7 +1771,12 @@ SH_API int32_t sh_lobby_create_matchmade_room(ShLobby *lobby, const int32_t *ses
     r->enemy_hp_mul_x100 = norm_mul(opts->enemy_hp_mul_x100);
     r->enemy_atk_mul_x100 = norm_mul(opts->enemy_atk_mul_x100);
     r->version_hash = opts->version_hash;
-    if (opts->version_str) sh_strlcpy_safe(r->version_str, sizeof(r->version_str), opts->version_str);
+    if (opts->version_str && opts->version_str[0]) {
+        sh_strlcpy_safe(r->version_str, sizeof(r->version_str), opts->version_str);
+    } else {
+        sh_strlcpy_safe(r->version_str, sizeof(r->version_str), SH_LOBBY_DEFAULT_VERSION);
+    }
+    sh_strlcpy_safe(r->mode_id, sizeof(r->mode_id), sh_lobby_mode_id(SH_ROOM_COOP, opts->difficulty));
     r->ai_picks_last = 1u;
     r->created_at_ms = now_ms;
     r->dirty_gen = 1u;
@@ -1769,6 +1827,7 @@ SH_API ShLobbyErr sh_lobby_join_room(ShLobby *lobby, int32_t session_idx, uint32
     s->is_spectator = 0u;
     s->in_match = 0u;
     s->last_seen_ms = now_ms;
+    r->version_vote_active = 0u;
     r->dirty_gen++;
     lobby_sync_listed(lobby, ridx);
     presence_sync_session(lobby, session_idx);
@@ -1830,6 +1889,7 @@ SH_API ShLobbyErr sh_lobby_leave_room(ShLobby *lobby, int32_t session_idx, int64
         if (out_disposed) *out_disposed = true;
         return SH_LOBBY_OK;
     }
+    r->version_vote_active = 0u;
     r->dirty_gen++;
     lobby_sync_listed(lobby, ridx);
     return SH_LOBBY_OK;
@@ -2031,6 +2091,9 @@ SH_API ShLobbyErr sh_lobby_start_match(ShLobby *lobby, int32_t room_idx, int64_t
     if (err != SH_LOBBY_OK) return err;
 
     r->in_match = 1u;
+    r->version_vote_active = 0u;
+    r->likes_active = 0u;
+    r->likes_player_count = 0u;
     r->match_addr_count = dedup_addrs(addrs, cnt, r->match_addrs);
     room_apply_match_delta(lobby, r, +1);
 
@@ -2066,6 +2129,20 @@ SH_API ShLobbyErr sh_lobby_end_match(ShLobby *lobby, int32_t room_idx, int64_t n
     room_apply_match_delta(lobby, r, -1);
     r->match_addr_count = 0u;
     r->in_match = 0u;
+
+    /* Snapshot human participants for post-match room.like */
+    r->likes_player_count = 0u;
+    memset(r->likes_counts, 0, sizeof(r->likes_counts));
+    memset(r->likes_given_mask, 0, sizeof(r->likes_given_mask));
+    for (uint8_t i = 0; i < r->capacity && r->likes_player_count < SH_LOBBY_MAX_SEATS; i++) {
+        const ShSeat *st = &r->seats[i];
+        if (st->occupied && !st->is_bot && st->player_id[0] != '\0') {
+            sh_strlcpy_safe(r->likes_players[r->likes_player_count],
+                            sizeof(r->likes_players[0]), st->player_id);
+            r->likes_player_count++;
+        }
+    }
+    r->likes_active = (r->likes_player_count > 0u) ? 1u : 0u;
 
     /* Free any seats marked `left` during the match; reset ready & reschedule grace for disconnected humans */
     for (uint8_t i = 0; i < r->capacity; i++) {
@@ -2186,8 +2263,453 @@ SH_API ShLobbyErr sh_lobby_become_spectator(ShLobby *lobby, int32_t session_idx)
     if (r->host_session_idx == session_idx) {
         room_migrate_host(r);
     }
+    r->version_vote_active = 0u;
     r->dirty_gen++;
     lobby_sync_listed(lobby, ridx);
+    return SH_LOBBY_OK;
+}
+
+static void room_unready_non_host(ShRoom *r) {
+    for (uint8_t i = 0; i < r->capacity; i++) {
+        ShSeat *st = &r->seats[i];
+        if (st->occupied && !st->is_bot && !st->left && st->session_idx != r->host_session_idx) {
+            st->ready = 0u;
+        }
+    }
+}
+
+SH_API ShLobbyErr sh_lobby_set_difficulty(ShLobby *lobby, int32_t host_session_idx, uint8_t difficulty) {
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    int32_t ridx = host->room_idx;
+    ShRoom *r = &lobby->rooms[ridx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
+    if (r->queued) return SH_LOBBY_ERR_QUEUED;
+    if (difficulty >= SH_DIFF_COUNT) return SH_LOBBY_ERR_BAD_TARGET;
+
+    const char *new_mid = sh_lobby_mode_id(r->mode, difficulty);
+    if (r->difficulty != difficulty || strcmp(r->mode_id, new_mid) != 0) {
+        r->difficulty = difficulty;
+        sh_strlcpy_safe(r->mode_id, sizeof(r->mode_id), new_mid);
+        room_unready_non_host(r);
+        r->dirty_gen++;
+        lobby_sync_listed(lobby, ridx);
+    }
+    return SH_LOBBY_OK;
+}
+
+static ShLobbyErr room_switch_mode_internal(ShLobby *lobby, int32_t ridx, uint8_t new_mode) {
+    ShRoom *r = &lobby->rooms[ridx];
+    if (new_mode != SH_ROOM_SOLO && new_mode != SH_ROOM_COOP) return SH_LOBBY_ERR_BAD_MSG;
+    if (r->mode == new_mode) return SH_LOBBY_OK;
+
+    if (new_mode == SH_ROOM_SOLO) {
+        if (r->active_human_count > 1u) return SH_LOBBY_ERR_ROOM_FULL;
+        /* Remove any bots before shrinking to solo capacity 1 */
+        uint32_t removed_bots = 0u;
+        for (uint8_t i = 0; i < r->capacity; i++) {
+            if (r->seats[i].occupied && r->seats[i].is_bot) {
+                memset(&r->seats[i], 0, sizeof(ShSeat));
+                r->seats[i].session_idx = -1;
+                if (r->filled_count > 0u) r->filled_count--;
+                if (r->bot_count > 0u) r->bot_count--;
+                if (lobby->total_bots > 0u) lobby->total_bots--;
+                removed_bots++;
+            }
+        }
+        if (removed_bots > 0u) {
+            room_apply_cap_delta(lobby, r, 0, -(int32_t)removed_bots);
+        }
+        /* Compact sole remaining human into seat 0 if needed */
+        if (!r->seats[0].occupied) {
+            for (uint8_t i = 1; i < r->capacity; i++) {
+                if (r->seats[i].occupied && !r->seats[i].is_bot) {
+                    r->seats[0] = r->seats[i];
+                    memset(&r->seats[i], 0, sizeof(ShSeat));
+                    r->seats[i].session_idx = -1;
+                    int32_t sidx = r->seats[0].session_idx;
+                    if (lobby_valid_session(lobby, sidx)) {
+                        lobby->sessions[sidx].seat_idx = 0;
+                    }
+                    break;
+                }
+            }
+        }
+        r->mode = SH_ROOM_SOLO;
+        r->capacity = 1u;
+        r->ai_picks_last = 0u;
+        r->ai_takeover = 0u;
+        r->listed = 0u;
+    } else {
+        r->mode = SH_ROOM_COOP;
+        r->capacity = SH_LOBBY_DEFAULT_CAPACITY;
+        r->ai_picks_last = 1u;
+        r->solo_unlimited = 0u;
+    }
+
+    r->exp_flags = sh_exp_canonicalize(r->exp_flags, r->mode, r->capacity);
+    sh_strlcpy_safe(r->mode_id, sizeof(r->mode_id), sh_lobby_mode_id(r->mode, r->difficulty));
+    room_unready_non_host(r);
+    r->dirty_gen++;
+    lobby_sync_listed(lobby, ridx);
+    return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_set_mode(ShLobby *lobby, int32_t host_session_idx, uint8_t new_mode) {
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    int32_t ridx = host->room_idx;
+    ShRoom *r = &lobby->rooms[ridx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
+    if (r->queued) return SH_LOBBY_ERR_QUEUED;
+    if (r->version_vote_active) return SH_LOBBY_ERR_VERSION_VOTE;
+    return room_switch_mode_internal(lobby, ridx, new_mode);
+}
+
+SH_API ShLobbyErr sh_lobby_set_mode_id(ShLobby *lobby, int32_t host_session_idx, const char *mode_id) {
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    int32_t ridx = host->room_idx;
+    ShRoom *r = &lobby->rooms[ridx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
+    if (r->queued) return SH_LOBBY_ERR_QUEUED;
+    if (r->version_vote_active) return SH_LOBBY_ERR_VERSION_VOTE;
+
+    uint8_t target_mode = r->mode;
+    uint8_t target_diff = r->difficulty;
+    if (!sh_parse_mode_id(mode_id, &target_mode, &target_diff)) {
+        return SH_LOBBY_ERR_BAD_TARGET;
+    }
+    if (target_mode != r->mode) {
+        ShLobbyErr merr = room_switch_mode_internal(lobby, ridx, target_mode);
+        if (merr != SH_LOBBY_OK) return merr;
+    }
+    const char *canon = sh_lobby_mode_id(r->mode, target_diff);
+    if (r->difficulty != target_diff || strcmp(r->mode_id, canon) != 0) {
+        r->difficulty = target_diff;
+        sh_strlcpy_safe(r->mode_id, sizeof(r->mode_id), canon);
+        room_unready_non_host(r);
+        r->dirty_gen++;
+        lobby_sync_listed(lobby, ridx);
+    }
+    return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_set_solo_unlimited(ShLobby *lobby, int32_t host_session_idx, bool on) {
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    if (host->is_spectator) return SH_LOBBY_ERR_SPECTATOR;
+    ShRoom *r = &lobby->rooms[host->room_idx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
+    if (r->mode != SH_ROOM_SOLO) return SH_LOBBY_ERR_BAD_TARGET;
+    uint8_t nv = on ? 1u : 0u;
+    if (r->solo_unlimited != nv) {
+        r->solo_unlimited = nv;
+        r->dirty_gen++;
+    }
+    return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_set_bot_band(ShLobby *lobby, int32_t host_session_idx, int8_t seat_idx, const char *band_id) {
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    ShRoom *r = &lobby->rooms[host->room_idx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
+    if (r->queued) return SH_LOBBY_ERR_QUEUED;
+    if (r->mode != SH_ROOM_COOP) return SH_LOBBY_ERR_BAD_TARGET;
+    if (seat_idx < 0 || seat_idx >= r->capacity) return SH_LOBBY_ERR_BAD_TARGET;
+    ShSeat *target = &r->seats[seat_idx];
+    if (!target->occupied || !target->is_bot) return SH_LOBBY_ERR_BAD_TARGET;
+
+    const char *want = (band_id && band_id[0] != '\0') ? band_id : "";
+    if (want[0] != '\0') {
+        for (uint8_t i = 0; i < r->capacity; i++) {
+            if ((int8_t)i == seat_idx) continue;
+            if (r->seats[i].occupied && r->seats[i].is_bot &&
+                strcmp(r->seats[i].band_id, want) == 0) {
+                return SH_LOBBY_ERR_BAD_TARGET;
+            }
+        }
+    }
+    if (strcmp(target->band_id, want) != 0) {
+        sh_strlcpy_safe(target->band_id, sizeof(target->band_id), want);
+        room_unready_non_host(r);
+        r->dirty_gen++;
+    }
+    return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_set_ai_picks_last(ShLobby *lobby, int32_t host_session_idx, bool on) {
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    ShRoom *r = &lobby->rooms[host->room_idx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
+    if (r->queued) return SH_LOBBY_ERR_QUEUED;
+    if (r->mode != SH_ROOM_COOP) return SH_LOBBY_ERR_BAD_TARGET;
+    uint8_t nv = on ? 1u : 0u;
+    if (r->ai_picks_last != nv) {
+        r->ai_picks_last = nv;
+        room_unready_non_host(r);
+        r->dirty_gen++;
+    }
+    return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_set_ai_takeover(ShLobby *lobby, int32_t host_session_idx, bool on) {
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    ShRoom *r = &lobby->rooms[host->room_idx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
+    if (r->mode != SH_ROOM_COOP || (on && r->modded)) return SH_LOBBY_ERR_BAD_TARGET;
+    uint8_t nv = on ? 1u : 0u;
+    if (r->ai_takeover != nv) {
+        r->ai_takeover = nv;
+        room_unready_non_host(r);
+        r->dirty_gen++;
+    }
+    return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_kick_seat(ShLobby *lobby, int32_t host_session_idx, int8_t seat_idx,
+                                     const char *opt_player_id, int64_t now_ms,
+                                     int32_t *out_kicked_session_idx) {
+    if (out_kicked_session_idx) *out_kicked_session_idx = -1;
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    ShRoom *r = &lobby->rooms[host->room_idx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
+    if (seat_idx < 0 || seat_idx >= r->capacity) return SH_LOBBY_ERR_BAD_TARGET;
+    const ShSeat *st = &r->seats[seat_idx];
+    if (!st->occupied || st->left || st->is_bot) return SH_LOBBY_ERR_BAD_TARGET;
+    if (opt_player_id && opt_player_id[0] != '\0' && strcmp(st->player_id, opt_player_id) != 0) {
+        return SH_LOBBY_ERR_BAD_TARGET;
+    }
+    if (st->session_idx == host_session_idx || st->session_idx < 0) return SH_LOBBY_ERR_BAD_TARGET;
+
+    int32_t target_sidx = st->session_idx;
+    if (out_kicked_session_idx) *out_kicked_session_idx = target_sidx;
+    return sh_lobby_leave_room(lobby, target_sidx, now_ms, NULL);
+}
+
+SH_API ShLobbyErr sh_lobby_remove_spectator(ShLobby *lobby, int32_t host_session_idx,
+                                            const char *player_id, int32_t *out_removed_session_idx) {
+    if (out_removed_session_idx) *out_removed_session_idx = -1;
+    if (!lobby_valid_session(lobby, host_session_idx) || !player_id || !player_id[0]) {
+        return SH_LOBBY_ERR_BAD_MSG;
+    }
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    ShRoom *r = &lobby->rooms[host->room_idx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+
+    const ShSpectator *sp = room_spec_cptr(r);
+    int32_t target_sidx = -1;
+    for (uint32_t i = 0; i < r->spectator_count; i++) {
+        if (strcmp(sp[i].player_id, player_id) == 0) {
+            target_sidx = sp[i].session_idx;
+            break;
+        }
+    }
+    if (target_sidx < 0) return SH_LOBBY_ERR_BAD_TARGET;
+    if (out_removed_session_idx) *out_removed_session_idx = target_sidx;
+    return sh_lobby_leave_room(lobby, target_sidx, 0, NULL);
+}
+
+SH_API ShLobbyErr sh_lobby_like(ShLobby *lobby, int32_t session_idx, const char *target_player_id,
+                                char *out_likes_json, size_t out_cap, int32_t *out_json_len) {
+    if (out_json_len) *out_json_len = 0;
+    if (!lobby_valid_session(lobby, session_idx) || !target_player_id || !target_player_id[0]) {
+        return SH_LOBBY_ERR_BAD_MSG;
+    }
+    const ShSession *s = &lobby->sessions[session_idx];
+    if (s->room_idx < 0 || !lobby_valid_room(lobby, s->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    ShRoom *r = &lobby->rooms[s->room_idx];
+    if (r->in_match || !r->likes_active) return SH_LOBBY_ERR_WRONG_PHASE;
+
+    int32_t from_i = -1;
+    int32_t to_i = -1;
+    for (uint8_t i = 0; i < r->likes_player_count; i++) {
+        if (strcmp(r->likes_players[i], s->player_id) == 0) from_i = (int32_t)i;
+        if (strcmp(r->likes_players[i], target_player_id) == 0) to_i = (int32_t)i;
+    }
+    if (from_i < 0) return s->is_spectator ? SH_LOBBY_ERR_SPECTATOR : SH_LOBBY_ERR_BAD_TARGET;
+    if (strcmp(s->player_id, target_player_id) == 0 || to_i < 0) return SH_LOBBY_ERR_BAD_TARGET;
+
+    uint32_t bit = UINT32_C(1) << (uint32_t)to_i;
+    if ((r->likes_given_mask[from_i] & bit) != 0u) return SH_LOBBY_ERR_ALREADY;
+
+    r->likes_given_mask[from_i] |= bit;
+    r->likes_counts[to_i]++;
+
+    if (out_likes_json && out_cap > 0u) {
+        ShJsonBuf jb = { .data = out_likes_json, .len = 0, .cap = out_cap, .heap = false, .oom = false };
+        jb_lit(&jb, "{\"t\":\"room.likes\",\"from\":");
+        jb_str(&jb, s->player_id);
+        jb_lit(&jb, ",\"to\":");
+        jb_str(&jb, target_player_id);
+        jb_lit(&jb, ",\"counts\":{");
+        bool first = true;
+        for (uint8_t i = 0; i < r->likes_player_count; i++) {
+            if (r->likes_counts[i] == 0u) continue;
+            if (!first) jb_char(&jb, ',');
+            first = false;
+            jb_str(&jb, r->likes_players[i]);
+            jb_char(&jb, ':');
+            jb_u64(&jb, r->likes_counts[i]);
+        }
+        jb_lit(&jb, "}}");
+        jb_finish(&jb);
+        if (out_json_len) *out_json_len = (int32_t)jb.len;
+    }
+    return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_set_content_ready(ShLobby *lobby, int32_t session_idx, const char *cs, bool ok) {
+    (void)cs;
+    if (!lobby_valid_session(lobby, session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *s = &lobby->sessions[session_idx];
+    if (s->room_idx < 0 || !lobby_valid_room(lobby, s->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    ShRoom *r = &lobby->rooms[s->room_idx];
+    if (!s->is_spectator && s->seat_idx >= 0 && s->seat_idx < r->capacity) {
+        ShSeat *st = &r->seats[s->seat_idx];
+        if (st->occupied && st->session_idx == session_idx) {
+            uint8_t ns = ok ? 0u : 2u;
+            if (st->content_state != ns) {
+                st->content_state = ns;
+                r->dirty_gen++;
+            }
+        }
+    }
+    return SH_LOBBY_OK;
+}
+
+static bool sh_version_supported(const char *version) {
+    return version && strcmp(version, SH_LOBBY_DEFAULT_VERSION) == 0;
+}
+
+SH_API ShLobbyErr sh_lobby_propose_version(ShLobby *lobby, int32_t host_session_idx, const char *version,
+                                           int64_t now_ms, bool *out_switched) {
+    if (out_switched) *out_switched = false;
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    if (host->is_spectator) return SH_LOBBY_ERR_SPECTATOR;
+    ShRoom *r = &lobby->rooms[host->room_idx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
+    if (r->queued) return SH_LOBBY_ERR_QUEUED;
+    if (!sh_version_supported(version)) return SH_LOBBY_ERR_VERSION_UNKNOWN;
+    const char *cur_ver = r->version_str[0] ? r->version_str : SH_LOBBY_DEFAULT_VERSION;
+    if (strcmp(cur_ver, version) == 0) return SH_LOBBY_ERR_ALREADY;
+    if (r->version_vote_active) return SH_LOBBY_ERR_VERSION_VOTE;
+
+    /* Check all active humans are connected */
+    uint8_t vcnt = 0u;
+    for (uint8_t i = 0; i < r->capacity; i++) {
+        const ShSeat *st = &r->seats[i];
+        if (!st->occupied || st->is_bot || st->left) continue;
+        if (!st->connected) return SH_LOBBY_ERR_NOT_READY;
+        vcnt++;
+    }
+    if (vcnt <= 1u) {
+        sh_strlcpy_safe(r->version_str, sizeof(r->version_str), version);
+        r->dirty_gen++;
+        if (out_switched) *out_switched = true;
+        return SH_LOBBY_OK;
+    }
+
+    r->version_vote_seq++;
+    if (r->version_vote_seq == 0u) r->version_vote_seq = 1u;
+    r->version_vote_active = 1u;
+    r->version_vote_id = r->version_vote_seq;
+    r->version_vote_expires_ms = now_ms + SH_VERSION_VOTE_MS_DEFAULT;
+    sh_strlcpy_safe(r->version_vote_proposer, sizeof(r->version_vote_proposer), host->player_id);
+    sh_strlcpy_safe(r->version_vote_target, sizeof(r->version_vote_target), version);
+    r->version_vote_voter_count = 0u;
+    r->version_vote_agreed_mask = 0u;
+    for (uint8_t i = 0; i < r->capacity && r->version_vote_voter_count < SH_LOBBY_MAX_SEATS; i++) {
+        const ShSeat *st = &r->seats[i];
+        if (!st->occupied || st->is_bot || st->left) continue;
+        uint8_t vi = r->version_vote_voter_count++;
+        sh_strlcpy_safe(r->version_vote_voters[vi], sizeof(r->version_vote_voters[0]), st->player_id);
+        if (st->session_idx == host_session_idx) {
+            r->version_vote_agreed_mask |= (UINT32_C(1) << vi);
+        }
+    }
+    r->dirty_gen++;
+    return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_version_vote(ShLobby *lobby, int32_t session_idx, uint32_t vote_id, bool agree,
+                                        int64_t now_ms, bool *out_switched, bool *out_declined) {
+    (void)now_ms;
+    if (out_switched) *out_switched = false;
+    if (out_declined) *out_declined = false;
+    if (!lobby_valid_session(lobby, session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *s = &lobby->sessions[session_idx];
+    if (s->room_idx < 0 || !lobby_valid_room(lobby, s->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    if (s->is_spectator) return SH_LOBBY_ERR_SPECTATOR;
+    ShRoom *r = &lobby->rooms[s->room_idx];
+    if (!r->version_vote_active) return SH_LOBBY_ERR_WRONG_PHASE;
+    if (r->version_vote_id != vote_id) return SH_LOBBY_ERR_BAD_TARGET;
+
+    int32_t vidx = -1;
+    for (uint8_t i = 0; i < r->version_vote_voter_count; i++) {
+        if (strcmp(r->version_vote_voters[i], s->player_id) == 0) {
+            vidx = (int32_t)i;
+            break;
+        }
+    }
+    if (vidx < 0) return SH_LOBBY_ERR_BAD_TARGET;
+
+    if (!agree) {
+        r->version_vote_active = 0u;
+        r->dirty_gen++;
+        if (out_declined) *out_declined = true;
+        return SH_LOBBY_OK;
+    }
+
+    r->version_vote_agreed_mask |= (UINT32_C(1) << (uint32_t)vidx);
+    uint32_t all_mask = (r->version_vote_voter_count >= 32u)
+                            ? UINT32_MAX
+                            : ((UINT32_C(1) << r->version_vote_voter_count) - 1u);
+    if ((r->version_vote_agreed_mask & all_mask) == all_mask) {
+        sh_strlcpy_safe(r->version_str, sizeof(r->version_str), r->version_vote_target);
+        r->version_vote_active = 0u;
+        room_unready_non_host(r);
+        if (out_switched) *out_switched = true;
+    }
+    r->dirty_gen++;
+    return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_cancel_version_vote(ShLobby *lobby, int32_t host_session_idx, uint32_t vote_id) {
+    if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    const ShSession *host = &lobby->sessions[host_session_idx];
+    if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
+    if (host->is_spectator) return SH_LOBBY_ERR_SPECTATOR;
+    ShRoom *r = &lobby->rooms[host->room_idx];
+    if (r->host_session_idx != host_session_idx) return SH_LOBBY_ERR_NOT_HOST;
+    if (!r->version_vote_active) return SH_LOBBY_ERR_WRONG_PHASE;
+    if (r->version_vote_id != vote_id) return SH_LOBBY_ERR_BAD_TARGET;
+    r->version_vote_active = 0u;
+    r->dirty_gen++;
     return SH_LOBBY_OK;
 }
 
@@ -2342,10 +2864,12 @@ SH_API int32_t sh_lobby_emit_presence_json(const ShLobby *lobby, uint64_t seq, i
 
 SH_API int32_t sh_lobby_emit_room_state_json(const ShLobby *lobby, int32_t room_idx, int64_t now_ms,
                                              char *buf, size_t cap) {
-    (void)now_ms;
     if (!lobby_valid_room(lobby, room_idx)) return -1;
     const ShRoom *r = &lobby->rooms[room_idx];
     ShJsonBuf jb = { .data = buf, .len = 0, .cap = cap, .heap = false, .oom = false };
+
+    const char *ver_str = (r->version_str[0] != '\0') ? r->version_str : SH_LOBBY_DEFAULT_VERSION;
+    const char *mid_str = (r->mode_id[0] != '\0') ? r->mode_id : sh_lobby_mode_id(r->mode, r->difficulty);
 
     jb_lit(&jb, "{\"t\":\"room.state\"");
     if (r->ai_takeover) {
@@ -2363,6 +2887,12 @@ SH_API int32_t sh_lobby_emit_room_state_json(const ShLobby *lobby, int32_t room_
     jb_lit(&jb, (r->mode == SH_ROOM_SOLO) ? "\"solo\"" : "\"coop\"");
     jb_lit(&jb, ",\"difficulty\":");
     jb_str(&jb, sh_diff_str(r->difficulty));
+    jb_lit(&jb, ",\"modeId\":");
+    jb_str(&jb, mid_str);
+    if (strcmp(ver_str, SH_LOBBY_DEFAULT_VERSION) != 0) {
+        jb_lit(&jb, ",\"version\":");
+        jb_str(&jb, ver_str);
+    }
     jb_lit(&jb, ",\"aiPicksLast\":");
     jb_lit(&jb, r->ai_picks_last ? "true" : "false");
     jb_lit(&jb, ",\"inMatch\":");
@@ -2373,7 +2903,9 @@ SH_API int32_t sh_lobby_emit_room_state_json(const ShLobby *lobby, int32_t room_
     jb_experimental(&jb, r->exp_flags, r->mode, r->capacity, r->enemy_hp_mul_x100, r->enemy_atk_mul_x100);
     jb_lit(&jb, ",\"revival\":{\"enabled\":");
     jb_lit(&jb, (r->mode == SH_ROOM_COOP && (r->exp_flags & SH_EXP_REVIVAL)) ? "true" : "false");
-    jb_lit(&jb, "},\"seats\":[");
+    jb_lit(&jb, "},\"content\":{\"cs\":");
+    jb_str(&jb, SH_LOBBY_VANILLA_CS);
+    jb_lit(&jb, ",\"vanilla\":true,\"plugins\":[]},\"seats\":[");
 
     uint8_t dto_slots = (r->mode == SH_ROOM_SOLO) ? SH_LOBBY_SOLO_DTO_SEATS : r->capacity;
     for (uint8_t i = 0; i < dto_slots; i++) {
@@ -2395,7 +2927,12 @@ SH_API int32_t sh_lobby_emit_room_state_json(const ShLobby *lobby, int32_t room_
         jb_lit(&jb, st->ready ? "true" : "false");
         jb_lit(&jb, ",\"connected\":");
         jb_lit(&jb, (st->connected && !st->left) ? "true" : "false");
-        jb_lit(&jb, ",\"revivalVote\":null");
+        jb_lit(&jb, ",\"revivalVote\":");
+        if (st->is_bot || st->revival_vote == 0u) {
+            jb_lit(&jb, "null");
+        } else {
+            jb_lit(&jb, (st->revival_vote == 2u) ? "true" : "false");
+        }
         if (st->is_bot) {
             jb_lit(&jb, ",\"band\":");
             if (st->band_id[0]) jb_str(&jb, st->band_id);
@@ -2421,11 +2958,34 @@ SH_API int32_t sh_lobby_emit_room_state_json(const ShLobby *lobby, int32_t room_
     }
     jb_char(&jb, ']');
 
-    if (r->version_hash != 0u && r->version_str[0] != '\0') {
+    if (r->version_vote_active) {
+        int64_t rem = (r->version_vote_expires_ms > now_ms) ? (r->version_vote_expires_ms - now_ms) : 0;
+        jb_lit(&jb, ",\"versionVote\":{\"id\":");
+        jb_u64(&jb, r->version_vote_id);
+        jb_lit(&jb, ",\"proposerId\":");
+        jb_str(&jb, r->version_vote_proposer);
         jb_lit(&jb, ",\"version\":");
-        jb_str(&jb, r->version_str);
+        jb_str(&jb, r->version_vote_target);
+        jb_lit(&jb, ",\"voters\":[");
+        for (uint8_t i = 0; i < r->version_vote_voter_count; i++) {
+            if (i > 0u) jb_char(&jb, ',');
+            jb_str(&jb, r->version_vote_voters[i]);
+        }
+        jb_lit(&jb, "],\"agreed\":[");
+        bool first_ag = true;
+        for (uint8_t i = 0; i < r->version_vote_voter_count; i++) {
+            if ((r->version_vote_agreed_mask & (UINT32_C(1) << i)) == 0u) continue;
+            if (!first_ag) jb_char(&jb, ',');
+            first_ag = false;
+            jb_str(&jb, r->version_vote_voters[i]);
+        }
+        jb_lit(&jb, "],\"remainingMs\":");
+        jb_i64(&jb, rem);
+        jb_char(&jb, '}');
     }
+
     if (r->test) jb_lit(&jb, ",\"test\":true");
+    if (r->solo_unlimited) jb_lit(&jb, ",\"soloUnlimited\":true");
     if (r->listed) jb_lit(&jb, ",\"listed\":true");
     jb_char(&jb, '}');
     jb_finish(&jb);

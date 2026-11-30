@@ -793,6 +793,128 @@ static void gar_catalog_load(GarrisonCatalog *cat, const char *data_dir) {
     ja_free(&a);
 }
 
+#define MAX_MOD_CATALOG 512
+
+typedef struct ModuleCatalogEntry {
+    char id[48];
+    ShBlackboard bb;
+    bool has_pot_below;
+    int32_t pot_min;
+    ShBlackboard bb_below;
+} ModuleCatalogEntry;
+
+typedef struct ModuleCatalog {
+    ModuleCatalogEntry entries[MAX_MOD_CATALOG];
+    int32_t count;
+} ModuleCatalog;
+
+static const ModuleCatalogEntry *mod_catalog_find(const ModuleCatalog *cat, const char *mid) {
+    if (!cat || !mid || !*mid) return NULL;
+    for (int32_t i = 0; i < cat->count; i++) {
+        if (strcmp(cat->entries[i].id, mid) == 0) return &cat->entries[i];
+    }
+    return NULL;
+}
+
+static void mod_catalog_merge_bb(const JsonArena *a, uint32_t bb_idx, ShBlackboard *dst) {
+    const JsonVal *ov = jv(a, bb_idx);
+    if (!ov || ov->type != JT_OBJ) return;
+    const JsonPair *pr = &a->pairs[ov->u.off];
+    for (uint32_t i = 0; i < ov->len; i++) {
+        const JsonVal *vv = jv(a, pr[i].val_idx);
+        if (vv && vv->type == JT_NUM) {
+            double existing = 0.0;
+            const char *key = a->strs + pr[i].key_off;
+            if (!sh_bb_get(dst, key, &existing)) {
+                sh_bb_set(dst, key, vv->u.num);
+            }
+        }
+    }
+}
+
+static void mod_catalog_ingest_modules_arr(ModuleCatalog *cat, const JsonArena *a, uint32_t mods_idx) {
+    const JsonVal *mv = jv(a, mods_idx);
+    if (!mv || mv->type != JT_ARR) return;
+    for (uint32_t mi = 0; mi < mv->len; mi++) {
+        uint32_t mo = a->elems[mv->u.off + mi];
+        const char *mid = jstr(a, jobj_get(a, mo, "uniEquipId"), NULL);
+        if (!mid || !*mid) continue;
+        int32_t idx = -1;
+        for (int32_t k = 0; k < cat->count; k++) {
+            if (strcmp(cat->entries[k].id, mid) == 0) { idx = k; break; }
+        }
+        if (idx < 0) {
+            if (cat->count >= MAX_MOD_CATALOG) continue;
+            idx = cat->count++;
+            memset(&cat->entries[idx], 0, sizeof(cat->entries[idx]));
+            snprintf(cat->entries[idx].id, sizeof(cat->entries[idx].id), "%s", mid);
+            sh_bb_init(&cat->entries[idx].bb);
+            sh_bb_init(&cat->entries[idx].bb_below);
+        }
+        ModuleCatalogEntry *e = &cat->entries[idx];
+        uint32_t tcs_idx = jobj_get(a, mo, "talentChanges");
+        const JsonVal *tcv = jv(a, tcs_idx);
+        if (!tcv || tcv->type != JT_ARR) continue;
+        for (uint32_t ti = 0; ti < tcv->len; ti++) {
+            uint32_t tc = a->elems[tcv->u.off + ti];
+            int32_t tidx = jint(a, jobj_get(a, tc, "talentIndex"), 0);
+            if (tidx != -1) continue;
+            mod_catalog_merge_bb(a, jobj_get(a, tc, "bb"), &e->bb);
+            uint32_t pb_idx = jobj_get(a, tc, "potBelow");
+            if (jv(a, pb_idx) && jv(a, pb_idx)->type == JT_OBJ) {
+                e->has_pot_below = true;
+                e->pot_min = jint(a, jobj_get(a, tc, "potMin"), 2);
+                mod_catalog_merge_bb(a, jobj_get(a, pb_idx, "bb"), &e->bb_below);
+            }
+        }
+    }
+}
+
+static void mod_catalog_load(ModuleCatalog *cat, const char *data_dir) {
+    memset(cat, 0, sizeof(*cat));
+    if (!data_dir || !*data_dir) return;
+    char path[512];
+    /* 1. chess.json */
+    snprintf(path, sizeof(path), "%s/chess.json", data_dir);
+    {
+        JsonArena a;
+        uint32_t root = UINT32_MAX;
+        if (json_load_file(path, &a, &root)) {
+            const JsonVal *rv = jv(&a, root);
+            if (rv && rv->type == JT_OBJ) {
+                const JsonPair *pairs = &a.pairs[rv->u.off];
+                for (uint32_t i = 0; i < rv->len; i++) {
+                    mod_catalog_ingest_modules_arr(cat, &a, jobj_get(&a, pairs[i].val_idx, "modules"));
+                }
+            }
+            ja_free(&a);
+        }
+    }
+    /* 2. backups.json -> units -> * -> forms -> * -> modules */
+    snprintf(path, sizeof(path), "%s/backups.json", data_dir);
+    {
+        JsonArena a;
+        uint32_t root = UINT32_MAX;
+        if (json_load_file(path, &a, &root)) {
+            uint32_t units_idx = jobj_get(&a, root, "units");
+            const JsonVal *uv = jv(&a, units_idx);
+            if (uv && uv->type == JT_OBJ) {
+                const JsonPair *upairs = &a.pairs[uv->u.off];
+                for (uint32_t i = 0; i < uv->len; i++) {
+                    uint32_t forms_idx = jobj_get(&a, upairs[i].val_idx, "forms");
+                    const JsonVal *fv = jv(&a, forms_idx);
+                    if (!fv || fv->type != JT_OBJ) continue;
+                    const JsonPair *fpairs = &a.pairs[fv->u.off];
+                    for (uint32_t j = 0; j < fv->len; j++) {
+                        mod_catalog_ingest_modules_arr(cat, &a, jobj_get(&a, fpairs[j].val_idx, "modules"));
+                    }
+                }
+            }
+            ja_free(&a);
+        }
+    }
+}
+
 static void compile_json_route(const JsonArena *a, uint32_t rt_idx, ShRouteSpec *out, double *sx, double *sy) {
     memset(out, 0, sizeof(*out));
     *sx = 0.0;
@@ -932,6 +1054,7 @@ typedef struct RunnerScratch {
     ShCombatSystemsCtx sys_ctx;
     ShDeviceManager dm;
     GarrisonCatalog gar_cat;
+    ModuleCatalog mod_cat;
 } RunnerScratch;
 
 static int32_t find_player_idx(char player_ids[SH_MAX_PLAYERS][32], int32_t count, const char *pid) {
@@ -996,13 +1119,14 @@ static void golden_pe_add_effect(GoldenPECtx *pe, int32_t pidx, const char *eid,
     if (strcmp(eid, "allybuff_select_11") == 0) {
         gp->heal_on_damaged += 50.0; gp->has_any = pe->any_active = true;
     } else if (strcmp(eid, "allybuff_select_13") == 0) {
-        if (bench_cnt >= 3) { gp->res_pen_flat += 20.0; gp->has_any = pe->any_active = true; }
+        (void)bench_cnt;
+        gp->res_pen_flat += 20.0; gp->has_any = pe->any_active = true;
     } else if (strcmp(eid, "allybuff_select_14") == 0) {
         gp->respawn_mul *= 0.5; gp->has_any = pe->any_active = true;
     } else if (strcmp(eid, "allybuff_select_18") == 0) {
         gp->full_hp_atk_pct += 0.3; gp->full_hp_def_pct += 0.3; gp->has_any = pe->any_active = true;
     } else if (strcmp(eid, "allybuff_select_19") == 0) {
-        if (bench_cnt <= 0) { gp->def_pen_pct += 0.3; gp->has_any = pe->any_active = true; }
+        gp->def_pen_pct += 0.3; gp->has_any = pe->any_active = true;
     } else if (strcmp(eid, "enemydebuff_select_1") == 0) {
         gp->en_all_atk_mul *= 0.95; gp->has_any = pe->any_active = true;
     } else if (strcmp(eid, "enemydebuff_select_2") == 0) {
@@ -1051,8 +1175,12 @@ static void golden_pe_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (!u->alive || u->side != SH_SIDE_ALLY || u->kind == SH_KIND_DEVICE) return;
     if (u->player_idx < 0 || u->player_idx >= SH_MAX_PLAYERS) return;
     const GoldenPEPlayer *gp = &pe->p[u->player_idx];
-    if (gp->heal_on_damaged > 0.0) {
-        sh_heal_unit(b, hc->target_slot, hc->target_slot, gp->heal_on_damaged, false);
+    if (hc->dmg_type == SH_DMG_ELEMENTAL) return;
+    if (gp->heal_on_damaged > 0.0 && u->deployed && u->hp > 0.0) {
+        sh_heal_unit(b, -1, hc->target_slot, gp->heal_on_damaged, false);
+    }
+    if (u->kind == SH_KIND_OP && (gp->full_hp_atk_pct > 0.0 || gp->full_hp_def_pct > 0.0)) {
+        golden_pe_sync_full_hp(b, pe);
     }
 }
 
@@ -1139,6 +1267,8 @@ static void golden_pe_apply_start(ShBattle *b, ShHookBus *bus, GoldenPECtx *pe) 
     sh_hooks_on(bus, SH_HOOK_DAMAGED, golden_pe_on_damaged, pe, 10, -1, false);
     sh_hooks_on(bus, SH_HOOK_TICK,    golden_pe_on_tick,    pe, 10, -1, false);
 }
+
+static bool g_dump_units = false;
 
 static bool run_one_scenario(const ShDataStore *ds, GridCache *gc, RunnerScratch *sc_ctx,
                              const JsonArena *a, uint32_t sc_idx,
@@ -1418,12 +1548,51 @@ static bool run_one_scenario(const ShDataStore *ds, GridCache *gc, RunnerScratch
                         }
                         ShTokenSpec tspec;
                         if (sh_token_spec_from_official_id(&tspec, tid)) {
+                            bool was_no_attack = tspec.profile.no_attack;
                             tspec.base = ubase;
                             tspec.profile = uprof;
+                            if (was_no_attack) tspec.profile.no_attack = true;
+                            if (strcmp(tid, "token_10017_skadi2_dedant") == 0) {
+                                tspec.life_sec = 30.0;
+                                tspec.respawn_delay = 25.0;
+                                tspec.heal_amount = 0.0;
+                            } else if (strcmp(tid, "token_10041_cathy_catsld") == 0) {
+                                tspec.countdown = true;
+                                tspec.life_sec = 0.0;
+                                tspec.uncapped_deploy = true;
+                                tspec.leaves_with_owner = false;
+                                tspec.persistent = true;
+                            }
                             tspec.ground = ground;
                             tspec.rel_range_count = rel_cnt;
                             if (rel_cnt > 0) memcpy(tspec.rel_range_rc, rel_rc, (size_t)(rel_cnt * 2) * sizeof(int32_t));
                             slot = sh_token_spawn(&sc_ctx->kit_rt.tokens, b, owner_slot, pidx, u_row, u_col, u_dir, &tspec);
+                            if (slot >= 0) {
+                                /* sh_token_spawn calls sh_battle_add_ally (which transforms coords & range_keys)
+                                 * then overwrites tile_r/c/x/y/dir with raw args; restore transformed field coords. */
+                                const ShPlayerState *tps = &b->players[pidx];
+                                int32_t fr = u_row, fc = u_col;
+                                ShDir fdir = u_dir;
+                                if (!tps->coords_field) {
+                                    if (b->cfg.kind == SH_BATTLE_BOSS || b->cfg.kind == SH_BATTLE_HIDDEN) {
+                                        if (fr >= 7) fr += SH_BOSS_ROW_OFFSET;
+                                        if (tps->mirror) {
+                                            fc = (SH_COLS - 1) - fc;
+                                            fdir = sh_mirror_dir(fdir);
+                                        }
+                                    } else {
+                                        fc += tps->col_offset;
+                                    }
+                                }
+                                ShUnit *tu = &b->units[slot];
+                                tu->tile_r = (int16_t)fr;
+                                tu->tile_c = (int16_t)fc;
+                                tu->home_r = (int16_t)fr;
+                                tu->home_c = (int16_t)fc;
+                                tu->x = (double)fc;
+                                tu->y = (double)fr;
+                                tu->dir = (uint8_t)fdir;
+                            }
                         } else {
                             slot = sh_battle_add_ally(b, pidx, SH_KIND_TOKEN, u_row, u_col, u_dir, ground,
                                                       &ubase, &uprof, NULL, rel_rc, rel_cnt);
@@ -1492,7 +1661,12 @@ static bool run_one_scenario(const ShDataStore *ds, GridCache *gc, RunnerScratch
                     sh_bb_init(&trait_bb);
                     sh_bb_init(&mod_bb);
                     fill_bb_from_json(a, jobj_get(a, res_idx, "traitBb"), &trait_bb);
-                    fill_bb_from_json(a, jobj_get(a, res_idx, "traitBb"), &mod_bb);
+                    if (mod_id_s && *mod_id_s && mod_stage > 0) {
+                        const ModuleCatalogEntry *me = mod_catalog_find(&sc_ctx->mod_cat, mod_id_s);
+                        if (me) {
+                            mod_bb = (me->has_pot_below && potential < me->pot_min) ? me->bb_below : me->bb;
+                        }
+                    }
                     if (subprof_s && subprof_s[0]) {
                         int32_t ptag = 0;
                         if (strcmp(subprof_s, "geek") == 0) ptag = 1;
@@ -1942,6 +2116,23 @@ static bool run_one_scenario(const ShDataStore *ds, GridCache *gc, RunnerScratch
             rep->unit_kills_diff += abs(u->stat_kills - exp_kills);
             sum_abs_udmg += fabs(llround(u->stat_dmg) - exp_udmg);
             sum_exp_udmg += fabs(exp_udmg);
+            if (g_dump_units) {
+                const char *edef = jstr(a, jobj_get(a, eu, "def"), "?");
+                double exp_uheal = jnum(a, jobj_get(a, eu, "heal"), 0.0);
+                double exp_utaken = jnum(a, jobj_get(a, eu, "taken"), 0.0);
+                int32_t exp_uatk = jint(a, jobj_get(a, eu, "attacks"), 0);
+                int32_t exp_ucast = jint(a, jobj_get(a, eu, "casts"), -1);
+                ShSkillRuntime *srt = sh_kit_skill_rt(&sc_ctx->kit_rt, slot);
+                int32_t act_cast = srt ? (int32_t)srt->activations : -1;
+                printf("    [%s u%02d %-18s] alive:%d->%d k:%2d->%-2d dmg:%7.0f->%-7.0f heal:%6.0f->%-6.0f tkn:%6.0f->%-6.0f atk:%3d->%-3d cast:%2d->%-2d\n",
+                       ep, ref_uid, edef, exp_alive, u->alive ? 1 : 0,
+                       exp_kills, u->stat_kills,
+                       exp_udmg, u->stat_dmg,
+                       exp_uheal, u->stat_heal,
+                       exp_utaken, u->stat_taken,
+                       exp_uatk, u->stat_attacks,
+                       exp_ucast, act_cast);
+            }
         }
     }
     rep->unit_dmg_rel_err = (sum_exp_udmg > 0.0) ? (sum_abs_udmg / sum_exp_udmg) : 0.0;
@@ -2078,6 +2269,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--specs") == 0 && i + 1 < argc) specs_path = argv[++i];
         else if (strcmp(argv[i], "--fast") == 0) fast_only = true;
         else if (strcmp(argv[i], "--verbose") == 0) verbose = true;
+        else if (strcmp(argv[i], "--units") == 0) g_dump_units = true;
         else if (strcmp(argv[i], "--fail-on-diff") == 0 || strcmp(argv[i], "--strict") == 0) fail_on_diff = true;
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("Usage: test_golden_c [--family <list>] [--scenario <substr>] [--fast] [--verbose] [--fail-on-diff|--strict] [--data-dir <dir>] [--specs <json>]\n");
@@ -2130,6 +2322,7 @@ int main(int argc, char **argv) {
     sh_opkit_registry_init(&scratch->opkit_reg);
     sh_opkits_register_all(&scratch->opkit_reg);
     gar_catalog_load(&scratch->gar_cat, data_dir);
+    mod_catalog_load(&scratch->mod_cat, data_dir);
 
     printf("=== Pure-C23 Standalone Golden Corpus Runner (Full 1:1 Modules) ===\n");
     printf("  Data loaded: %d stages, %d enemies, %d chess, %d items, %d bands, %d bosses, %d garrisons (%.1f ms)\n",

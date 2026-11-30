@@ -24,14 +24,14 @@ extern void sh_battle_kill_unit(ShBattle *b, int32_t unit_slot, int32_t killer_s
 #define OPA_WIND_CAP       32
 #define OPA_SHELL_CAP      16
 #define OPA_DREAD_CAP      1024
-#define OPA_MEANS_CAP      64
+#define OPA_MEANS_CAP      512
 #define OPA_BUBBLE_CAP     128
 #define OPA_FLOAT_CAP      128
 #define OPA_DOM_CAP        16
 #define OPA_BOMB_CAP       128
 #define OPA_HOD_MARK_CAP   256
 #define OPA_CARRY_CAP      16
-#define OPA_SPARE_CAP      8
+#define OPA_SPARE_CAP      32
 #define OPA_WATER_CAP      16
 #define OPA_INFL_CAP       64
 #define OPA_HL_ROUND_CAP   256
@@ -167,6 +167,9 @@ typedef struct OpADomEntry {
     int32_t unit_slot;
     int32_t unit_id;
     double aspd_cut;
+    int32_t cached_seq;
+    double cached_atk;
+    uint64_t cached_bits[(SH_TILES + 63) / 64];
 } OpADomEntry;
 
 /* Haruka Bubble & S3 Float DoT */
@@ -336,7 +339,19 @@ typedef struct OpADorothTrap {
     double chain_at; /* > 0 when S3 delayed chain trigger is scheduled */
 } OpADorothTrap;
 
+typedef struct OpADminonBurst {
+    bool active;
+    const ShBattle *battle;
+    int32_t src_slot;
+    int32_t src_id;
+    double cached_atk;
+    double scale;
+    double stun;
+    uint64_t field_bits[(SH_TILES + 63) / 64];
+} OpADminonBurst;
+
 #define OPA_DOROTH_TRAP_CAP 256
+#define OPA_DMINON_BURST_CAP 64
 
 static OpAUnitAux        g_opa_aux[OPA_AUX_CAP];
 static OpAMissSrc        g_opa_miss[OPA_MISS_SRC_CAP];
@@ -357,6 +372,7 @@ static OpACarriage       g_opa_carriages[64];
 static OpADorothTrap     g_opa_dtraps[OPA_DOROTH_TRAP_CAP];
 static OpAHighlandRound  g_opa_hl_rounds[OPA_HL_ROUND_CAP];
 static OpAHighlandStrike g_opa_hl_strikes[OPA_HL_STRIKE_CAP];
+static OpADminonBurst    g_opa_dm_bursts[OPA_DMINON_BURST_CAP];
 
 /* Common range grids */
 static const int32_t OPA_GRID_X1[26] = {
@@ -396,10 +412,10 @@ static const int32_t OPA_GRID_R3_3[24] = {
      0, 0,  0, 1,  0, 2,  0, 3,
     -1, 0, -1, 1, -1, 2, -1, 3
 };
-static const int32_t OPA_GRID_R3_6[16] = {
+static const int32_t OPA_GRID_R3_6[18] = {
      1, 0,  1, 1,  1, 2,
      0, 0,  0, 1,  0, 2,
-    -1, 0, -1, 1
+    -1, 0, -1, 1, -1, 2
 };
 static const int32_t OPA_GRID_R3_9[22] = {
      1, 0,  1, 1,  1, 2,  1, 3,
@@ -413,9 +429,6 @@ static const int32_t OPA_GRID_R3_10[30] = {
 };
 static const int32_t OPA_GRID_R3_12[16] = {
      1, 0,  1, 1,  0, 0,  0, 1,  0, 2,  0, 3, -1, 0, -1, 1
-};
-static const int32_t OPA_GRID_R3_13[12] = {
-     0, 0,  0, 1,  0, 2,  1, 0,  1, 1, -1, 0
 };
 static const int32_t OPA_GRID_R2_5[14] = {
      1, 1,  1, 2,  0, 0,  0, 1,  0, 2, -1, 1, -1, 2
@@ -635,6 +648,77 @@ static inline double opa_base_bat(const ShBattle *b, const ShUnit *u, double fal
     return (base && base->bat > 0.0) ? base->bat : fallback;
 }
 
+static void opa_sort_default(const ShBattle *b, int32_t src_slot, int32_t *slots, int32_t count) {
+    if (!b || !slots || count <= 1) return;
+    sh_kit_sort_targets(b, src_slot, slots, count, SH_SORT_NEAREST_GOAL);
+    int32_t tmp[SH_MAX_ENEMIES];
+    int32_t n = count < SH_MAX_ENEMIES ? count : SH_MAX_ENEMIES;
+    int32_t w = 0;
+    for (int32_t i = 0; i < n; i++) {
+        if (b->units[slots[i]].blocked_by == src_slot) tmp[w++] = slots[i];
+    }
+    for (int32_t i = 0; i < n; i++) {
+        if (b->units[slots[i]].blocked_by != src_slot) tmp[w++] = slots[i];
+    }
+    for (int32_t i = 0; i < n; i++) slots[i] = tmp[i];
+}
+
+static int32_t opa_pick_default_targets(const ShBattle *b, int32_t src_slot,
+                                        const int32_t *rel_rc, int32_t rel_count,
+                                        int32_t n, bool can_hit_fly, bool ground_only,
+                                        int32_t *out_slots) {
+    if (!b || !out_slots || n <= 0) return 0;
+    int32_t pool[SH_MAX_ENEMIES];
+    int32_t total = sh_kit_enemies_in_range(b, src_slot, rel_rc, rel_count,
+                                            can_hit_fly, ground_only, false,
+                                            pool, SH_MAX_ENEMIES);
+    /* Include enemies blocked by src when using own attack range (matches acquire_targets) */
+    if (!rel_rc && opa_valid_slot(b, src_slot)) {
+        const ShUnit *src = &b->units[src_slot];
+        if (src->blocking_count > 0 && src->ally_idx >= 0 && b->ally_ranges) {
+            const ShAllyRange *ar = &b->ally_ranges[src->ally_idx];
+            for (int32_t i = 0; i < src->blocking_count && total < SH_MAX_ENEMIES; i++) {
+                int32_t eslot = ar->blocking[i];
+                if (!opa_valid_slot(b, eslot)) continue;
+                const ShUnit *e = &b->units[eslot];
+                if (e->blocked_by != src_slot) continue;
+                if (!sh_kit_can_target_enemy(b, src, e, can_hit_fly, ground_only, false)) continue;
+                bool dup = false;
+                for (int32_t j = 0; j < total; j++) if (pool[j] == eslot) { dup = true; break; }
+                if (!dup) pool[total++] = eslot;
+            }
+        }
+    }
+    if (total <= 0) return 0;
+    opa_sort_default(b, src_slot, pool, total);
+    int32_t take = total < n ? total : n;
+    for (int32_t i = 0; i < take; i++) out_slots[i] = pool[i];
+    return take;
+}
+
+static void opa_sort_nearest_src(const ShBattle *b, int32_t src_slot, int32_t *slots, int32_t count) {
+    if (!b || !slots || count <= 1 || !opa_valid_slot(b, src_slot)) return;
+    opa_sort_default(b, src_slot, slots, count);
+    const ShUnit *src = &b->units[src_slot];
+    /* Stable insertion sort by (self_blocked, body_dist) preserving default tie-breakers */
+    for (int32_t i = 1; i < count; i++) {
+        int32_t s = slots[i];
+        const ShUnit *u = &b->units[s];
+        int32_t ub = (u->blocked_by == src_slot) ? 0 : 1;
+        double ud = sh_body_dist(u, src->x, src->y);
+        int32_t j = i - 1;
+        while (j >= 0) {
+            const ShUnit *v = &b->units[slots[j]];
+            int32_t vb = (v->blocked_by == src_slot) ? 0 : 1;
+            double vd = sh_body_dist(v, src->x, src->y);
+            if (vb < ub || (vb == ub && vd <= ud + 1e-12)) break;
+            slots[j + 1] = slots[j];
+            j--;
+        }
+        slots[j + 1] = s;
+    }
+}
+
 static void opa_save_profile(ShBattle *b, ShUnit *u) {
     ShAttackProfile *p = opa_profile_mut(b, u);
     OpAUnitAux *aux = opa_aux_get(b, u, true);
@@ -692,6 +776,7 @@ static void opa_release_blocked(ShBattle *b, ShUnit *u) {
     }
     u->blocking_count = 0;
     u->block_used = 0;
+    b->block_zone_dirty = true;
     b->block_gen++;
 }
 
@@ -713,9 +798,14 @@ static bool opa_move_redeploy(ShBattle *b, ShUnit *u, int32_t r, int32_t c, bool
     u->tile_c = (int16_t)c;
     u->x = (double)c;
     u->y = (double)r;
+    u->ground = (g->tiles[new_k].height == SH_HEIGHT_LOW);
     b->occ[new_k] = (int16_t)u->slot;
     u->deploy_seq = ++b->deploy_seq;
     u->aggro_seq = u->deploy_seq;
+    u->deployed_at = b->time;
+    memset(u->elem, 0, sizeof(u->elem));
+    u->burst_pending_mask = 0u;
+    b->block_zone_dirty = true;
     b->block_gen++;
     sh_unit_refresh_range(b, u);
     sh_unit_mark_dirty(u);
@@ -771,6 +861,22 @@ static bool opa_enemy_in_unit_range(const ShBattle *b, const ShUnit *u, const Sh
     if (!sh_grid_in_bounds(er, ec)) return false;
     int32_t k = er * SH_COLS + ec;
     return (ar->range_key_bits[k >> 6] & (UINT64_C(1) << (k & 63))) != 0u;
+}
+
+static int32_t opa_enemies_in_body_radius(const ShBattle *b, int32_t src_slot,
+                                          double cx, double cy, double radius,
+                                          bool can_hit_fly, bool ground_only,
+                                          int32_t *out_slots, int32_t max_out) {
+    if (!b || !out_slots || max_out <= 0 || !opa_valid_slot(b, src_slot)) return 0;
+    const ShUnit *src = &b->units[src_slot];
+    int32_t n = 0;
+    for (int32_t i = 0; i < b->enemy_count && n < max_out; i++) {
+        int32_t eslot = b->enemy_slots[i];
+        ShUnit *e = &b->units[eslot];
+        if (!sh_kit_can_target_enemy(b, src, e, can_hit_fly, ground_only, false)) continue;
+        if (sh_body_dist(e, cx, cy) <= radius + 1e-9) out_slots[n++] = eslot;
+    }
+    return n;
 }
 
 static bool opa_unit_on_range_bits(const ShUnit *u, const uint64_t *bits) {
@@ -1006,7 +1112,7 @@ static void aglna2_s1_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
     opa_save_profile(b, u);
     ShAttackProfile *p = opa_profile_mut(b, u);
     if (p) p->max_targets = (int32_t)fmax(1.0, floor(sh_kit_bb(u, "attack@max_target", 2.0)));
-    opa_apply_range(b, u, OPA_GRID_R3_6, 8);
+    opa_apply_range(b, u, OPA_GRID_R3_6, 9);
 }
 
 static void aglna2_s1_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *ud) {
@@ -1069,6 +1175,31 @@ static void aglna2_drop_marker(ShKitRuntime *rt, ShBattle *b, OpAUnitAux *aux) {
     aux->ai[4] = -1;
 }
 
+static void aglna2_s3_sync_targets(ShBattle *b, ShUnit *u) {
+    ShAttackProfile *p = opa_profile_mut(b, u);
+    if (!p) return;
+    int32_t max_t = (int32_t)fmax(1.0, floor(sh_kit_bb(u, "attack@max_target", 4.0)));
+    int32_t max_w = (int32_t)fmax(0.0, floor(sh_kit_bb(u, "attack@max_walk_target", (double)max_t)));
+    if (max_w >= max_t) {
+        p->max_targets = max_t;
+        return;
+    }
+    int32_t fly_cnt = 0;
+    for (int32_t i = 0; i < b->enemy_count; i++) {
+        ShUnit *e = &b->units[b->enemy_slots[i]];
+        if (!sh_kit_can_target_enemy(b, u, e, true, false, false)) continue;
+        if (!sh_unit_is_flying_fast(b, e)) continue;
+        if (e->blocked_by == u->slot || opa_enemy_in_unit_range(b, u, e)) {
+            fly_cnt++;
+            if (max_w + fly_cnt >= max_t) break;
+        }
+    }
+    int32_t eff = max_w + fly_cnt;
+    if (eff > max_t) eff = max_t;
+    if (eff < 1) eff = 1;
+    p->max_targets = eff;
+}
+
 static void aglna2_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
     (void)sk; (void)ud;
     opa_release_blocked(b, u);
@@ -1089,14 +1220,64 @@ static void aglna2_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
         if (!dup && cn < 32) { comb[cn*2] = r; comb[cn*2+1] = c; cn++; }
     }
     opa_apply_range(b, u, comb, cn);
+    aglna2_s3_sync_targets(b, u);
     OpAUnitAux *aux = opa_aux_get(b, u, true);
     if (aux) {
         aux->ai[1] = u->tile_r; /* home r */
         aux->ai[2] = u->tile_c; /* home c */
         aux->ai[3] = u->dir;    /* home dir */
         aux->ai[4] = -1;        /* marker slot */
+        aux->ai[5] = 0;         /* in-flight flag */
         aux->af[0] = 0.0;       /* move check acc */
+        aux->af[1] = 0.0;       /* flight arrive time */
     }
+}
+
+static bool aglna2_s3_pick_move(ShBattle *b, ShUnit *u, OpAUnitAux *aux, int32_t *out_r, int32_t *out_c) {
+    int32_t ext = sh_unit_stats_fast(b, u)->base_range_extend;
+    int32_t keys[64];
+    int32_t kn = sh_absolute_range_keys(OPA_GRID_R3_9, 11, aux->ai[1], aux->ai[2], (ShDir)aux->ai[3], ext, keys, 64);
+    const ShGrid *g = sh_battle_grid_ro(b);
+    if (!g) return false;
+    int32_t block_cap = sh_unit_stats_fast(b, u)->block_cnt;
+    int32_t cands[128];
+    int32_t cn = 0;
+    for (int32_t i = 0; i < b->enemy_count && cn < 128; i++) {
+        ShUnit *e = &b->units[b->enemy_slots[i]];
+        if (!sh_kit_can_target_enemy(b, u, e, true, false, false)) continue;
+        if (!sh_unit_is_flying_fast(b, e) || e->blocked_by >= 0) continue;
+        uint64_t ef = sh_unit_stats_fast(b, e)->flags;
+        if (ef & (SH_FLAG_UNBLOCKABLE | SH_FLAG_LEVITATE | SH_FLAG_FEAR | SH_FLAG_ATTRACT)) continue;
+        if (e->block_weight > block_cap) continue;
+        bool in_orig = false;
+        for (int32_t k = 0; k < kn; k++) {
+            int32_t kr = keys[k] / SH_COLS, kc = keys[k] % SH_COLS;
+            if (sh_body_on_tile(e, kr, kc)) { in_orig = true; break; }
+        }
+        if (in_orig) cands[cn++] = e->slot;
+    }
+    if (cn <= 0) return false;
+    opa_sort_default(b, u->slot, cands, cn);
+    for (int32_t ci = 0; ci < cn; ci++) {
+        ShUnit *e = &b->units[cands[ci]];
+        int32_t er = sh_js_round_i32_fast(e->y), ec = sh_js_round_i32_fast(e->x);
+        if (!sh_grid_in_rect(g, er, ec) || (er == u->tile_r && ec == u->tile_c)) continue;
+        int32_t ek = er * SH_COLS + ec;
+        const ShTile *tl = &g->tiles[ek];
+        if (tl->pass == SH_PASS_NONE || tl->special != SH_SPECIAL_NONE) continue;
+        bool has_down = false;
+        for (int32_t ai = 0; ai < b->ally_count; ai++) {
+            const ShUnit *al = &b->units[b->ally_slots[ai]];
+            if (!al->alive && al->down_at_home && al->home_r == er && al->home_c == ec) { has_down = true; break; }
+        }
+        if (has_down) continue;
+        int32_t occ = b->occ[ek];
+        if (occ >= 0 && occ != aux->ai[4] && b->units[occ].alive) continue;
+        *out_r = er;
+        *out_c = ec;
+        return true;
+    }
+    return false;
 }
 
 static void aglna2_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt, void *ud) {
@@ -1104,6 +1285,7 @@ static void aglna2_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     OpAUnitAux *aux = opa_aux_get(b, u, false);
     if (!rt || !aux || !sh_kit_unit_up(u)) return;
+    aglna2_s3_sync_targets(b, u);
 
     double aspd_b = sh_kit_bb(u, "aglna2_s_3[blocked].attack_speed", 25.0);
     double aspd_u = sh_kit_bb(u, "aglna2_s_3[unblocked].attack_speed", 0.0);
@@ -1132,32 +1314,12 @@ static void aglna2_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
         }
     }
 
-    /* Fly to an unblocked blockable flyer in original 3-9 every 0.1s while blocking nothing */
-    aux->af[0] += dt;
-    if (aux->af[0] >= 0.1 - 1e-9 && u->blocking_count == 0 && opa_unit_can_act(b, u)) {
-        aux->af[0] = 0.0;
-        int32_t keys[32];
-        int32_t kn = sh_absolute_range_keys(OPA_GRID_R3_9, 11, aux->ai[1], aux->ai[2], (ShDir)aux->ai[3], 0, keys, 32);
-        const ShGrid *g = sh_battle_grid_ro(b);
-        int32_t block_cap = sh_unit_stats_fast(b, u)->block_cnt;
-        for (int32_t i = 0; i < b->enemy_count; i++) {
-            ShUnit *e = &b->units[b->enemy_slots[i]];
-            if (!sh_kit_can_target_enemy(b, u, e, true, false, false)) continue;
-            if (!sh_unit_is_flying_fast(b, e) || e->blocked_by >= 0) continue;
-            uint64_t ef = sh_unit_stats_fast(b, e)->flags;
-            if (ef & (SH_FLAG_UNBLOCKABLE | SH_FLAG_LEVITATE | SH_FLAG_FEAR | SH_FLAG_ATTRACT)) continue;
-            if (e->block_weight > block_cap) continue;
-            int32_t er = (int32_t)llround(e->y), ec = (int32_t)llround(e->x);
-            if (!g || !sh_grid_in_rect(g, er, ec)) continue;
-            if (er == u->tile_r && ec == u->tile_c) continue;
-            int32_t ek = er * SH_COLS + ec;
-            bool in_orig = false;
-            for (int32_t k = 0; k < kn; k++) if (keys[k] == ek) { in_orig = true; break; }
-            if (!in_orig) continue;
-            const ShTile *tl = &g->tiles[ek];
-            if (tl->pass == SH_PASS_NONE || tl->special != SH_SPECIAL_NONE) continue;
-            int32_t occ = b->occ[ek];
-            if (occ >= 0 && occ != aux->ai[4] && b->units[occ].alive) continue;
+    /* Complete in-flight S3 movement on arrival (re-picking best flyer target as in JS) */
+    if (aux->ai[5] && b->time + 1e-9 >= aux->af[1]) {
+        aux->ai[5] = 0;
+        sh_kit_remove_buff_tag(b, u->slot, "aglna2:move");
+        int32_t er = 0, ec = 0;
+        if (aglna2_s3_pick_move(b, u, aux, &er, &ec)) {
             bool home = (er == aux->ai[1] && ec == aux->ai[2]);
             if (home) aglna2_drop_marker(rt, b, aux);
             if (opa_move_redeploy(b, u, er, ec, false)) {
@@ -1179,7 +1341,22 @@ static void aglna2_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
                     }
                 }
             }
-            break;
+        }
+    }
+
+    /* Fly to an unblocked blockable flyer in original 3-9 every 0.1s while blocking nothing */
+    aux->af[0] += dt;
+    if (aux->af[0] >= 0.1 - 1e-9 && !aux->ai[5] && u->blocking_count == 0 && opa_unit_can_act(b, u)) {
+        aux->af[0] = 0.0;
+        int32_t er = 0, ec = 0;
+        if (aglna2_s3_pick_move(b, u, aux, &er, &ec)) {
+            double dur = sh_hypot((double)(er - u->tile_r), (double)(ec - u->tile_c)) / 2.0;
+            aux->ai[5] = 1;
+            aux->af[1] = b->time + dur;
+            opa_release_blocked(b, u);
+            ShKitBuffSpec mv = {0};
+            mv.flags = SH_FLAG_DISARM | SH_FLAG_INVULNERABLE | SH_FLAG_NO_HEAL | SH_FLAG_NO_BLOCK;
+            sh_kit_add_timed_buff(b, u->slot, u->slot, "aglna2:move", dur + 1.0, &mv);
         }
     }
 }
@@ -1190,7 +1367,9 @@ static void aglna2_s3_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
     OpAUnitAux *aux = opa_aux_get(b, u, false);
     sh_kit_remove_buff_tag(b, u->slot, "skill:aglna2:blocked");
     sh_kit_remove_buff_tag(b, u->slot, "skill:aglna2:unblocked");
+    sh_kit_remove_buff_tag(b, u->slot, "aglna2:move");
     if (aux) {
+        aux->ai[5] = 0;
         aglna2_drop_marker(rt, b, aux);
         if (reason != SH_SK_END_DEATH && sh_kit_unit_up(u) &&
             (u->tile_r != aux->ai[1] || u->tile_c != aux->ai[2])) {
@@ -1202,6 +1381,73 @@ static void aglna2_s3_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
     opa_release_blocked(b, u);
 }
 
+static void aglna2_fire_t1_extra(ShBattle *b, ShUnit *u, ShUnit *e) {
+    if (!b || !u || !e || !sh_kit_unit_up(u)) return;
+    if (e->side != SH_SIDE_ENEMY || !e->alive || e->hp <= 0.0) return;
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (!st || (st->flags & (SH_KIT_ST_FLAG_USER_BASE << 2))) return;
+    double mass_lim = sh_kit_talent_bb(u, 0, "mass_level", 3.0);
+    double hi = sh_kit_talent_bb(u, 0, "atk_scale_hi", 0.45);
+    double lo = sh_kit_talent_bb(u, 0, "atk_scale_lo", 0.30);
+    double sc = sh_unit_stats_fast(b, e)->mass_level <= mass_lim ? hi : lo;
+    if (sc > 0.0) {
+        st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 2);
+        ShKitDmgOpts o;
+        sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, sc);
+        o.is_talent = true;
+        sh_kit_deal_damage(b, u->slot, e->slot, &o);
+        st->flags &= ~(SH_KIT_ST_FLAG_USER_BASE << 2);
+    }
+}
+
+static void aglna2_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !opa_valid_slot(b, slot) || !opa_valid_slot(b, hc->target_slot)) return;
+    if (hc->dmg_type == SH_DMG_ELEMENTAL) return;
+    ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (!st || (st->flags & (SH_KIT_ST_FLAG_USER_BASE << 2))) return;
+    OpAUnitAux *aux = opa_aux_get(b, u, false);
+    if (aux) {
+        for (int32_t i = 0; i < aux->id_count; i++) {
+            if (aux->ids[i] == hc->target_slot) {
+                aux->ids[i] = aux->ids[--aux->id_count];
+                break;
+            }
+        }
+    }
+    aglna2_fire_t1_extra(b, u, &b->units[hc->target_slot]);
+}
+
+static void aglna2_on_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !opa_valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    OpAUnitAux *aux = opa_aux_get(b, u, false);
+    if (!aux || aux->id_count <= 0) return;
+    int32_t pending[32];
+    int32_t pn = aux->id_count < 32 ? aux->id_count : 32;
+    for (int32_t i = 0; i < pn; i++) pending[i] = aux->ids[i];
+    aux->id_count = 0;
+    for (int32_t i = 0; i < pn; i++) {
+        if (opa_valid_slot(b, pending[i])) {
+            aglna2_fire_t1_extra(b, u, &b->units[pending[i]]);
+        }
+    }
+}
+
+static void aglna2_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || hc->value > 0.5 || !opa_valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (st && st->i[0] == 1 && rt && sh_kit_unit_up(u)) {
+        ShSkillRuntime *sk = sh_kit_skill_rt(rt, slot);
+        if (sk && !sk->active) sh_skill_rt_cast(sk, b, u);
+    }
+}
+
 static void aglna2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     (void)hc;
     int32_t slot = (int32_t)(intptr_t)ud;
@@ -1210,38 +1456,25 @@ static void aglna2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     ShOpKitState *st = sh_kit_state_unit(u);
     if (!st) return;
 
-    /* T1 bonus arts on native attack delta */
-    if (sh_kit_unit_up(u) && u->stat_attacks > st->i[3]) {
-        st->i[3] = u->stat_attacks;
-        int32_t tgt_slots[4];
-        int32_t tn = sh_kit_pick_n_targets(b, slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, true, false, tgt_slots);
-        if (tn > 0) {
-            ShUnit *e = &b->units[tgt_slots[0]];
-            double mass_lim = sh_kit_talent_bb(u, 0, "mass_level", 3.0);
-            double hi = sh_kit_talent_bb(u, 0, "atk_scale_hi", 0.45);
-            double lo = sh_kit_talent_bb(u, 0, "atk_scale_lo", 0.30);
-            double sc = sh_unit_stats_fast(b, e)->mass_level <= mass_lim ? hi : lo;
-            if (sc > 0.0) {
-                ShKitDmgOpts o;
-                sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, sc);
-                o.is_talent = true;
-                o.emit_hooks = false;
-                sh_kit_deal_damage(b, slot, e->slot, &o);
-            }
-        }
-    }
-
-    /* T1 Weightless aura while airborne */
+    /* T1 Weightless aura while airborne (non-stacking across multiple sources; expires naturally when uncovered) */
     bool airborne = sh_kit_unit_up(u) && ((sh_unit_stats_fast(b, u)->flags & SH_FLAG_LIFTOFF) != 0u);
-    char wkey[40];
-    snprintf(wkey, sizeof(wkey), "aglna2:weightless:%d", u->id);
+    if (!airborne) return;
+    uint32_t wkh = sh_key_hash("aglna2:weightless");
     for (int32_t i = 0; i < b->enemy_count; i++) {
         ShUnit *e = &b->units[b->enemy_slots[i]];
-        bool want = airborne && e->alive && sh_kit_can_target_enemy(b, u, e, true, false, false) &&
-                    opa_enemy_in_unit_range(b, u, e);
-        ShKitBuffSpec ws = {0};
-        ws.mass_flat = -1.0;
-        sh_kit_hold_buff(b, e->slot, slot, wkey, want, &ws);
+        if (!e->alive || !sh_kit_can_target_enemy(b, u, e, true, false, false) ||
+            !opa_enemy_in_unit_range(b, u, e)) continue;
+        int32_t bi = sh_unit_find_buff(b, e, wkh);
+        if (bi < 0) {
+            ShKitBuffSpec ws = {0};
+            ws.mass_flat = -1.0;
+            sh_kit_add_timed_buff(b, e->slot, slot, "aglna2:weightless", SH_KIT_PROTECT_TICK_HOLD, &ws);
+        } else {
+            int16_t bid = e->buff_ids[bi];
+            if (bid >= 0 && bid < b->buff_pool_cap && b->buff_pool[bid].time_left < SH_KIT_PROTECT_TICK_HOLD) {
+                b->buff_pool[bid].time_left = SH_KIT_PROTECT_TICK_HOLD;
+            }
+        }
     }
 }
 
@@ -1251,6 +1484,13 @@ static void aglna2_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     ShUnit *u = &b->units[slot];
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     ShOpKitState *st = sh_kit_state_unit(u);
+    /* Track outgoing hits so dodged or shield-absorbed hits still trigger T1 extra arts in aglna2_on_attack */
+    if (hc->source_slot == slot && hc->dmg_type != SH_DMG_ELEMENTAL && !hc->cancel &&
+        !(st && (st->flags & (SH_KIT_ST_FLAG_USER_BASE << 2))) &&
+        opa_valid_slot(b, hc->target_slot) && b->units[hc->target_slot].side == SH_SIDE_ENEMY) {
+        OpAUnitAux *aux = opa_aux_get(b, u, true);
+        if (aux && aux->id_count < 32) aux->ids[aux->id_count++] = hc->target_slot;
+    }
     /* S3 air shelter vs flying enemy phys/arts */
     if (hc->target_slot == slot && st && st->i[0] == 3 && rt && sh_kit_skill_active(rt, slot) &&
         opa_valid_slot(b, hc->source_slot)) {
@@ -1266,7 +1506,7 @@ static void aglna2_on_before_status(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->target_slot != slot) return;
     if (!opa_is_resistible_status(hc->status)) return;
-    if (sh_kit_has_buff(b, slot, "aglna2:chant")) hc->cancel = true;
+    if (sh_kit_has_buff(b, slot, "aglna2:chant") || sh_kit_has_buff(b, slot, "aglna2:move")) hc->cancel = true;
 }
 
 static void aglna2_on_death(ShBattle *b, ShHookCtx *hc, void *ud) {
@@ -1298,8 +1538,11 @@ static bool kit_char_1015_aglna2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ac.mods_fn = aglna2_t2_mods;
     sh_kit_register_aura(ctx->rt, u->slot, &ac);
 
+    opa_hook(ctx, SH_HOOK_DEPLOY, aglna2_on_deploy, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_TICK, aglna2_on_tick, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_HIT, aglna2_on_hit, (void *)(intptr_t)u->slot, 0, false);
+    opa_hook(ctx, SH_HOOK_DAMAGED, aglna2_on_damaged, (void *)(intptr_t)u->slot, 0, false);
+    opa_hook(ctx, SH_HOOK_ATTACK, aglna2_on_attack, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_BEFORE_STATUS, aglna2_on_before_status, (void *)(intptr_t)u->slot, 10, false);
     opa_hook(ctx, SH_HOOK_DEATH, aglna2_on_death, (void *)(intptr_t)u->slot, 0, false);
 
@@ -1307,9 +1550,9 @@ static bool kit_char_1015_aglna2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.50);
         sb.flags = SH_FLAG_LIFTOFF | SH_FLAG_BLOCK_FLY;
-        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_SP_FULL, SH_SP_NONE,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_NEVER, SH_SP_NONE,
             0.0, 0.0, opa_dur(u, 56.0), &sb, aglna2_s1_start, aglna2_s1_end, NULL, NULL);
-        if (sk) sh_skill_rt_cast(sk, b, u);
+        if (sk && sh_kit_unit_up(u)) sh_skill_rt_cast(sk, b, u);
     } else if (sel == 2) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.70);
@@ -1370,7 +1613,7 @@ static void amgoat_s1_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
 static void amgoat_s2_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_ammo, void *ud) {
     (void)sk; (void)no_ammo; (void)ud;
     int32_t tgts[2];
-    if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, true, false, tgts) <= 0) return;
+    if (opa_pick_default_targets(b, u->slot, NULL, 0, 1, true, false, tgts) <= 0) return;
     ShUnit *main = &b->units[tgts[0]];
     double mr = sh_kit_bb(u, "magic_resistance", -0.25);
     double rdur = sh_kit_bb(u, "duration", 6.0);
@@ -1387,21 +1630,28 @@ static void amgoat_s2_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_a
         bf.value = fabs(mr);
         sh_unit_apply_strongest(b, main, &bf);
     }
-    /* Explosion radius 1.5 around main (splash + 2nd hit do NOT re-trigger CCR-Y SP on hit) */
+    /* Explosion radius 1.5 around main: main target first, then splash, then 2nd half hit on main */
     ShOpKitState *st = sh_kit_state_unit(u);
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_radius(b, u->slot, main->x, main->y, 1.5, true, false, false, foes, 32);
+    if (main->alive) {
+        ShKitDmgOpts om;
+        sh_kit_dmg_opts_default(&om, SH_DMG_ARTS, sc1);
+        om.is_attack = true;
+        om.is_skill = true;
+        sh_kit_deal_damage(b, u->slot, main->slot, &om);
+    }
+    int32_t foes[128];
+    int32_t fn = opa_enemies_in_body_radius(b, u->slot, main->x, main->y, 1.5, true, false, foes, 128);
     for (int32_t i = 0; i < fn; i++) {
-        bool is_spl = (foes[i] != main->slot);
-        if (is_spl && st) st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 1);
+        if (foes[i] == main->slot || !b->units[foes[i]].alive) continue;
+        if (st) st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 1);
         ShKitDmgOpts o;
         sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, sc1);
         o.is_attack = true;
         o.is_skill = true;
-        o.is_splash = is_spl;
+        o.is_splash = true;
         sh_kit_deal_damage(b, u->slot, foes[i], &o);
-        if (is_spl && st) st->flags &= ~(SH_KIT_ST_FLAG_USER_BASE << 1);
-        if (is_spl && mr != 0.0 && rdur > 0.0 && b->units[foes[i]].alive) {
+        if (st) st->flags &= ~(SH_KIT_ST_FLAG_USER_BASE << 1);
+        if (mr != 0.0 && rdur > 0.0 && b->units[foes[i]].alive) {
             ShKitBuffSpec rs = {0};
             rs.res_mul = fmax(0.0, 1.0 + mr);
             rs.value = fabs(mr);
@@ -1463,7 +1713,7 @@ static void amgoat_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
     }
     if (sp_hi > sp_lo) {
         double sp = top ? (ceil(sp_hi) - 1.0) : floor(sp_lo + sh_rng_next(&b->rng) * (sp_hi - sp_lo));
-        if (sp > 0.0) sh_kit_grant_sp(rt, slot, sp, SH_SP_REASON_INIT);
+        if (sp > 0.0) sh_kit_grant_sp(rt, slot, sp, SH_SP_REASON_GRANT);
     }
     if (as_hi > as_lo) {
         double as = top ? (ceil(as_hi) - 1.0) : floor(as_lo + sh_rng_next(&b->rng) * (as_hi - as_lo));
@@ -1548,9 +1798,10 @@ static bool kit_char_180_amgoat(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     opa_hook(ctx, SH_HOOK_DAMAGED, amgoat_on_damaged, (void *)(intptr_t)u->slot, 0, false);
 
     if (sel == 1) {
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 35.0), opa_init_sp(u, 15.0), opa_dur(u, 25.0), NULL,
             amgoat_s1_start, amgoat_s1_end, NULL, NULL);
+        if (sk) sk->manual = true;
     } else if (sel == 2) {
         opa_setup_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 6.0), opa_init_sp(u, 0.0), opa_max_charges(u, 2), true,
@@ -1559,10 +1810,11 @@ static bool kit_char_180_amgoat(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 1.30);
         sb.bat_pct = sh_kit_bat_mod(sh_kit_bb(u, "base_attack_time", -1.1), opa_base_bat(b, u, 1.6), false);
-        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 80.0), opa_init_sp(u, 55.0), opa_dur(u, 15.0), &sb,
             amgoat_s3_start, amgoat_s3_end, NULL, NULL);
         if (sk) {
+            sk->manual = true;
             sk->no_range_extend = true;
             opa_set_trigger_grid(sk, OPA_GRID_X3, 25);
         }
@@ -2649,12 +2901,28 @@ static void cerber_shell_proc(ShBattle *b, ShUnit *u, ShUnit *e) {
     }
     double def = sh_unit_stats_fast(b, e)->def;
     if (def > 0.0) {
+        if (st) st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 1);
         ShKitDmgOpts o;
         sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, 0.0);
         o.flat_amount = def * sc;
         o.is_talent = true;
-        o.emit_hooks = false;
         sh_kit_deal_damage(b, u->slot, e->slot, &o);
+        if (st) st->flags &= ~(SH_KIT_ST_FLAG_USER_BASE << 1);
+    }
+}
+
+static void cerber_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !opa_valid_slot(b, hc->target_slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShUnit *e = &b->units[hc->target_slot];
+    if (e->side != SH_SIDE_ENEMY || !e->alive) return;
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (st && (st->flags & (SH_KIT_ST_FLAG_USER_BASE << 1))) return;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (st && st->i[0] == 3 && rt && sh_kit_skill_active(rt, slot)) {
+        double sil = sh_kit_bb(u, "attack@silence", 5.0);
+        if (sil > 0.0) sh_kit_apply_status(b, e->slot, slot, SH_STATUS_SILENCE, sil, 0.0);
     }
 }
 
@@ -2662,18 +2930,14 @@ static void cerber_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->source_slot != slot || !opa_valid_slot(b, hc->target_slot)) return;
     ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (st && (st->flags & (SH_KIT_ST_FLAG_USER_BASE << 1))) return;
     ShUnit *e = &b->units[hc->target_slot];
     if (e->side != SH_SIDE_ENEMY) return;
     cerber_shell_proc(b, u, e);
 
-    /* S3 silence on hit */
-    ShOpKitState *st = sh_kit_state_unit(u);
-    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
-    if (st && st->i[0] == 3 && rt && sh_kit_skill_active(rt, slot) && e->alive) {
-        double sil = sh_kit_bb(u, "attack@silence", 5.0);
-        if (sil > 0.0) sh_kit_apply_status(b, e->slot, slot, SH_STATUS_SILENCE, sil, 0.0);
-    }
     /* CCR-Y SP on elite hit */
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     double sp = sh_kit_trait_bb(u, "sp", 0.0);
     if (sp > 0.0 && rt && sh_kit_is_elite_or_boss(b, e)) {
         sh_kit_grant_sp(rt, slot, sp, SH_SP_REASON_GRANT);
@@ -2735,27 +2999,30 @@ static bool kit_char_2013_cerber(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_add_buff(b, u->slot, u->slot, "trait:cerber:resIgnore", &sp);
     }
 
+    opa_hook(ctx, SH_HOOK_HIT, cerber_on_hit, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_DAMAGED, cerber_on_damaged, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_TICK, cerber_on_tick, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_DEPLOY, cerber_on_deploy, (void *)(intptr_t)u->slot, 0, false);
 
     if (sel == 1) {
-        int32_t ch = opa_is_synthetic_arena(ctx->rt, u->slot) ? opa_max_charges(u, 2) : (ctx->golden ? 2 : 1);
+        int32_t ch = opa_max_charges(u, opa_is_synthetic_arena(ctx->rt, u->slot) ? 2 : 1);
         opa_setup_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 11.0), opa_init_sp(u, 0.0), ch, true,
             NULL, NULL, cerber_s1_atk, NULL);
     } else if (sel == 2) {
         ShKitBuffSpec sb = {0};
         sb.bat_pct = sh_kit_bat_mod(sh_kit_bb(u, "base_attack_time", 0.4), opa_base_bat(b, u, 1.6), true);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 40.0), opa_init_sp(u, 25.0), opa_dur(u, 36.0), &sb,
             cerber_s2_start, cerber_s2_end, NULL, NULL);
+        if (sk) sk->manual = true;
     } else {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 1.10);
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 70.0), opa_init_sp(u, 50.0), opa_dur(u, 57.0), &sb,
             cerber_s3_start, cerber_s3_end, NULL, NULL);
+        if (sk) sk->manual = true;
         opa_set_trigger_grid(sk, OPA_GRID_R3_3, 12);
     }
     return true;
@@ -2780,8 +3047,12 @@ static void cgbird_s2_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_a
     double sh_hp = atk * sh_kit_bb(u, "atk_scale", 0.70);
     double dur = sh_kit_bb(u, "duration", 5.0);
     double res = sh_kit_bb(u, "magic_resistance", 20.0);
+    ShOpKitState *st = sh_kit_state_unit(u);
+    int32_t seq = st ? ++st->i[2] : 1;
     for (int32_t i = 0; i < hn; i++) {
-        sh_kit_add_shield(b, healed[i], u->slot, "cgbird:barrier", sh_hp, dur, (uint8_t)(1u << SH_DMG_ARTS));
+        char bkey[40];
+        snprintf(bkey, sizeof(bkey), "cgbird:barrier#%d:%d", u->id, seq);
+        sh_kit_add_shield(b, healed[i], u->slot, bkey, sh_hp, dur, (uint8_t)(1u << SH_DMG_ARTS));
         if (res > 0.0) {
             ShKitBuffSpec rs = {0}; rs.res_flat = res; rs.value = res;
             ShBuff bf;
@@ -2819,7 +3090,8 @@ static bool kit_char_179_cgbird(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ctx->st->i[1] = (int32_t)fmin(3.0, floor(sh_kit_talent_bb(u, 1, "cnt", 2.0)));
 
     ShAttackProfile *p = opa_profile_mut(b, u);
-    int32_t heals = (int32_t)floor(sh_kit_trait_bb(u, "attack@max_target", opa_is_mod(ctx, "equip_2") ? 4.0 : 3.0));
+    int32_t heals = (int32_t)floor(opa_hidden_bb(ctx->rt, u, "attack@max_target",
+        sh_kit_trait_bb(u, "attack@max_target", opa_is_mod(ctx, "equip_2") ? 4.0 : 3.0)));
     if (heals < 3) heals = 3;
     if (p) { p->is_heal = true; p->dmg_type = SH_DMG_HEAL; p->max_targets = heals; }
 
@@ -2860,9 +3132,10 @@ static bool kit_char_179_cgbird(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     } else {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.65);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
             opa_sp_cost(u, 120.0), opa_init_sp(u, 100.0), opa_dur(u, 60.0), &sb,
             cgbird_s3_start, cgbird_s3_end, NULL, NULL);
+        opa_set_trigger_grid(sk, OPA_GRID_Y4, 19);
 
         double mr = sh_kit_bb(u, "magic_resistance", 1.05);
         double prob = sh_kit_bb(u, "prob", 0.20);
@@ -2900,7 +3173,7 @@ static const double CHEN_S3_SLASH_AT[10] = {
 static void chen_s1_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_ammo, void *ud) {
     (void)sk; (void)no_ammo; (void)ud;
     int32_t tgts[2];
-    if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, tgts) <= 0) return;
+    if (opa_pick_default_targets(b, u->slot, NULL, 0, 1, false, true, tgts) <= 0) return;
     ShOpKitState *st = sh_kit_state_unit(u);
     if (st) st->flags |= SH_KIT_ST_FLAG_ACTIVE;
     ShKitDmgOpts o;
@@ -2917,7 +3190,7 @@ static void chen_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) 
     (void)sk; (void)ud;
     int32_t max_t = (int32_t)fmax(1.0, floor(sh_kit_bb(u, "max_target", 7.0)));
     int32_t tgts[32];
-    int32_t tn = sh_kit_pick_n_targets(b, u->slot, OPA_GRID_R3_12, 8, SH_SORT_NEAREST_GOAL, max_t > 32 ? 32 : max_t, true, false, tgts);
+    int32_t tn = opa_pick_default_targets(b, u->slot, OPA_GRID_R3_12, 8, max_t > 32 ? 32 : max_t, true, false, tgts);
     double sc = sh_kit_bb(u, "atk_scale", 4.0);
     ShOpKitState *st = sh_kit_state_unit(u);
     if (st) st->flags |= SH_KIT_ST_FLAG_ACTIVE;
@@ -2937,13 +3210,13 @@ static void chen_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) 
 }
 
 static int32_t chen_s3_pick(ShBattle *b, ShUnit *u, int32_t cur_slot) {
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_range(b, u->slot, OPA_GRID_X1, 13, false, true, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = sh_kit_enemies_in_range(b, u->slot, OPA_GRID_X1, 13, false, true, false, foes, 128);
     if (fn <= 0) return -1;
     if (cur_slot >= 0) {
         for (int32_t i = 0; i < fn; i++) if (foes[i] == cur_slot) return cur_slot;
     }
-    sh_kit_sort_targets(b, u->slot, foes, fn, SH_SORT_NEAREST_SRC);
+    opa_sort_nearest_src(b, u->slot, foes, fn);
     return foes[0];
 }
 
@@ -3033,6 +3306,13 @@ static void chen_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (smul != 1.0 && ((st && (st->flags & SH_KIT_ST_FLAG_ACTIVE)) || (rt && sh_kit_skill_active(rt, slot)))) hc->mul *= smul;
 }
 
+static void chen_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || !opa_valid_slot(b, slot)) return;
+    ShOpKitState *st = sh_kit_state_unit(&b->units[slot]);
+    if (st) st->f[0] = 0.0;
+}
+
 static void chen_on_before_status(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->target_slot != slot) return;
@@ -3066,6 +3346,7 @@ static bool kit_char_010_chen(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_add_buff(b, u->slot, u->slot, "trait:chen:pierce", &ps);
     }
 
+    opa_hook(ctx, SH_HOOK_DEPLOY, chen_on_deploy, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_TICK, chen_on_tick, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_HIT, chen_on_hit, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_BEFORE_STATUS, chen_on_before_status, (void *)(intptr_t)u->slot, 10, false);
@@ -3075,20 +3356,22 @@ static bool kit_char_010_chen(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
             opa_sp_cost(u, 4.0), opa_init_sp(u, 0.0), opa_max_charges(u, 1), true,
             NULL, NULL, chen_s1_atk, NULL);
     } else if (sel == 2) {
-        ShSkillRuntime *sk = opa_setup_charges(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_ATTACK,
+        ShSkillRuntime *sk = opa_setup_charges(ctx->rt, u->slot, SH_TRIG_SKILL_RANGE, SH_SP_ATTACK,
             opa_sp_cost(u, 20.0), opa_init_sp(u, 20.0), opa_max_charges(u, 1), false,
             chen_s2_start, NULL, NULL, NULL);
         if (sk) {
+            sk->manual = true;
             sk->no_range_extend = true;
             opa_set_trigger_grid(sk, OPA_GRID_R3_12, 8);
         }
     } else {
         ShKitBuffSpec sb = {0};
         sb.flags = SH_FLAG_INVULNERABLE | SH_FLAG_NO_BLOCK;
-        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_SKILL_RANGE, SH_SP_ATTACK,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_ATTACK,
             opa_sp_cost(u, 30.0), opa_init_sp(u, 0.0), 2.933, &sb,
             chen_s3_start, chen_s3_end, chen_s3_tick, NULL);
         if (sk) {
+            sk->manual = true;
             sk->no_range_extend = true;
             opa_set_trigger_grid(sk, OPA_GRID_X1, 13);
         }
@@ -3300,9 +3583,47 @@ static void chen2_on_skill_ev(ShBattle *b, ShHookCtx *hc, void *ud) {
     ShOpKitState *st = sh_kit_state_unit(u);
     if (!st || !(st->flags & (SH_KIT_ST_FLAG_USER_BASE << 0))) return;
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
-    bool on = rt && sh_kit_skill_active(rt, slot);
+    bool on = rt && sh_kit_skill_active(rt, slot) && u->alive && u->deployed;
     chen2_water_set(b, on);
     chen2_apply_holiday(b, u);
+}
+
+static void chen2_on_death(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || !opa_valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (!st || !(st->flags & (SH_KIT_ST_FLAG_USER_BASE << 0))) return;
+    chen2_water_set(b, false);
+    chen2_apply_holiday(b, u);
+}
+
+static void chen2_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !opa_valid_slot(b, slot) || !opa_valid_slot(b, hc->target_slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShUnit *e = &b->units[hc->target_slot];
+    if (e->side != SH_SIDE_ENEMY || hc->dmg_type != SH_DMG_PHYS) return;
+    ShOpKitState *st = sh_kit_state_unit(u);
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    bool active = (rt && sh_kit_skill_active(rt, slot));
+    /* S1 and S3 already apply front-row scale to all enemies via profile->dmg_mul */
+    if (active && st && (st->i[0] == 1 || st->i[0] == 3)) return;
+    double fs = sh_kit_trait_bb(u, "atk_scale", 1.5);
+    if (fs <= 1.0 + 1e-9) return;
+    int32_t dr = 0, dc = 0;
+    sh_dir_vec((ShDir)u->dir, &dr, &dc);
+    bool in_front = false;
+    for (int32_t k = 0; k < 4; k++) {
+        int32_t tr = u->tile_r + dr * k;
+        int32_t tc = u->tile_c + dc * k;
+        if (e->hit_area.active) {
+            if (sh_body_on_tile(e, tr, tc)) { in_front = true; break; }
+        } else {
+            if ((int32_t)llround(e->y) == tr && (int32_t)llround(e->x) == tc) { in_front = true; break; }
+        }
+    }
+    if (in_front) hc->amount *= fs;
 }
 
 static void chen2_on_ammo_used(ShBattle *b, ShHookCtx *hc, void *ud) {
@@ -3353,13 +3674,22 @@ static bool kit_char_1013_chen2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     double p_self = sh_kit_talent_bb(u, 0, "e_spareshot_chen.prob", sh_kit_talent_bb(u, 0, "spareshot_chen.prob", 0.22));
     double p_snip = sh_kit_talent_bb(u, 0, "chen2_t_002[spareshot][sniper].prob", p_self);
     double p_oth  = sh_kit_talent_bb(u, 0, "chen2_t_002[spareshot][other].prob", 0.0);
-    int32_t sp_i = u->slot % OPA_SPARE_CAP;
+    int32_t sp_i = -1;
+    for (int32_t i = 0; i < OPA_SPARE_CAP; i++) {
+        if (g_opa_spare[i].active && g_opa_spare[i].battle == b && g_opa_spare[i].unit_slot == u->slot) {
+            sp_i = i; break;
+        }
+        if (!g_opa_spare[i].active && sp_i < 0) sp_i = i;
+    }
+    if (sp_i < 0) sp_i = u->slot % OPA_SPARE_CAP;
     g_opa_spare[sp_i] = (OpASpareSrc){ true, b, u->slot, u->id, p_self, p_snip, p_oth };
 
     chen2_apply_holiday(b, u);
     opa_hook(ctx, SH_HOOK_TICK, chen2_on_tick, (void *)(intptr_t)u->slot, 0, false);
+    opa_hook(ctx, SH_HOOK_HIT, chen2_on_hit, (void *)(intptr_t)u->slot, 10, false);
     opa_hook(ctx, SH_HOOK_SKILL_START, chen2_on_skill_ev, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_SKILL_END, chen2_on_skill_ev, (void *)(intptr_t)u->slot, 0, false);
+    opa_hook(ctx, SH_HOOK_DEATH, chen2_on_death, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_AMMO_USED, chen2_on_ammo_used, (void *)(intptr_t)u->slot, 100, false);
 
     if (sel == 1) {
@@ -3376,7 +3706,10 @@ static bool kit_char_1013_chen2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShSkillRuntime *sk = sh_kit_setup_skill_ammo(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 22.0), opa_init_sp(u, 10.0), ammo, &sb,
             chen2_s2_start, NULL, chen2_s2_atk, NULL);
-        if (sk && opa_is_synthetic_arena(ctx->rt, u->slot)) sk->max_charges = 2;
+        if (sk) {
+            sk->manual = true;
+            if (opa_is_synthetic_arena(ctx->rt, u->slot)) sk->max_charges = 2;
+        }
     } else {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 1.00);
@@ -3434,14 +3767,14 @@ static int32_t chen3_pick_nearest_in_list(const ShBattle *b, const int32_t *foes
 }
 
 static int32_t chen3_s2_nearest(ShBattle *b, ShUnit *u, double fx, double fy, int32_t excl_slot, bool range_only) {
-    int32_t foes[32];
+    int32_t foes[128];
     int32_t fn = 0;
     if (!range_only) {
-        fn = sh_kit_enemies_in_radius(b, u->slot, fx, fy, 1.7, true, false, false, foes, 32);
+        fn = sh_kit_enemies_in_radius(b, u->slot, fx, fy, 1.7, true, false, false, foes, 128);
         int32_t pick = chen3_pick_nearest_in_list(b, foes, fn, fx, fy, excl_slot);
         if (pick >= 0) return pick;
     }
-    fn = sh_kit_enemies_in_range(b, u->slot, OPA_GRID_X1, 13, true, false, false, foes, 32);
+    fn = sh_kit_enemies_in_range(b, u->slot, OPA_GRID_X1, 13, true, false, false, foes, 128);
     return chen3_pick_nearest_in_list(b, foes, fn, fx, fy, excl_slot);
 }
 
@@ -3450,7 +3783,7 @@ static bool chen3_landable(const ShBattle *b, const ShUnit *u, int32_t r, int32_
     if (!g || !sh_grid_in_rect(g, r, c) || !sh_grid_can_stand(g, r, c, false)) return false;
     for (int32_t i = 0; i < b->ally_count; i++) {
         const ShUnit *a = &b->units[b->ally_slots[i]];
-        if (!a->alive && a->deployed && a->tile_r == r && a->tile_c == c) return false;
+        if (!a->alive && a->down_at_home && a->home_r == r && a->home_c == c) return false;
     }
     if (r == u->tile_r && c == u->tile_c) return true;
     int32_t k = r * SH_COLS + c;
@@ -3607,8 +3940,8 @@ static void chen3_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt,
     double ratio = sh_kit_bb(u, "hp_ratio", 0.08);
     double min_sc = sh_kit_bb(u, "projectile_min_atk_scale", 1.20);
     double atk = sh_unit_stats_fast(b, u)->atk;
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_radius(b, u->slot, aux->af[2], aux->af[3], 1.3, true, false, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = sh_kit_enemies_in_radius(b, u->slot, aux->af[2], aux->af[3], 1.3, true, false, false, foes, 128);
     for (int32_t i = 0; i < fn; i++) {
         ShUnit *e = &b->units[foes[i]];
         bool seen = false;
@@ -3679,12 +4012,18 @@ static void chen3_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
             if (sk) sh_kit_apply_status(b, hc->target_slot, slot, SH_STATUS_SILENCE, fmax(0.05, sk->time_left), 0.0);
         }
     }
-    /* T2 held dodge consumes on phys/arts hit */
+    /* T2 held dodge consumes on phys/arts hit (lowest priority: S2 respawn dodge rolls first) */
     if (hc->target_slot == slot && !hc->cancel && (hc->dmg_type == SH_DMG_PHYS || hc->dmg_type == SH_DMG_ARTS)) {
         ShOpKitState *st = sh_kit_state_unit(u);
         if (st && (st->flags & SH_KIT_ST_FLAG_TRIGGERED)) {
-            st->flags &= ~SH_KIT_ST_FLAG_TRIGGERED;
-            hc->cancel = true;
+            const ShUnitStats *us = sh_unit_stats_fast(b, u);
+            double innate = (hc->dmg_type == SH_DMG_ARTS) ? us->dodge_arts : us->dodge_phys;
+            if (innate > 0.0 && sh_rng_next(&b->rng) < fmin(1.0, innate)) {
+                hc->cancel = true; /* innate/S2 dodge won, keep T2 held dodge */
+            } else {
+                st->flags &= ~SH_KIT_ST_FLAG_TRIGGERED;
+                hc->cancel = true;
+            }
         }
     }
 }
@@ -3708,6 +4047,15 @@ static void chen3_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
         st->i[1] = 0;
         st->f[0] = 0.0;
         st->flags &= ~SH_KIT_ST_FLAG_TRIGGERED;
+    }
+}
+
+static void chen3_on_before_status(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->target_slot != slot || !opa_valid_slot(b, slot)) return;
+    OpAUnitAux *aux = opa_aux_get(b, &b->units[slot], false);
+    if (aux && aux->ai[0] == 1 && (hc->status == SH_STATUS_STUN || hc->status == SH_STATUS_FREEZE)) {
+        hc->cancel = true;
     }
 }
 
@@ -3737,18 +4085,21 @@ static bool kit_char_1050_chen3(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     opa_hook(ctx, SH_HOOK_TICK, chen3_on_tick, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_HIT, chen3_on_hit, (void *)(intptr_t)u->slot, 5, false);
     opa_hook(ctx, SH_HOOK_DAMAGED, chen3_on_damaged, (void *)(intptr_t)u->slot, 0, false);
+    opa_hook(ctx, SH_HOOK_BEFORE_STATUS, chen3_on_before_status, (void *)(intptr_t)u->slot, 10, false);
 
     if (sel == 1) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.85);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 25.0), opa_init_sp(u, 15.0), opa_dur(u, 20.0), &sb,
             chen3_s1_start, chen3_s1_end, NULL, NULL);
+        if (sk) sk->manual = true;
     } else if (sel == 2) {
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_SKILL_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 30.0), opa_init_sp(u, 15.0), opa_dur(u, 6.0), NULL,
             chen3_s2_start, chen3_s2_end, chen3_s2_tick, NULL);
         if (sk) {
+            sk->manual = true;
             sk->no_range_extend = true;
             opa_set_trigger_grid(sk, OPA_GRID_X1, 13);
         }
@@ -3756,7 +4107,10 @@ static bool kit_char_1050_chen3(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 45.0), opa_init_sp(u, 30.0), opa_dur(u, 30.0), NULL,
             chen3_s3_start, chen3_s3_end, chen3_s3_tick, NULL);
-        opa_set_trigger_grid(sk, OPA_GRID_R3_12, 8);
+        if (sk) {
+            sk->manual = true;
+            opa_set_trigger_grid(sk, OPA_GRID_R3_12, 8);
+        }
     }
     return true;
 }
@@ -3803,7 +4157,7 @@ static void chyue_s1_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_am
     ShOpKitState *st = sh_kit_state_unit(u);
     int32_t hits = (st && st->i[2] > 0) ? st->i[2] : 1;
     int32_t tgts[2];
-    if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, tgts) <= 0) return;
+    if (opa_pick_default_targets(b, u->slot, NULL, 0, 1, false, true, tgts) <= 0) return;
     double sc = sh_kit_bb(u, "atk_scale", 2.50);
     if (st) st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 1);
     for (int32_t h = 0; h < hits && b->units[tgts[0]].alive; h++) {
@@ -3827,8 +4181,8 @@ static void chyue_s2_second_cb(ShBattle *b, uint32_t sid, int32_t cnt, void *ud)
     if (!sh_kit_unit_up(u) || ((u->deploy_seq & 0xFFFF) != seq_lo)) return;
     ShOpKitState *st = sh_kit_state_unit(u);
     if (st) { st->flags &= ~SH_KIT_ST_FLAG_TRIGGERED; st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 1); }
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_range(b, slot, OPA_GRID_X4, 9, true, false, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = sh_kit_enemies_in_range(b, slot, OPA_GRID_X4, 9, true, false, false, foes, 128);
     double sc = sh_kit_bb(u, "atk_scale_down", 2.50);
     for (int32_t i = 0; i < fn; i++) {
         ShUnit *e = &b->units[foes[i]];
@@ -3855,13 +4209,13 @@ static void chyue_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud)
     ShOpKitState *st = sh_kit_state_unit(u);
     if (st) { st->flags &= ~SH_KIT_ST_FLAG_TRIGGERED; st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 1); }
     int32_t max_t = (int32_t)fmax(1.0, floor(sh_kit_bb(u, "max_target", 4.0)));
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_range(b, u->slot, OPA_GRID_X4, 9, true, false, false, foes, 32);
-    sh_kit_sort_targets(b, u->slot, foes, fn, SH_SORT_BLOCKED_FIRST);
+    int32_t foes[128];
+    int32_t fn = sh_kit_enemies_in_range(b, u->slot, OPA_GRID_X4, 9, true, false, false, foes, 128);
+    opa_sort_default(b, u->slot, foes, fn);
     char mkey[40];
     snprintf(mkey, sizeof(mkey), "talent:chyue:mark#%d", u->id);
     /* Stable partition marked enemies first */
-    int32_t ordered[32]; int32_t on = 0;
+    int32_t ordered[128]; int32_t on = 0;
     for (int32_t i = 0; i < fn; i++) if (sh_kit_has_buff(b, foes[i], mkey)) ordered[on++] = foes[i];
     for (int32_t i = 0; i < fn; i++) if (!sh_kit_has_buff(b, foes[i], mkey)) ordered[on++] = foes[i];
     int32_t take = on < max_t ? on : max_t;
@@ -3892,8 +4246,8 @@ static void chyue_s3_strike(ShBattle *b, ShUnit *u, int32_t tgt_slot, double cx,
     if (tgt_slot >= 0 && b->units[tgt_slot].alive) {
         sh_kit_deal_damage(b, u->slot, tgt_slot, &o);
     }
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_radius(b, u->slot, cx, cy, 0.8, false, true, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = opa_enemies_in_body_radius(b, u->slot, cx, cy, 0.8, false, true, foes, 128);
     for (int32_t i = 0; i < fn; i++) {
         if (foes[i] == tgt_slot) continue;
         o.is_splash = true;
@@ -3906,7 +4260,7 @@ static void chyue_s3_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_am
     ShOpKitState *st = sh_kit_state_unit(u);
     if (st) { st->flags &= ~SH_KIT_ST_FLAG_TRIGGERED; st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 1); }
     int32_t tgts[2];
-    if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, tgts) <= 0) {
+    if (opa_pick_default_targets(b, u->slot, NULL, 0, 1, false, true, tgts) <= 0) {
         if (st) st->flags &= ~(SH_KIT_ST_FLAG_USER_BASE << 1);
         return;
     }
@@ -3918,6 +4272,7 @@ static void chyue_s3_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_am
     if (st) st->flags &= ~(SH_KIT_ST_FLAG_USER_BASE << 1);
     chyue_settle(b, u);
     if (st) {
+        st->i[3] = u->stat_attacks + 1; /* S3 strike replaces normal attack; do not award normal-attack bonus SP */
         st->i[1]++;
         int32_t cap = (int32_t)fmax(1.0, floor(sh_kit_bb(u, "cast_cnt", 5.0)));
         if (!(st->flags & SH_KIT_ST_FLAG_FORM_ALT) && st->i[1] >= cap) {
@@ -3944,6 +4299,9 @@ static void chyue_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
             opa_restore_range(b, u);
             ShAttackProfile *p = opa_profile_mut(b, u);
             if (p) p->multi_hit = 1;
+            ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+            ShSkillRuntime *sk = rt ? sh_kit_skill_rt(rt, slot) : NULL;
+            if (sk && st->i[0] == 3) sk->manual = true;
         }
         st->flags &= ~(SH_KIT_ST_FLAG_TRIGGERED | (SH_KIT_ST_FLAG_USER_BASE << 1));
     }
@@ -3998,7 +4356,7 @@ static void chyue_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
         ShSkillRuntime *sk = sh_kit_skill_rt(rt, slot);
         if (sk && !sk->active && sh_skill_rt_can_cast(sk, b, u, true, false)) {
             int32_t tgts[2];
-            if (sh_kit_pick_n_targets(b, slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, tgts) > 0) {
+            if (opa_pick_default_targets(b, slot, NULL, 0, 1, false, true, tgts) > 0) {
                 bool dummy = false;
                 sk->sp = 0.0;
                 sk->charges = 0;
@@ -4043,11 +4401,12 @@ static bool kit_char_2024_chyue(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     opa_hook(ctx, SH_HOOK_TICK, chyue_on_tick, (void *)(intptr_t)u->slot, 0, false);
 
     if (sel == 1) {
-        opa_setup_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
+        ShSkillRuntime *sk = opa_setup_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
             opa_sp_cost(u, 4.0), opa_init_sp(u, 0.0), opa_max_charges(u, 3), true,
             chyue_s1_start, NULL, chyue_s1_atk, NULL);
+        if (sk) sk->manual = true;
     } else if (sel == 2) {
-        ShSkillRuntime *sk = opa_setup_charges(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
+        ShSkillRuntime *sk = opa_setup_charges(ctx->rt, u->slot, SH_TRIG_SKILL_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 11.0), opa_init_sp(u, 7.0), opa_max_charges(u, 2), false,
             chyue_s2_start, NULL, NULL, NULL);
         if (sk) {
@@ -4055,8 +4414,9 @@ static bool kit_char_2024_chyue(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
             opa_set_trigger_grid(sk, OPA_GRID_X4, 9);
         }
     } else {
-        sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
+        ShSkillRuntime *sk = sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
             opa_sp_cost(u, 4.0), opa_init_sp(u, 0.0), true, NULL, chyue_s3_atk, NULL);
+        if (sk) sk->manual = true;
     }
     return true;
 }
@@ -4146,6 +4506,24 @@ static void clemnt_s2_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
         c->y = c->oy + c->dr * c->moved;
         char ckey[40];
         snprintf(ckey, sizeof(ckey), "clemnt:carry:%d", u->id);
+        /* Release dead, hidden, or self-bound passengers before boarding and refund weight */
+        for (int32_t j = c->pass_count - 1; j >= 0; j--) {
+            bool drop = !opa_valid_slot(b, c->pass_slots[j]);
+            ShUnit *pe = drop ? NULL : &b->units[c->pass_slots[j]];
+            if (!drop && (!pe->alive || pe->id != c->pass_ids[j] || pe->hidden ||
+                          (sh_unit_stats_fast(b, pe)->flags & SH_FLAG_SELF_BOUND))) {
+                drop = true;
+            }
+            if (drop) {
+                if (pe) {
+                    sh_kit_remove_buff_tag(b, pe->slot, ckey);
+                    c->mass_left += sh_unit_stats_fast(b, pe)->mass_level;
+                }
+                c->pass_count--;
+                c->pass_slots[j] = c->pass_slots[c->pass_count];
+                c->pass_ids[j] = c->pass_ids[c->pass_count];
+            }
+        }
         for (int32_t ei = 0; ei < b->enemy_count && c->pass_count < c->max_pass; ei++) {
             ShUnit *e = &b->units[b->enemy_slots[ei]];
             if (!e->alive || !e->deployed || e->hidden || sh_unit_is_flying_fast(b, e)) continue;
@@ -4197,8 +4575,8 @@ static void clemnt_s2_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
         return;
     }
     /* Vortex slow + 1s erosion/phys pulse */
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_radius(b, u->slot, c->x, c->y, 1.5, true, false, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = sh_kit_enemies_in_radius(b, u->slot, c->x, c->y, 1.5, true, false, false, foes, 128);
     char vkey[40];
     snprintf(vkey, sizeof(vkey), "clemnt:vortex:%d", u->id);
     for (int32_t i = 0; i < fn; i++) {
@@ -4272,11 +4650,11 @@ static void clemnt_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (st->flags & (SH_KIT_ST_FLAG_USER_BASE << 2)) return; /* skip recursive S2 splash / S3 bombard */
 
     if (st->i[0] == 2) {
-        /* S2 attack splash: up to (max_target - 1) ground enemies within 1.1 radius take 1.0x ATK physical */
+        /* S2 attack splash: up to (max_target - 1) ground enemies within 1.1 collider radius take 1.0x ATK physical */
         int32_t extra = (int32_t)floor(sh_kit_bb(u, "attack@max_target", 5.0)) - 1;
         if (extra > 0) {
-            int32_t foes[32];
-            int32_t fn = sh_kit_enemies_in_radius(b, slot, t->x, t->y, 1.1, false, true, false, foes, 32);
+            int32_t foes[128];
+            int32_t fn = opa_enemies_in_body_radius(b, slot, t->x, t->y, 1.1, false, true, foes, 128);
             st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 2);
             int32_t hit = 0;
             for (int32_t i = 0; i < fn && hit < extra; i++) {
@@ -4315,10 +4693,9 @@ static void clemnt_bomb_cb(ShBattle *b, uint32_t sid, int32_t cnt, void *ud) {
     for (int32_t i = 0; i < b->enemy_count; i++) {
         ShUnit *e = &b->units[b->enemy_slots[i]];
         if (!sh_kit_can_target_enemy(b, u, e, false, true, false)) continue;
-        int32_t er = (int32_t)llround(e->y), ec = (int32_t)llround(e->x);
         bool in_x5 = false;
         for (int32_t d = 0; d < 5; d++) {
-            if (er == r + x5[d][0] && ec == c + x5[d][1]) { in_x5 = true; break; }
+            if (sh_body_on_tile(e, r + x5[d][0], c + x5[d][1])) { in_x5 = true; break; }
         }
         if (!in_x5) continue;
         ShKitDmgOpts o1;
@@ -4330,6 +4707,7 @@ static void clemnt_bomb_cb(ShBattle *b, uint32_t sid, int32_t cnt, void *ud) {
             ShKitDmgOpts o2;
             sh_kit_dmg_opts_default(&o2, SH_DMG_ELEMENTAL, 0.0);
             o2.flat_amount = cached_atk * ep_sc;
+            o2.elem_id = SH_ELEM_EROSION;
             o2.is_skill = true; o2.bypass_dodge = true;
             sh_kit_deal_damage(b, slot, e->slot, &o2);
         }
@@ -4830,8 +5208,8 @@ static void cqbw_s1_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_amm
     ShUnit *main = &b->units[tgts[0]];
     double sc = sh_kit_bb(u, "atk_scale", 3.00);
     double stun = sh_kit_bb(u, "stun", 2.5);
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_radius(b, u->slot, main->x, main->y, 1.2, true, false, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = sh_kit_enemies_in_radius(b, u->slot, main->x, main->y, 1.2, true, false, false, foes, 128);
     for (int32_t i = 0; i < fn; i++) {
         ShKitDmgOpts o;
         sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, sc);
@@ -4967,8 +5345,8 @@ static void cqbw_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
         if (gone || b->time >= wb->detonate_at - 1e-9) {
             wb->active = false;
             double mul = sh_kit_unit_up(u) ? wb->blocked_mul : 1.0;
-            int32_t foes[32];
-            int32_t fn = sh_kit_enemies_in_radius(b, slot, wb->x, wb->y, 1.2, true, false, false, foes, 32);
+            int32_t foes[128];
+            int32_t fn = sh_kit_enemies_in_radius(b, slot, wb->x, wb->y, 1.2, true, false, false, foes, 128);
             if (st) st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 2); /* suppress double ART-X in cqbw_on_hit */
             for (int32_t k = 0; k < fn; k++) {
                 ShUnit *v = &b->units[foes[k]];
@@ -5048,6 +5426,17 @@ static void cqbw_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     }
 }
 
+static void cqbw_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || !opa_valid_slot(b, slot)) return;
+    ShOpKitState *st = sh_kit_state_unit(&b->units[slot]);
+    if (st) {
+        st->f[0] = 0.0;
+        st->f[1] = 0.0;
+        st->flags &= ~SH_KIT_ST_FLAG_TRIGGERED;
+    }
+}
+
 static void cqbw_on_death(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->unit_slot != slot) return;
@@ -5067,20 +5456,23 @@ static bool kit_char_113_cqbw(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_add_buff(b, u->slot, u->slot, "trait:cqbw:pierce", &sp);
     }
 
+    opa_hook(ctx, SH_HOOK_DEPLOY, cqbw_on_deploy, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_TICK, cqbw_on_tick, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_HIT, cqbw_on_hit, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_DAMAGED, cqbw_on_damaged, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_DEATH, cqbw_on_death, (void *)(intptr_t)u->slot, 0, false);
 
     if (sel == 1) {
-        sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 16.0), opa_init_sp(u, 0.0), true, NULL, cqbw_s1_atk, NULL);
+        if (sk) sk->manual = true;
     } else if (sel == 2) {
         sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 8.0), opa_init_sp(u, 0.0), true, NULL, cqbw_s2_atk, NULL);
     } else {
-        sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 33.0), opa_init_sp(u, 20.0), true, NULL, cqbw_s3_atk, NULL);
+        if (sk) sk->manual = true;
     }
     return true;
 }
@@ -5128,8 +5520,8 @@ static void crosly_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
     OpAUnitAux *aux = opa_aux_get(b, u, false);
     if (!aux || !opa_unit_can_act(b, u)) return;
     if (b->time + 1e-9 < aux->af[0]) return;
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_range(b, u->slot, OPA_GRID_X1, 13, false, true, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = sh_kit_enemies_in_range(b, u->slot, OPA_GRID_X1, 13, false, true, false, foes, 128);
     sh_kit_sort_targets(b, u->slot, foes, fn, SH_SORT_NEAREST_GOAL);
     int32_t pick = -1;
     for (int32_t i = 0; i < fn; i++) {
@@ -5191,7 +5583,8 @@ static bool crosly_is_fresh(const OpAUnitAux *aux, int32_t enemy_id) {
 
 static void crosly_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
-    if (!b || !hc || hc->target_slot != slot || !opa_valid_slot(b, hc->source_slot)) return;
+    if (!b || !hc || hc->target_slot != slot || hc->dmg_type == SH_DMG_ELEMENTAL ||
+        !opa_valid_slot(b, hc->source_slot)) return;
     ShUnit *e = &b->units[hc->source_slot];
     if (e->side != SH_SIDE_ENEMY) return;
     OpAUnitAux *aux = opa_aux_get(b, &b->units[slot], true);
@@ -5286,6 +5679,38 @@ static bool kit_char_1502_crosly(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
  *     S3 x-2 teleporting assault leaving Bond marker + fatal-prevent return.
  * ========================================================================= */
 
+static void demetr_sync_means(ShBattle *b, ShUnit *e) {
+    if (!b || !e || !e->alive) return;
+    double best_cut = 0.0, best_rem = 0.0, slug_rem = 0.0;
+    int32_t best_src = -1, slug_src = -1;
+    for (int32_t j = 0; j < OPA_MEANS_CAP; j++) {
+        OpAMeansRec *mj = &g_opa_means[j];
+        if (!mj->active || mj->battle != b || mj->enemy_slot != e->slot || mj->enemy_id != e->id) continue;
+        if (mj->until <= b->time + 1e-9) { mj->active = false; continue; }
+        double rem = mj->until - b->time;
+        double c = mj->pct * (double)mj->stacks;
+        if (c > best_cut) { best_cut = c; best_rem = rem; best_src = mj->src_slot; }
+        if (mj->stacks >= mj->cap8 && rem > slug_rem) { slug_rem = rem; slug_src = mj->src_slot; }
+    }
+    if (best_cut > 0.0) {
+        ShKitBuffSpec db = {0};
+        db.def_mul = fmax(0.0, 1.0 - best_cut);
+        db.value = best_cut;
+        sh_kit_add_timed_buff(b, e->slot, best_src, "talent:demetr:means", fmax(0.05, best_rem), &db);
+    } else {
+        sh_kit_remove_buff_tag(b, e->slot, "talent:demetr:means");
+    }
+    if (slug_rem > 1e-6) {
+        ShKitBuffSpec sl = {0}; sl.move_mul = 0.2;
+        ShBuff sbf;
+        sh_kit_buff_spec_to_buff(&sl, "talent:demetr:means:sluggish", fmax(0.05, slug_rem), slug_src, &sbf);
+        sbf.status = SH_STATUS_SLUGGISH;
+        sh_unit_add_buff(b, e, &sbf);
+    } else {
+        sh_kit_remove_buff_tag(b, e->slot, "talent:demetr:means:sluggish");
+    }
+}
+
 static void demetr_apply_means(ShBattle *b, ShUnit *u, ShUnit *e) {
     if (!b || !u || !e || !e->alive || e->side != SH_SIDE_ENEMY) return;
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
@@ -5316,21 +5741,11 @@ static void demetr_apply_means(ShBattle *b, ShUnit *u, ShUnit *e) {
         g_opa_means[idx].enemy_id = e->id;
     }
     OpAMeansRec *m = &g_opa_means[idx];
+    if (m->until <= b->time + 1e-9) m->stacks = 0;
     int32_t cap = s2_on ? cap8 : cap5;
     if (m->stacks < cap) m->stacks++;
     m->cap5 = cap5; m->cap8 = cap8; m->pct = pct; m->until = b->time + dur;
-
-    double cut = pct * (double)m->stacks;
-    ShKitBuffSpec db = {0};
-    db.def_mul = fmax(0.0, 1.0 - cut);
-    db.value = cut;
-    ShBuff bf;
-    sh_kit_buff_spec_to_buff(&db, "talent:demetr:means", dur, u->slot, &bf);
-    bf.value = cut;
-    sh_unit_apply_strongest(b, e, &bf);
-    if (m->stacks >= cap8) {
-        sh_kit_apply_status(b, e->slot, u->slot, SH_STATUS_SLUGGISH, dur, 0.0);
-    }
+    demetr_sync_means(b, e);
 }
 
 static void demetr_reset_street(ShBattle *b, ShUnit *u) {
@@ -5349,10 +5764,9 @@ static void demetr_reset_street(ShBattle *b, ShUnit *u) {
 static void demetr_s1_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_ammo, void *ud) {
     (void)sk; (void)no_ammo; (void)ud;
     int32_t tgts[2];
-    if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, tgts) <= 0) return;
+    if (opa_pick_default_targets(b, u->slot, NULL, 0, 1, false, true, tgts) <= 0) return;
     double sc = sh_kit_bb(u, "atk_scale", 1.85);
     for (int32_t h = 0; h < 2 && b->units[tgts[0]].alive; h++) {
-        demetr_apply_means(b, u, &b->units[tgts[0]]);
         ShKitDmgOpts o;
         sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, sc);
         o.is_attack = true; o.is_skill = true;
@@ -5368,7 +5782,7 @@ static void demetr_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
         p->max_targets = (int32_t)fmax(1.0, floor(sh_kit_bb(u, "attack@max_target", 3.0)));
         p->dmg_mul = sh_kit_bb(u, "attack@atk_scale", 1.35);
     }
-    opa_apply_range(b, u, OPA_GRID_R3_13, 6);
+    opa_apply_range(b, u, OPA_GRID_DEMETR_S2, 8);
 }
 
 static void demetr_s2_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *ud) {
@@ -5391,25 +5805,47 @@ static bool demetr_s3_fly(ShBattle *b, ShUnit *u, OpAUnitAux *aux) {
     if (!g) return false;
     int32_t keys[32];
     int32_t kn = sh_absolute_range_keys(OPA_GRID_X2, 21, aux->ai[0], aux->ai[1], (ShDir)u->dir, 0, keys, 32);
-    int32_t cands[32]; int32_t cn = 0;
-    for (int32_t i = 0; i < b->enemy_count && cn < 32; i++) {
+    int32_t cands[128]; int32_t cn = 0;
+    for (int32_t i = 0; i < b->enemy_count && cn < 128; i++) {
         ShUnit *e = &b->units[b->enemy_slots[i]];
         if (!sh_kit_can_target_enemy(b, u, e, false, true, false)) continue;
-        int32_t er = (int32_t)llround(e->y), ec = (int32_t)llround(e->x);
+        bool in_x2 = false;
+        for (int32_t k = 0; k < kn; k++) {
+            int32_t kr = keys[k] / SH_COLS, kc = keys[k] % SH_COLS;
+            if (sh_body_on_tile(e, kr, kc)) { in_x2 = true; break; }
+        }
+        if (!in_x2) continue;
+        int32_t er = sh_js_round_i32_fast(e->y), ec = sh_js_round_i32_fast(e->x);
         if (!sh_grid_in_rect(g, er, ec) || !sh_grid_can_stand(g, er, ec, false)) continue;
         int32_t ek = er * SH_COLS + ec;
         if (g->tiles[ek].height != SH_HEIGHT_LOW) continue;
-        bool in_x2 = false;
-        for (int32_t k = 0; k < kn; k++) if (keys[k] == ek) { in_x2 = true; break; }
-        if (!in_x2) continue;
-        int32_t occ = b->occ[ek];
-        if (occ >= 0 && occ != u->slot && occ != aux->ai[2] && b->units[occ].alive) continue;
+        bool blocked = false;
+        for (int32_t ai = 0; ai < b->ally_count; ai++) {
+            const ShUnit *al = &b->units[b->ally_slots[ai]];
+            if (al->has_body && al->body_r == er && al->body_c == ec) { blocked = true; break; }
+        }
+        if (blocked) continue;
+        if (!(er == u->tile_r && ec == u->tile_c)) {
+            int32_t occ = b->occ[ek];
+            if (occ >= 0 && b->units[occ].alive) {
+                if (occ != aux->ai[2]) continue;
+            } else {
+                for (int32_t ai = 0; ai < b->ally_count; ai++) {
+                    const ShUnit *al = &b->units[b->ally_slots[ai]];
+                    if (al->alive || al->removed || (al->kind != SH_KIND_OP && al->kind != SH_KIND_TOKEN)) continue;
+                    int32_t rr = al->has_body ? al->body_r : al->home_r;
+                    int32_t rc = al->has_body ? al->body_c : al->home_c;
+                    if (rr == er && rc == ec) { blocked = true; break; }
+                }
+                if (blocked) continue;
+            }
+        }
         cands[cn++] = e->slot;
     }
     if (cn <= 0) return false;
-    sh_kit_sort_targets(b, u->slot, cands, cn, SH_SORT_NEAREST_GOAL);
+    opa_sort_default(b, u->slot, cands, cn);
     ShUnit *tgt = &b->units[cands[0]];
-    int32_t tr = (int32_t)llround(tgt->y), tc = (int32_t)llround(tgt->x);
+    int32_t tr = sh_js_round_i32_fast(tgt->y), tc = sh_js_round_i32_fast(tgt->x);
     bool home = (tr == aux->ai[0] && tc == aux->ai[1]);
     if (home) demetr_retreat_bond(rt, b, aux);
     if (!opa_move_redeploy(b, u, tr, tc, false)) return false;
@@ -5438,7 +5874,13 @@ static void demetr_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
     aux->ai[1] = u->tile_c;
     aux->ai[2] = -1;
     aux->ai[3] = 0; /* undead */
-    aux->af[0] = b->time + 1.0;
+    aux->ai[4] = -1; /* lastHit slot */
+    aux->ai[5] = -1; /* lastHit id */
+    aux->ai[6] = 0;  /* retarget flag */
+    double idle = sh_kit_bb(u, "attack@demetr_s3[target_timer].interval", 0.5) *
+                  fmax(1.0, sh_kit_bb(u, "attack@demetr_s3[target_timer].time_stack", 2.0));
+    aux->af[0] = b->time + idle;
+    aux->af[2] = -1e9;
     if (!demetr_s3_fly(b, u, aux)) {
         opa_move_redeploy(b, u, u->tile_r, u->tile_c, false);
     }
@@ -5448,8 +5890,16 @@ static void demetr_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
     (void)sk; (void)dt; (void)ud;
     OpAUnitAux *aux = opa_aux_get(b, u, false);
     if (!aux || !sh_kit_unit_up(u)) return;
+    if (aux->ai[6]) {
+        aux->ai[6] = 0;
+        if (demetr_s3_fly(b, u, aux)) return;
+    }
     if (b->time + 1e-9 >= aux->af[0]) {
-        if (!demetr_s3_fly(b, u, aux)) aux->af[0] = b->time + 0.5;
+        double iv = fmax(0.05, sh_kit_bb(u, "attack@demetr_s3[target_timer].interval", 0.5));
+        if (!demetr_s3_fly(b, u, aux)) {
+            int32_t guard = 0;
+            while (aux->af[0] <= b->time + 1e-9 && guard++ < 64) aux->af[0] += iv;
+        }
     }
 }
 
@@ -5480,14 +5930,6 @@ static void demetr_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     double dt = hc ? hc->dt : SH_TICK;
 
-    /* Native attack applies Means */
-    if (st && sh_kit_unit_up(u) && u->stat_attacks > st->i[3]) {
-        st->i[3] = u->stat_attacks;
-        int32_t tgts[4];
-        int32_t tn = sh_kit_pick_n_targets(b, slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, tgts);
-        if (tn > 0) demetr_apply_means(b, u, &b->units[tgts[0]]);
-    }
-
     /* T2 dodge decay 2%/s for trig_cnt times */
     if (st && sh_kit_unit_up(u)) {
         double dec = sh_kit_talent_bb(u, 1, "dec_prob", 0.02);
@@ -5504,21 +5946,54 @@ static void demetr_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
         }
     }
 
-    /* Drop Means > cap5 back to cap5 when not in S2 */
+    /* Drop Means > cap5 back to cap5 when not in S2; re-sync on expiration */
     bool s2_on = (st && st->i[0] == 2 && rt && sh_kit_skill_active(rt, slot) && sh_kit_unit_up(u));
     for (int32_t i = 0; i < OPA_MEANS_CAP; i++) {
         OpAMeansRec *m = &g_opa_means[i];
         if (!m->active || m->battle != b || m->src_slot != slot) continue;
         if (b->time >= m->until - 1e-9 || !opa_valid_slot(b, m->enemy_slot) || !b->units[m->enemy_slot].alive) {
+            int32_t eslot = m->enemy_slot;
             m->active = false;
+            if (opa_valid_slot(b, eslot) && b->units[eslot].alive) demetr_sync_means(b, &b->units[eslot]);
             continue;
         }
         if (m->stacks > m->cap5 && !s2_on) {
             m->stacks = m->cap5;
-            double cut = m->pct * (double)m->stacks;
-            ShKitBuffSpec db = {0}; db.def_mul = fmax(0.0, 1.0 - cut); db.value = cut;
-            sh_kit_add_timed_buff(b, m->enemy_slot, slot, "talent:demetr:means", fmax(0.05, m->until - b->time), &db);
+            demetr_sync_means(b, &b->units[m->enemy_slot]);
         }
+    }
+}
+
+static void demetr_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !opa_valid_slot(b, slot) || !opa_valid_slot(b, hc->target_slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!st || st->i[0] != 3 || !rt || !sh_kit_skill_active(rt, slot) || !sh_kit_unit_up(u)) return;
+    if (b->units[hc->target_slot].side != SH_SIDE_ENEMY) return;
+    OpAUnitAux *aux = opa_aux_get(b, u, false);
+    if (!aux) return;
+    double idle = sh_kit_bb(u, "attack@demetr_s3[target_timer].interval", 0.5) *
+                  fmax(1.0, sh_kit_bb(u, "attack@demetr_s3[target_timer].time_stack", 2.0));
+    aux->af[0] = b->time + idle;
+}
+
+static void demetr_on_death(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || !opa_valid_slot(b, slot) || !opa_valid_slot(b, hc->unit_slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!st || st->i[0] != 3 || !rt || !sh_kit_skill_active(rt, slot) || !sh_kit_unit_up(u)) return;
+    OpAUnitAux *aux = opa_aux_get(b, u, false);
+    if (!aux || aux->ai[4] < 0) return;
+    ShUnit *e = &b->units[hc->unit_slot];
+    if (e->side != SH_SIDE_ENEMY || e->slot != aux->ai[4] || e->id != aux->ai[5]) return;
+    double listen = sh_kit_bb(u, "attack@finish_listener_duration", 3.0);
+    if (sh_kit_is_elite_or_boss(b, e) && (b->time - aux->af[2]) <= listen + 1e-9) {
+        aux->ai[4] = -1;
+        aux->ai[6] = 1; /* retarget on next S3 tick */
     }
 }
 
@@ -5529,6 +6004,18 @@ static void demetr_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     ShUnit *e = &b->units[hc->target_slot];
     if (e->side != SH_SIDE_ENEMY) return;
     demetr_apply_means(b, u, e);
+
+    /* Track lastHit for S3 elite/boss finish retarget */
+    ShOpKitState *st = sh_kit_state_unit(u);
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (st && st->i[0] == 3 && rt && sh_kit_skill_active(rt, slot)) {
+        OpAUnitAux *aux = opa_aux_get(b, u, false);
+        if (aux) {
+            aux->ai[4] = e->slot;
+            aux->ai[5] = e->id;
+            aux->af[2] = b->time;
+        }
+    }
 
     /* T1 linear low-HP damage increase */
     double hp_hi = sh_kit_talent_bb(u, 0, "min_hp_ratio", 1.0);
@@ -5541,12 +6028,24 @@ static void demetr_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
         hc->mul *= (1.0 + add_lo + (add_hi - add_lo) * t);
     }
     /* S3 crit */
-    ShOpKitState *st = sh_kit_state_unit(u);
-    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     if (st && st->i[0] == 3 && rt && sh_kit_skill_active(rt, slot)) {
         double pr = sh_kit_bb(u, "attack@demetr_s3[bonus].prob", 0.30);
         double ps = sh_kit_bb(u, "attack@demetr_s3[bonus].prob_atk_scale", 1.80);
         if (pr > 0.0 && ps != 1.0 && sh_rng_next(&b->rng) < pr) hc->amount *= ps;
+    }
+}
+
+static void demetr_s3_fatal_end_cb(ShBattle *b, uint32_t sid, int32_t cnt, void *ud) {
+    (void)sid; (void)cnt;
+    int32_t packed = (int32_t)(intptr_t)ud;
+    int32_t slot = packed & 0x3FF;
+    uint32_t act = (uint32_t)((packed >> 10) & 0xFFFF);
+    if (!opa_valid_slot(b, slot)) return;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!rt) return;
+    ShSkillRuntime *sk = sh_kit_skill_rt(rt, slot);
+    if (sk && sk->active && (sk->activations & 0xFFFFu) == act) {
+        sh_kit_force_end_skill(rt, slot, SH_SK_END_MANUAL);
     }
 }
 
@@ -5564,7 +6063,13 @@ static void demetr_on_fatal(ShBattle *b, ShHookCtx *hc, void *ud) {
             ShKitBuffSpec ub = {0};
             ub.flags = SH_FLAG_UNTARGETABLE | SH_FLAG_NO_BLOCK | SH_FLAG_HEAL_FREE;
             sh_kit_add_buff(b, slot, slot, "skill:demetr:undeadable", &ub);
-            sh_kit_force_end_skill(rt, slot, SH_SK_END_MANUAL);
+            ShSkillRuntime *sk = sh_kit_skill_rt(rt, slot);
+            if (b->hooks && sk) {
+                int32_t packed = (slot & 0x3FF) | ((int32_t)(sk->activations & 0xFFFFu) << 10);
+                sh_sched_after(b->hooks, b->time, 0.0, demetr_s3_fatal_end_cb, (void *)(intptr_t)packed, slot, false);
+            } else {
+                sh_kit_force_end_skill(rt, slot, SH_SK_END_MANUAL);
+            }
         }
         return;
     }
@@ -5596,6 +6101,8 @@ static bool kit_char_4037_demetr(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 
     opa_hook(ctx, SH_HOOK_TICK, demetr_on_tick, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_HIT, demetr_on_hit, (void *)(intptr_t)u->slot, 10, false);
+    opa_hook(ctx, SH_HOOK_DAMAGED, demetr_on_damaged, (void *)(intptr_t)u->slot, 0, false);
+    opa_hook(ctx, SH_HOOK_DEATH, demetr_on_death, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_FATAL, demetr_on_fatal, (void *)(intptr_t)u->slot, -50, false);
     opa_hook(ctx, SH_HOOK_DEPLOY, demetr_on_deploy, (void *)(intptr_t)u->slot, 0, false);
 
@@ -5608,14 +6115,22 @@ static bool kit_char_4037_demetr(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 25.0), opa_init_sp(u, 15.0), opa_dur(u, 18.0), &sb,
             demetr_s2_start, demetr_s2_end, NULL, NULL);
-        opa_set_trigger_grid(sk, OPA_GRID_DEMETR_S2, 8);
+        if (sk) {
+            sk->manual = true;
+            opa_set_trigger_grid(sk, OPA_GRID_DEMETR_S2, 8);
+        }
     } else {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "attack@demetr_s3[bonus].atk", 0.90);
         sb.aspd = sh_kit_bb(u, "attack@demetr_s3[bonus].attack_speed", 50.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 45.0), opa_init_sp(u, 30.0), opa_dur(u, 30.0), &sb,
             demetr_s3_start, demetr_s3_end, demetr_s3_tick, NULL);
+        if (sk) {
+            sk->manual = true;
+            sk->no_range_extend = true;
+            opa_set_trigger_grid(sk, OPA_GRID_X2, 21);
+        }
     }
     return true;
 }
@@ -5657,8 +6172,23 @@ static void dminon_s1_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
     }
 }
 
+static void dminon_cache_leave(const ShBattle *b, ShUnit *u) {
+    if (!b || !u) return;
+    int32_t di = u->slot % OPA_DOM_CAP;
+    OpADomEntry *de = &g_opa_doms[di];
+    if (!de->active || de->battle != b || de->unit_slot != u->slot || de->unit_id != u->id) return;
+    de->cached_seq = u->deploy_seq;
+    de->cached_atk = sh_unit_stats_fast(b, u)->atk;
+    memset(de->cached_bits, 0, sizeof(de->cached_bits));
+    if (u->ally_idx >= 0 && b->ally_ranges) {
+        const ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+        for (int32_t w = 0; w < (SH_TILES + 63) / 64; w++) de->cached_bits[w] = ar->range_key_bits[w];
+    }
+}
+
 static void dminon_s1_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *ud) {
-    (void)sk; (void)reason; (void)ud;
+    (void)sk; (void)ud;
+    if (reason == SH_SK_END_DEATH) dminon_cache_leave(b, u);
     char mkey[40];
     snprintf(mkey, sizeof(mkey), "dminon:halt#%d", u->id);
     for (int32_t i = 0; i < b->enemy_count; i++) sh_kit_remove_buff_tag(b, b->enemy_slots[i], mkey);
@@ -5683,14 +6213,25 @@ static void dminon_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
 }
 
 static void dminon_s2_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt, void *ud) {
-    (void)b; (void)u; (void)ud;
+    (void)ud;
+    if (b && u && sh_kit_unit_up(u)) {
+        for (int32_t i = 0; i < b->enemy_count; i++) {
+            ShUnit *e = &b->units[b->enemy_slots[i]];
+            if (!e->alive || e->hidden || !e->deployed || !dminon_on_field(b, e)) continue;
+            ShKitBuffSpec nd = {0};
+            nd.dodge_phys = -10.0;
+            nd.dodge_arts = -10.0;
+            sh_kit_add_timed_buff(b, e->slot, u->slot, "dminon:s2:nododge", SH_KIT_PROTECT_TICK_HOLD, &nd);
+        }
+    }
     if (!sk || !isfinite(sk->time_left)) return;
     sk->time_left -= dt;
     if (sk->time_left <= 1e-9) sh_skill_rt_end(sk, b, u, SH_SK_END_DURATION);
 }
 
 static void dminon_s2_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *ud) {
-    (void)sk; (void)reason; (void)ud;
+    (void)sk; (void)ud;
+    if (reason == SH_SK_END_DEATH) dminon_cache_leave(b, u);
     sh_kit_remove_buff_tag(b, u->slot, "dminon:s2:aspd");
     opa_restore_range(b, u);
 }
@@ -5703,7 +6244,8 @@ static void dminon_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
 }
 
 static void dminon_s3_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *ud) {
-    (void)sk; (void)reason; (void)ud;
+    (void)sk; (void)ud;
+    if (reason == SH_SK_END_DEATH) dminon_cache_leave(b, u);
     opa_restore_range(b, u);
 }
 
@@ -5722,6 +6264,7 @@ static void dminon_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (!st || !sh_kit_unit_up(u)) return;
     double dt = hc ? hc->dt : SH_TICK;
     st->f[1] = sh_unit_stats_fast(b, u)->atk; /* cache ATK for T2 */
+    dminon_cache_leave(b, u);
 
     /* T1 ASPD cut on ground enemies on field */
     double cut = fabs(sh_kit_talent_bb(u, 0, "attack_speed", -15.0));
@@ -5786,7 +6329,9 @@ static void dminon_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (!st || st->i[0] != 3 || !rt || !sh_kit_skill_active(rt, slot) || !sh_kit_unit_up(u)) return;
     ShUnit *ally = &b->units[hc->target_slot];
     ShUnit *src = &b->units[hc->source_slot];
-    if (ally->side != SH_SIDE_ALLY || src->side != SH_SIDE_ENEMY || !src->alive || src->hidden || sh_unit_is_flying_fast(b, src)) return;
+    if (ally->side != SH_SIDE_ALLY || ally->kind == SH_KIND_DEVICE || !ally->deployed || ally->hidden ||
+        (sh_unit_stats_fast(b, ally)->flags & SH_FLAG_UNTARGETABLE)) return;
+    if (src->side != SH_SIDE_ENEMY || !src->alive || src->hidden || sh_unit_is_flying_fast(b, src)) return;
     if (!dminon_on_field(b, ally)) return;
     OpAUnitAux *aux = opa_aux_get(b, u, true);
     if (!aux) return;
@@ -5818,28 +6363,82 @@ static void dminon_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     }
 }
 
+static void dminon_burst_fire(ShBattle *b, int32_t bidx) {
+    if (bidx < 0 || bidx >= OPA_DMINON_BURST_CAP) return;
+    OpADminonBurst *db = &g_opa_dm_bursts[bidx];
+    if (!db->active || db->battle != b) return;
+    db->active = false;
+    if (!opa_valid_slot(b, db->src_slot)) return;
+    ShUnit *u = &b->units[db->src_slot];
+    for (int32_t i = 0; i < b->enemy_count; i++) {
+        ShUnit *e = &b->units[b->enemy_slots[i]];
+        if (!sh_kit_can_target_enemy(b, u, e, false, true, false)) continue;
+        if (!opa_unit_on_range_bits(e, db->field_bits)) continue;
+        if (db->scale > 0.0) {
+            ShKitDmgOpts o;
+            sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, 0.0);
+            o.flat_amount = db->cached_atk * db->scale;
+            o.is_talent = true;
+            sh_kit_deal_damage(b, db->src_slot, e->slot, &o);
+        }
+        if (db->stun > 0.0 && e->alive) sh_kit_apply_status(b, e->slot, db->src_slot, SH_STATUS_STUN, db->stun, 0.0);
+    }
+}
+
+static void dminon_burst_sched_cb(ShBattle *b, uint32_t sid, int32_t cnt, void *ud) {
+    (void)sid; (void)cnt;
+    dminon_burst_fire(b, (int32_t)(intptr_t)ud);
+}
+
 static void dminon_on_death(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->unit_slot != slot || !opa_valid_slot(b, slot)) return;
     ShUnit *u = &b->units[slot];
     ShOpKitState *st = sh_kit_state_unit(u);
-    double cached_atk = (st && st->f[1] > 0.0) ? st->f[1] : sh_unit_stats_fast(b, u)->atk;
+    int32_t di_self = slot % OPA_DOM_CAP;
+    const OpADomEntry *de_self = &g_opa_doms[di_self];
+    bool fresh = (de_self->active && de_self->battle == b && de_self->unit_slot == slot &&
+                  de_self->unit_id == u->id && de_self->cached_seq == u->deploy_seq);
+    double cached_atk = (fresh && de_self->cached_atk > 0.0) ? de_self->cached_atk :
+                        ((st && st->f[1] > 0.0) ? st->f[1] : sh_unit_stats_fast(b, u)->atk);
     double sc = sh_kit_talent_bb(u, 1, "atk_scale", 5.00);
     double stun = sh_kit_talent_bb(u, 1, "stun", 4.0);
-    const ShAllyRange *ar = (u->ally_idx >= 0 && b->ally_ranges) ? &b->ally_ranges[u->ally_idx] : NULL;
-    for (int32_t i = 0; i < b->enemy_count; i++) {
-        ShUnit *e = &b->units[b->enemy_slots[i]];
-        if (!e->alive || e->hidden || sh_unit_is_flying_fast(b, e)) continue;
-        bool on_own = (ar && opa_unit_on_range_bits(e, ar->range_key_bits));
-        if (!on_own && !dminon_on_field(b, e)) continue;
-        if (sc > 0.0) {
-            ShKitDmgOpts o;
-            sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, 0.0);
-            o.flat_amount = cached_atk * sc;
-            o.is_talent = true;
-            sh_kit_deal_damage(b, slot, e->slot, &o);
+    int32_t bidx = -1;
+    for (int32_t i = 0; i < OPA_DMINON_BURST_CAP; i++) {
+        if (!g_opa_dm_bursts[i].active) { bidx = i; break; }
+    }
+    if (bidx < 0) return;
+    OpADminonBurst *db = &g_opa_dm_bursts[bidx];
+    memset(db, 0, sizeof(*db));
+    db->active = true;
+    db->battle = b;
+    db->src_slot = slot;
+    db->src_id = u->id;
+    db->cached_atk = cached_atk;
+    db->scale = sc;
+    db->stun = stun;
+    if (fresh) {
+        for (int32_t w = 0; w < (SH_TILES + 63) / 64; w++) db->field_bits[w] |= de_self->cached_bits[w];
+    } else if (u->ally_idx >= 0 && b->ally_ranges) {
+        const ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+        for (int32_t w = 0; w < (SH_TILES + 63) / 64; w++) db->field_bits[w] |= ar->range_key_bits[w];
+    }
+    for (int32_t i = 0; i < OPA_DOM_CAP; i++) {
+        if (!g_opa_doms[i].active || g_opa_doms[i].battle != b) continue;
+        int32_t dslot = g_opa_doms[i].unit_slot;
+        if (!opa_valid_slot(b, dslot)) continue;
+        const ShUnit *du = &b->units[dslot];
+        if (du->id != g_opa_doms[i].unit_id || !sh_kit_unit_up(du)) continue;
+        if (du->ally_idx >= 0 && b->ally_ranges) {
+            const ShAllyRange *dar = &b->ally_ranges[du->ally_idx];
+            for (int32_t w = 0; w < (SH_TILES + 63) / 64; w++) db->field_bits[w] |= dar->range_key_bits[w];
         }
-        if (stun > 0.0 && e->alive) sh_kit_apply_status(b, e->slot, slot, SH_STATUS_STUN, stun, 0.0);
+    }
+    if (b->hooks) {
+        /* KO delay 0.7s (not owner-bound so it still fires after death) */
+        sh_sched_after(b->hooks, b->time, 0.7, dminon_burst_sched_cb, (void *)(intptr_t)bidx, -1, false);
+    } else {
+        dminon_burst_fire(b, bidx);
     }
 }
 
@@ -5857,13 +6456,21 @@ static bool kit_char_4246_dminon(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 
     /* Register in shared field table */
     int32_t di = u->slot % OPA_DOM_CAP;
-    g_opa_doms[di] = (OpADomEntry){ true, b, u->slot, u->id, fabs(sh_kit_talent_bb(u, 0, "attack_speed", -15.0)) };
+    memset(&g_opa_doms[di], 0, sizeof(OpADomEntry));
+    g_opa_doms[di].active = true;
+    g_opa_doms[di].battle = b;
+    g_opa_doms[di].unit_slot = u->slot;
+    g_opa_doms[di].unit_id = u->id;
+    g_opa_doms[di].aspd_cut = fabs(sh_kit_talent_bb(u, 0, "attack_speed", -15.0));
+    g_opa_doms[di].cached_seq = -1;
 
-    /* AMB-X slow aura */
+    /* AMB-X slow aura (stacks per source) */
     double mx = opa_hidden_bb(ctx->rt, u, "move_speed", opa_is_mod(ctx, "equip_1") ? -0.20 : 0.0);
     if (mx < 0.0) {
+        char akey[40];
+        snprintf(akey, sizeof(akey), "dminon:ambx#%d", u->id);
         ShKitAuraCfg ac = {0};
-        ac.key = "dminon:ambx";
+        ac.key = akey;
         ac.target_side = SH_SIDE_ENEMY;
         ac.area = SH_AURA_AREA_RANGE;
         ac.interval = 0.25;
@@ -5881,15 +6488,17 @@ static bool kit_char_4246_dminon(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     if (sel == 1) {
         ShKitBuffSpec sb = {0};
         sb.aspd = sh_kit_bb(u, "attack_speed", 40.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 25.0), opa_init_sp(u, 10.0), opa_dur(u, 20.0), &sb,
             NULL, dminon_s1_end, dminon_s1_tick, NULL);
+        if (sk) sk->manual = true;
     } else if (sel == 2) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.85);
         ShSkillRuntime *sk = sh_kit_setup_skill_toggle(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 25.0), opa_init_sp(u, 10.0), 0.0, &sb,
             dminon_s2_start, dminon_s2_end, dminon_s2_tick, NULL);
+        if (sk) sk->manual = true;
         opa_set_trigger_grid(sk, OPA_GRID_Y3, 13);
     } else {
         ShKitBuffSpec sb = {0};
@@ -5898,6 +6507,7 @@ static bool kit_char_4246_dminon(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 45.0), opa_init_sp(u, 30.0), opa_dur(u, 36.0), &sb,
             dminon_s3_start, dminon_s3_end, NULL, NULL);
+        if (sk) sk->manual = true;
         opa_set_trigger_grid(sk, OPA_GRID_Y10, 18);
     }
     return true;
@@ -6268,34 +6878,39 @@ static bool kit_char_4048_doroth(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 
 static void ebnhlz_yiyin(ShBattle *b, ShUnit *u, ShUnit *tgt) {
     if (!b || !u || !tgt || !tgt->alive) return;
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (!st) return;
     double sc = sh_kit_talent_bb(u, 1, "atk_scale", 0.17);
     double spl = sh_kit_talent_bb(u, 1, "atk_scale_2", 0.0);
     double elem = sh_kit_talent_bb(u, 1, "element_atk_scale", 0.0);
     double rad = sh_kit_talent_bb(u, 1, "range_radius", 1.1);
     int32_t cnt = (int32_t)floor(sh_kit_talent_bb(u, 1, "cnt", 0.0));
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_radius(b, u->slot, tgt->x, tgt->y, rad, true, false, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = opa_enemies_in_body_radius(b, u->slot, tgt->x, tgt->y, rad, true, false, foes, 128);
     int32_t others = 0;
     for (int32_t i = 0; i < fn; i++) if (foes[i] != tgt->slot) others++;
+    st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 2);
     if (others <= cnt) {
         if (sc > 0.0) {
             ShKitDmgOpts o; sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, sc);
-            o.is_talent = true; o.emit_hooks = false;
+            o.is_talent = true;
             sh_kit_deal_damage(b, u->slot, tgt->slot, &o);
         }
     } else if (spl > 0.0) {
         for (int32_t i = 0; i < fn; i++) {
-            if (foes[i] == tgt->slot) continue;
+            if (foes[i] == tgt->slot || !b->units[foes[i]].alive) continue;
             ShKitDmgOpts o; sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, spl);
-            o.is_talent = true; o.is_splash = true; o.emit_hooks = false;
+            o.is_talent = true; o.is_splash = true;
             sh_kit_deal_damage(b, u->slot, foes[i], &o);
         }
     }
     if (elem > 0.0 && tgt->alive && opa_has_status(b, tgt, SH_STATUS_APOPTOSIS_BURST)) {
         ShKitDmgOpts oe; sh_kit_dmg_opts_default(&oe, SH_DMG_ELEMENTAL, elem);
-        oe.is_talent = true; oe.emit_hooks = false;
+        oe.elem_id = SH_ELEM_APOPTOSIS;
+        oe.is_talent = true;
         sh_kit_deal_damage(b, u->slot, tgt->slot, &oe);
     }
+    st->flags &= ~(SH_KIT_ST_FLAG_USER_BASE << 2);
 }
 
 static void ebnhlz_s1_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
@@ -6708,15 +7323,16 @@ static bool kit_char_4123_ela(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 
 static int32_t gdglow_pick_target(ShBattle *b, ShUnit *u, bool global) {
     if (global) {
-        int32_t best = -1;
-        double best_rem = 1e9;
-        for (int32_t i = 0; i < b->enemy_count; i++) {
+        int32_t cands[SH_MAX_ENEMIES];
+        int32_t cn = 0;
+        for (int32_t i = 0; i < b->enemy_count && cn < SH_MAX_ENEMIES; i++) {
             ShUnit *e = &b->units[b->enemy_slots[i]];
             if (!sh_kit_can_target_enemy(b, u, e, true, false, false)) continue;
-            double rem = e->rem_dist_valid ? e->cached_rem_dist : sh_hypot(e->x - u->x, e->y - u->y);
-            if (rem < best_rem) { best_rem = rem; best = e->slot; }
+            cands[cn++] = e->slot;
         }
-        return best;
+        if (cn <= 0) return -1;
+        sh_kit_sort_targets(b, u->slot, cands, cn, SH_SORT_NEAREST_GOAL);
+        return cands[0];
     }
     int32_t tgts[2];
     return sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, true, false, tgts) > 0 ? tgts[0] : -1;
@@ -6799,8 +7415,8 @@ static void gdglow_drones_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, doubl
                 aux->ai[12 + i] = 1;
                 double bx = tgt->x, by = tgt->y;
                 aux->ai[i] = -1;
-                int32_t foes[32];
-                int32_t fn = sh_kit_enemies_in_radius(b, u->slot, bx, by, 1.1, true, false, false, foes, 32);
+                int32_t foes[128];
+                int32_t fn = sh_kit_enemies_in_radius(b, u->slot, bx, by, 1.1, true, false, false, foes, 128);
                 for (int32_t f = 0; f < fn; f++) {
                     ShKitDmgOpts bo;
                     sh_kit_dmg_opts_default(&bo, SH_DMG_ARTS, bsc);
@@ -6825,10 +7441,41 @@ static void gdglow_drones_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkil
     opa_restore_profile(b, u);
 }
 
+static void gdglow_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !opa_valid_slot(b, slot) || !opa_valid_slot(b, hc->target_slot)) return;
+    if (hc->dmg_type == SH_DMG_ELEMENTAL) return;
+    ShUnit *u = &b->units[slot];
+    ShUnit *e = &b->units[hc->target_slot];
+    if (e->side != SH_SIDE_ENEMY || !sh_kit_unit_up(u)) return;
+    ShOpKitState *st = sh_kit_state_unit(u);
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!st || (st->flags & (SH_KIT_ST_FLAG_USER_BASE << 0))) return;
+    /* Normal attacks only: Mech-Accord Caster attached funnel drone addition */
+    if (rt && sh_kit_skill_active(rt, slot)) return;
+    double f_init = sh_kit_trait_bb(u, "init_atk_scale", 0.20);
+    double f_delta = sh_kit_trait_bb(u, "delta_atk_scale", 0.15);
+    double f_max = sh_kit_trait_bb(u, "max_atk_scale", 1.10);
+    double ramp = (st->i[2] == e->id) ? fmin(f_max, st->f[0] + f_delta) : f_init;
+    st->i[2] = e->id;
+    st->f[0] = ramp;
+    if (e->alive && e->hp > 0.0 && ramp > 0.0) {
+        st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 0);
+        ShKitDmgOpts o;
+        sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, ramp);
+        o.is_talent = true;
+        sh_kit_deal_damage(b, slot, e->slot, &o);
+        st->flags &= ~(SH_KIT_ST_FLAG_USER_BASE << 0);
+    }
+}
+
 static void gdglow_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->unit_slot != slot || !opa_valid_slot(b, slot)) return;
-    OpAUnitAux *aux = opa_aux_get(b, &b->units[slot], true);
+    ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (st) { st->i[2] = -1; st->f[0] = 0.0; }
+    OpAUnitAux *aux = opa_aux_get(b, u, true);
     if (aux) {
         for (int32_t i = 0; i < 4; i++) aux->ai[12 + i] = 1;
     }
@@ -6837,6 +7484,8 @@ static void gdglow_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
 static bool kit_char_377_gdglow(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     int32_t sel = opa_sel_skill(ctx, "skchr_gdglow_1", "skchr_gdglow_2", "skchr_gdglow_3", 3);
     ctx->st->i[0] = sel;
+    ctx->st->i[2] = -1;
+    ctx->st->f[0] = 0.0;
 
     /* T2 RES ignore */
     double pen = sh_kit_talent_bb(u, 1, "magic_resist_penetrate_fixed", 18.0);
@@ -6845,14 +7494,16 @@ static bool kit_char_377_gdglow(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_add_buff(b, u->slot, u->slot, "talent:gdglow:pen", &ps);
     }
     opa_hook(ctx, SH_HOOK_DEPLOY, gdglow_on_deploy, (void *)(intptr_t)u->slot, 0, false);
+    opa_hook(ctx, SH_HOOK_DAMAGED, gdglow_on_damaged, (void *)(intptr_t)u->slot, 0, false);
 
     if (sel == 1) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.55);
         sb.aspd = sh_kit_bb(u, "attack_speed", 40.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 30.0), opa_init_sp(u, 15.0), opa_dur(u, 25.0), &sb,
             gdglow_drones_start, gdglow_drones_end, gdglow_drones_tick, NULL);
+        if (sk) sk->manual = true;
     } else if (sel == 2) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.65);
@@ -6862,9 +7513,10 @@ static bool kit_char_377_gdglow(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     } else {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.75);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_GDGLOW_SKILL_2, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_GDGLOW_SKILL_2, SH_SP_TIME,
             opa_sp_cost(u, 35.0), opa_init_sp(u, 20.0), opa_dur(u, 30.0), &sb,
             gdglow_drones_start, gdglow_drones_end, gdglow_drones_tick, NULL);
+        if (sk) sk->manual = true;
     }
     return true;
 }
@@ -6877,12 +7529,12 @@ static bool kit_char_377_gdglow(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
  *     S1 ASPD, S2/S3 15x500 phys shots on front ally then HP+DEF / ATK+ASPD buff.
  * ========================================================================= */
 
-static void haak_stimulant(ShBattle *b, ShUnit *u, bool is_s3) {
+static void haak_stimulant(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool is_s3) {
     int32_t tslot = opa_pick_front_ally(b, u, false);
     if (tslot < 0) return;
     ShUnit *t = &b->units[tslot];
     double dmg = sh_kit_bb(u, "damage", 500.0);
-    double dur = opa_dur(u, is_s3 ? 20.0 : 30.0);
+    double dur = (sk && sk->duration > 0.0) ? sk->duration : opa_dur(u, is_s3 ? 20.0 : 30.0);
     for (int32_t i = 0; i < 15 && t->alive && u->alive; i++) {
         ShKitDmgOpts o;
         sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, 0.0);
@@ -6909,13 +7561,13 @@ static void haak_stimulant(ShBattle *b, ShUnit *u, bool is_s3) {
 }
 
 static void haak_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
-    (void)sk; (void)ud;
-    haak_stimulant(b, u, false);
+    (void)ud;
+    haak_stimulant(sk, b, u, false);
 }
 
 static void haak_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
-    (void)sk; (void)ud;
-    haak_stimulant(b, u, true);
+    (void)ud;
+    haak_stimulant(sk, b, u, true);
 }
 
 static void haak_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
@@ -6946,12 +7598,14 @@ static void haak_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (!st || !sh_kit_unit_up(u)) return;
     double dt = hc ? hc->dt : SH_TICK;
 
-    /* Geek profession HP drain is driven by kits_shared.c (prof_tag==1); only run fallback in synthetic unit-test arenas */
+    /* Geek trait drain: in real battles kits_shared.c already drains 3% maxHP/s (matching profession default);
+     * in synthetic unit-test arenas without profession drain, apply trait.hp_ratio non-lethally. */
     if (opa_is_synthetic_arena(rt, slot)) {
         st->f[0] += dt;
         if (st->f[0] >= 1.0 - 1e-9) {
             st->f[0] -= 1.0;
-            double loss = sh_unit_stats_fast(b, u)->max_hp * sh_kit_trait_bb(u, "hp_ratio", 0.01);
+            double mhp = sh_unit_stats_fast(b, u)->max_hp;
+            double loss = mhp * sh_kit_trait_bb(u, "hp_ratio", 0.01);
             if (u->hp - loss < 1.0) loss = fmax(0.0, u->hp - 1.0);
             if (loss > 0.0) sh_deal_hp_lose(b, slot, slot, loss);
         }
@@ -6969,6 +7623,8 @@ static void haak_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->unit_slot != slot || hc->value > 0.5) return;
     ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (st) st->f[0] = 0.0;
     double hs = sh_kit_talent_bb(u, 1, "healinrange.heal_scale", 0.0);
     if (hs > 0.0) {
         int32_t tslot = opa_pick_front_ally(b, u, true);
@@ -6994,16 +7650,19 @@ static bool kit_char_225_haak(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     if (sel == 1) {
         ShKitBuffSpec sb = {0};
         sb.aspd = sh_kit_bb(u, "attack_speed", 60.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 25.0), opa_init_sp(u, 10.0), opa_dur(u, 20.0), &sb, NULL, NULL, NULL, NULL);
+        if (sk) sk->manual = true;
     } else if (sel == 2) {
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 32.0), opa_init_sp(u, 15.0), opa_dur(u, 30.0), NULL,
             haak_s2_start, NULL, NULL, NULL);
+        if (sk) sk->manual = true;
     } else {
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 32.0), opa_init_sp(u, 15.0), opa_dur(u, 20.0), NULL,
             haak_s3_start, NULL, NULL, NULL);
+        if (sk) sk->manual = true;
     }
     return true;
 }
@@ -7168,6 +7827,17 @@ static void haruka_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
     }
 }
 
+static void haruka_on_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !opa_valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (sh_kit_unit_up(u)) {
+        if (st) st->i[3] = u->stat_attacks;
+        haruka_grant(b, u);
+    }
+}
+
 static void haruka_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     (void)hc;
     int32_t slot = (int32_t)(intptr_t)ud;
@@ -7301,8 +7971,8 @@ static void haruka_on_heal(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (ts->flags & (SH_FLAG_NO_HEAL | SH_FLAG_HEAL_FREE)) return;
     double eff_heal = hc->amount * sh_unit_stats_fast(b, u)->healing_dealt_mul * ts->healing_taken_mul;
     if (!(eff_heal > 0.0)) return;
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_radius(b, slot, t->x, t->y, rad, true, false, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = sh_kit_enemies_in_radius(b, slot, t->x, t->y, rad, true, false, false, foes, 128);
     sh_kit_sort_targets(b, t->slot, foes, fn, SH_SORT_NEAREST_SRC);
     int32_t take = fn < max_e ? fn : max_e;
     for (int32_t i = 0; i < take; i++) {
@@ -7324,6 +7994,7 @@ static bool kit_char_4202_haruka(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ShAttackProfile *p = opa_profile_mut(b, u);
     if (p) { p->dmg_type = SH_DMG_ARTS; p->max_targets = at; p->can_hit_fly = true; }
 
+    opa_hook(ctx, SH_HOOK_ATTACK, haruka_on_attack, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_TICK, haruka_on_tick, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_DAMAGED, haruka_on_damaged, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_DEPLOY, haruka_on_deploy, (void *)(intptr_t)u->slot, 0, false);
@@ -7389,16 +8060,15 @@ static void headb2_highland_strike(ShBattle *b, ShUnit *u, int32_t k, double atk
     if (!g || !st) return;
     static const int32_t x5[5][2] = {{0,0},{1,0},{-1,0},{0,1},{0,-1}};
     int32_t kr = k / SH_COLS, kc = k % SH_COLS;
-    int32_t foes[32];
+    int32_t foes[128];
     int32_t fn = 0;
-    for (int32_t ei = 0; ei < b->enemy_count && fn < 32; ei++) {
+    for (int32_t ei = 0; ei < b->enemy_count && fn < 128; ei++) {
         ShUnit *e = &b->units[b->enemy_slots[ei]];
         if (!sh_kit_can_target_enemy(b, u, e, false, true, false)) continue;
-        int32_t er = (int32_t)floor(e->y + 0.5), ec = (int32_t)floor(e->x + 0.5);
         bool in_x5 = false;
         for (int32_t d = 0; d < 5; d++) {
             int32_t tr = kr + x5[d][0], tc = kc + x5[d][1];
-            if (er == tr && ec == tc && sh_grid_in_rect(g, tr, tc)) { in_x5 = true; break; }
+            if (sh_grid_in_rect(g, tr, tc) && sh_body_on_tile(e, tr, tc)) { in_x5 = true; break; }
         }
         if (in_x5) foes[fn++] = e->slot;
     }
@@ -7596,23 +8266,20 @@ static void headb2_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
         int32_t main_slot = -1;
         const ShGrid *g = sh_battle_grid_ro(b);
         if (g && sh_grid_in_rect(g, tr, tc)) {
-            int32_t ahead[16];
+            int32_t ahead[64];
             int32_t an = 0;
-            for (int32_t ei = 0; ei < b->enemy_count && an < 16; ei++) {
+            for (int32_t ei = 0; ei < b->enemy_count && an < 64; ei++) {
                 ShUnit *e = &b->units[b->enemy_slots[ei]];
                 if (!sh_kit_can_target_enemy(b, u, e, false, true, false)) continue;
-                double dx = fmax(fabs(e->x - (double)tc) - 0.5, 0.0);
-                double dy = fmax(fabs(e->y - (double)tr) - 0.5, 0.0);
-                double rad = 0.2;
-                if (dx * dx + dy * dy <= rad * rad + 1e-9) ahead[an++] = e->slot;
+                if (sh_body_on_tile(e, tr, tc)) ahead[an++] = e->slot;
             }
             if (an > 0) {
-                sh_kit_sort_targets(b, u->slot, ahead, an, SH_SORT_NEAREST_GOAL);
+                opa_sort_default(b, u->slot, ahead, an);
                 main_slot = ahead[0];
             }
         }
-        int32_t foes[32];
-        int32_t fn = sh_kit_enemies_in_radius(b, u->slot, cx, cy, 1.5, false, true, false, foes, 32);
+        int32_t foes[128];
+        int32_t fn = opa_enemies_in_body_radius(b, u->slot, cx, cy, 1.5, false, true, foes, 128);
         int32_t total_hit = (main_slot >= 0 ? 1 : 0);
         for (int32_t i = 0; i < fn; i++) if (foes[i] != main_slot) total_hit++;
         double sc = sh_kit_bb(u, "atk_scale", 2.00);
@@ -7666,6 +8333,30 @@ static void headb2_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (aux) { aux->ai[0] = -1; aux->ai[2] = 0; }
 }
 
+static void headb2_on_skill_start(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || !opa_valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    if (!sh_kit_unit_up(u)) return;
+    double a = sh_kit_talent_bb(u, 1, "atk", 0.18);
+    double d = sh_kit_talent_bb(u, 1, "def", 0.18);
+    if (a <= 0.0 && d <= 0.0) return;
+    double sb_val = sh_kit_talent_bb(u, 1, "scale_bonus", 2.0);
+    for (int32_t i = 0; i < b->ally_count; i++) {
+        ShUnit *o = &b->units[b->ally_slots[i]];
+        if (!sh_kit_unit_up(o) || o->kind != SH_KIND_OP) continue;
+        double x = opa_is_student_op(o) ? sb_val : 1.0;
+        ShKitBuffSpec spec = {0};
+        spec.atk_pct = a * x;
+        spec.def_pct = d * x;
+        spec.value = a * x;
+        ShBuff bf;
+        sh_kit_buff_spec_to_buff(&spec, "talent:headb2:tide", 0.35, slot, &bf);
+        bf.value = a * x;
+        sh_unit_apply_strongest(b, o, &bf);
+    }
+}
+
 static void headb2_on_skill_end(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->unit_slot != slot || !opa_valid_slot(b, slot)) return;
@@ -7680,6 +8371,20 @@ static void headb2_on_skill_end(ShBattle *b, ShHookCtx *hc, void *ud) {
             }
         }
     }
+    /* Immediately re-sync from any other headb2 still in skill so there is no aura gap */
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!rt) return;
+    for (int32_t i = 0; i < b->ally_count; i++) {
+        int32_t aslot = b->ally_slots[i];
+        if (aslot == slot) continue;
+        ShUnit *au = &b->units[aslot];
+        if (!sh_kit_unit_up(au) || !sh_kit_skill_active(rt, aslot)) continue;
+        const ShOpKitState *ast = sh_kit_state_unit(au);
+        if (!ast || strcmp(ast->char_id, "char_1051_headb2") != 0) continue;
+        ShHookCtx tmp = {0};
+        tmp.unit_slot = aslot;
+        headb2_on_skill_start(b, &tmp, (void *)(intptr_t)aslot);
+    }
 }
 
 static void headb2_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
@@ -7693,8 +8398,8 @@ static void headb2_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t hx_cnt = (int32_t)floor(sh_kit_trait_bb(u, "cnt", 999.0));
     double hx = 1.0;
     if (hx_sc != 1.0) {
-        int32_t foes[32];
-        int32_t fn = sh_kit_enemies_in_radius(b, slot, t->x, t->y, 1.0, false, true, false, foes, 32);
+        int32_t foes[128];
+        int32_t fn = opa_enemies_in_body_radius(b, slot, t->x, t->y, 1.0, false, true, foes, 128);
         bool has_t = false;
         for (int32_t i = 0; i < fn; i++) if (foes[i] == t->slot) { has_t = true; break; }
         int32_t cnt = fn + (has_t ? 0 : 1);
@@ -7727,8 +8432,8 @@ static void headb2_on_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t main_slot = aux->ai[1];
     double share = sh_kit_trait_bb(u, "attack@atk_scale_2", 0.50);
     double spl_mul = sh_kit_talent_bb(u, 0, "damage_scale", 1.0);
-    int32_t foes[32];
-    int32_t fn = sh_kit_enemies_in_radius(b, slot, tx, ty, 1.0, false, true, false, foes, 32);
+    int32_t foes[128];
+    int32_t fn = opa_enemies_in_body_radius(b, slot, tx, ty, 1.0, false, true, foes, 128);
     st->flags |= (SH_KIT_ST_FLAG_USER_BASE << 2);
     for (int32_t i = 0; i < fn; i++) {
         if (foes[i] == main_slot || !b->units[foes[i]].alive) continue;
@@ -7777,6 +8482,7 @@ static bool kit_char_1051_headb2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     sh_kit_register_aura(ctx->rt, u->slot, &ac);
 
     opa_hook(ctx, SH_HOOK_DEPLOY, headb2_on_deploy, (void *)(intptr_t)u->slot, 0, false);
+    opa_hook(ctx, SH_HOOK_SKILL_START, headb2_on_skill_start, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_SKILL_END, headb2_on_skill_end, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_HIT, headb2_on_hit, (void *)(intptr_t)u->slot, 5, false);
     opa_hook(ctx, SH_HOOK_ATTACK, headb2_on_attack, (void *)(intptr_t)u->slot, 0, false);
@@ -7785,8 +8491,9 @@ static bool kit_char_1051_headb2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.70);
         sb.aspd = sh_kit_bb(u, "attack_speed", 35.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 25.0), opa_init_sp(u, 10.0), opa_dur(u, 30.0), &sb, NULL, NULL, NULL, NULL);
+        if (sk) sk->manual = true;
     } else if (sel == 2) {
         sh_kit_setup_skill_toggle(ctx->rt, u->slot, SH_TRIG_SP_FULL, SH_SP_TIME,
             opa_sp_cost(u, 20.0), opa_init_sp(u, 0.0), 0.0, NULL,
@@ -7798,6 +8505,7 @@ static bool kit_char_1051_headb2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
             opa_sp_cost(u, 40.0), opa_init_sp(u, 25.0), 277.0 / 30.0, &sb,
             headb2_s3_start, headb2_s3_end, headb2_s3_tick, NULL);
         if (sk) {
+            sk->manual = true;
             sk->no_range_extend = true;
             opa_set_trigger_grid(sk, OPA_GRID_HEADB2_S3, 5);
         }
@@ -7817,7 +8525,7 @@ static bool kit_char_1051_headb2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 static void helage_s1_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_ammo, void *ud) {
     (void)sk; (void)no_ammo; (void)ud;
     int32_t tgts[2];
-    if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, tgts) <= 0) return;
+    if (opa_pick_default_targets(b, u->slot, NULL, 0, 1, false, true, tgts) <= 0) return;
     double sc = sh_kit_bb(u, "atk_scale", 1.45);
     for (int32_t h = 0; h < 2 && b->units[tgts[0]].alive; h++) {
         ShKitDmgOpts o;
@@ -7956,9 +8664,10 @@ static bool kit_char_188_helage(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.50);
         sb.dodge_phys = sh_kit_bb(u, "prob", 0.75);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 22.0), opa_init_sp(u, 10.0), opa_dur(u, 13.0), &sb,
             helage_s2_start, helage_s2_end, NULL, NULL);
+        if (sk) sk->manual = true;
     } else {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 1.00);
@@ -7966,6 +8675,7 @@ static bool kit_char_188_helage(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 32.0), opa_init_sp(u, 15.0), opa_dur(u, 15.0), &sb,
             helage_s3_start, helage_s3_end, NULL, NULL);
+        if (sk) sk->manual = true;
         opa_set_trigger_grid(sk, OPA_GRID_HELAGE_S3, 3);
     }
     return true;
@@ -8221,7 +8931,7 @@ static void hodrer_s1_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *no_a
     if (bcnt < 1) bcnt = 1;
     if (bcnt > 8) bcnt = 8;
     int32_t tgts[8];
-    int32_t tn = sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_BLOCKED_FIRST, bcnt, false, true, tgts);
+    int32_t tn = opa_pick_default_targets(b, u->slot, NULL, 0, bcnt, false, true, tgts);
     double sc = sh_kit_bb(u, "atk_scale", 2.10);
     for (int32_t i = 0; i < tn; i++) {
         ShKitDmgOpts o;
@@ -8280,12 +8990,24 @@ static void hodrer_s3_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
     }
 }
 
+static void hodrer_on_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !opa_valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!st || !rt || !sh_kit_unit_up(u)) return;
+    if (st->i[0] == 3 && sh_kit_skill_active(rt, slot)) {
+        double hr = sh_kit_bb(u, "attack@hp_ratio", 0.05);
+        if (hr > 0.0) sh_kit_heal(b, slot, slot, sh_unit_stats_fast(b, u)->max_hp * hr, false, 0.0, false);
+    }
+}
+
 static void hodrer_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!opa_valid_slot(b, slot)) return;
     ShUnit *u = &b->units[slot];
     ShOpKitState *st = sh_kit_state_unit(u);
-    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     if (!st || !sh_kit_unit_up(u)) return;
     double dt = hc ? hc->dt : SH_TICK;
 
@@ -8306,16 +9028,6 @@ static void hodrer_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
                 bf.value = ds;
                 sh_unit_apply_strongest(b, &b->units[allies[i]], &bf);
             }
-        }
-    }
-
-    /* Native attack -> S3 self-heal only (stun/burn fire in hodrer_on_hit without double-rolling) */
-    if (u->stat_attacks > st->i[3]) {
-        st->i[3] = u->stat_attacks;
-        bool active = (rt && sh_kit_skill_active(rt, slot));
-        if (active && st->i[0] == 3) {
-            double hr = sh_kit_bb(u, "attack@hp_ratio", 0.05);
-            if (hr > 0.0) sh_kit_heal(b, slot, slot, sh_unit_stats_fast(b, u)->max_hp * hr, false, 0.0, false);
         }
     }
 }
@@ -8389,6 +9101,7 @@ static bool kit_char_4088_hodrer(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 
     opa_hook(ctx, SH_HOOK_DEPLOY, hodrer_on_deploy, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_TICK, hodrer_on_tick, (void *)(intptr_t)u->slot, 0, false);
+    opa_hook(ctx, SH_HOOK_ATTACK, hodrer_on_attack, (void *)(intptr_t)u->slot, 0, false);
     opa_hook(ctx, SH_HOOK_HIT, hodrer_on_hit, (void *)(intptr_t)u->slot, 10, false);
 
     if (sel == 1) {
@@ -8399,17 +9112,21 @@ static bool kit_char_4088_hodrer(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_add_buff(b, u->slot, u->slot, "skill:hodrer:s2passive", &ps);
         ShKitBuffSpec sb = {0};
         sb.bat_pct = sh_kit_bat_mod(sh_kit_bb(u, "base_attack_time", 0.5), opa_base_bat(b, u, 2.5), false);
-        sb.block_cnt = sh_kit_bb(u, "block_cnt", 1.0);
-        sh_kit_setup_skill_toggle(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        double badd = sh_kit_bb(u, "block_cnt", 1.0);
+        sb.block_cnt = badd;
+        sb.max_targets = badd; /* Crusher hits all blocked enemies (block_cnt + badd) */
+        ShSkillRuntime *sk = sh_kit_setup_skill_toggle(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             opa_sp_cost(u, 5.0), opa_init_sp(u, 0.0), 0.0, &sb, NULL, NULL, NULL, NULL);
+        if (sk) sk->manual = true;
     } else {
         ShKitBuffSpec sb = {0};
         sb.hp_pct = sh_kit_bb(u, "max_hp", 0.50);
         sb.atk_pct = sh_kit_bb(u, "atk", 1.20);
         sb.range_extend = sh_kit_bb(u, "ability_range_forward_extend", 1.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             opa_sp_cost(u, 45.0), opa_init_sp(u, 30.0), opa_dur(u, 70.0), &sb,
             hodrer_s3_start, hodrer_s3_end, hodrer_s3_tick, NULL);
+        if (sk) sk->manual = true;
     }
     return true;
 }
@@ -8440,6 +9157,7 @@ static void opa_reset_battle(const ShBattle *b, const ShKitRuntime *rt) {
     for (int32_t i = 0; i < OPA_DOROTH_TRAP_CAP; i++) if (g_opa_dtraps[i].active && g_opa_dtraps[i].battle == b) g_opa_dtraps[i].active = false;
     for (int32_t i = 0; i < OPA_HL_ROUND_CAP; i++)  if (g_opa_hl_rounds[i].active && g_opa_hl_rounds[i].battle == b) g_opa_hl_rounds[i].active = false;
     for (int32_t i = 0; i < OPA_HL_STRIKE_CAP; i++) if (g_opa_hl_strikes[i].active && g_opa_hl_strikes[i].battle == b) g_opa_hl_strikes[i].active = false;
+    for (int32_t i = 0; i < OPA_DMINON_BURST_CAP; i++) if (g_opa_dm_bursts[i].active && g_opa_dm_bursts[i].battle == b) g_opa_dm_bursts[i].active = false;
 }
 
 SH_API void sh_opkits_register_op_a(ShOpKitRegistry *reg) {

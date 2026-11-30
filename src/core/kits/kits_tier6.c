@@ -2195,6 +2195,11 @@ static bool skadi2_in_cover(const ShBattle *b, const ShUnit *u, const T6UnitData
 }
 
 static void skadi2_spawn_seaborn(ShBattle *b, ShUnit *u, T6UnitData *ud, int32_t r, int32_t c) {
+    static const int32_t k_sea_3x3[18] = {
+         1, -1,  1,  0,  1,  1,
+         0, -1,  0,  0,  0,  1,
+        -1, -1, -1,  0, -1,  1
+    };
     ShTokenSpec sp;
     if (!sh_token_spec_from_official_id(&sp, "token_10017_skadi2_dedant")) {
         sh_token_spec_init(&sp, SH_TOK_SUMMON_RANGED);
@@ -2202,7 +2207,11 @@ static void skadi2_spawn_seaborn(ShBattle *b, ShUnit *u, T6UnitData *ud, int32_t
     sp.profile.no_attack = true;
     sp.countdown = true;
     sp.untargetable = true;
-    sp.life_sec = ud->p[7]; /* 25s */
+    sp.heal_amount = 0.0;
+    sp.life_sec = ud->p[7]; /* 30s */
+    sp.respawn_delay = 25.0;
+    sp.rel_range_count = 9;
+    memcpy(sp.rel_range_rc, k_sea_3x3, sizeof(k_sea_3x3));
     int32_t tslot = sh_kit_spawn_token(ud->rt, u->slot, "token_10017_skadi2_dedant", r, c, (ShDir)u->dir, &sp);
     if (tslot >= 0) {
         ud->u.skadi2.seaborn_slot = tslot;
@@ -2257,12 +2266,12 @@ static void skadi2_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
         if (!skadi2_seaborn_live(b, ud)) {
             ud->u.skadi2.seaborn_slot = -1;
             ud->u.skadi2.seaborn_pending = true;
-            ud->u.skadi2.seaborn_respawn_at = b->time + 30.0;
+            ud->u.skadi2.seaborn_respawn_at = b->time + 25.0;
         } else if (b->time + 1e-9 >= ud->u.skadi2.seaborn_expires_at) {
             sh_token_retreat(&ud->rt->tokens, b, ud->u.skadi2.seaborn_slot, true);
             ud->u.skadi2.seaborn_slot = -1;
             ud->u.skadi2.seaborn_pending = true;
-            ud->u.skadi2.seaborn_respawn_at = b->time + 30.0;
+            ud->u.skadi2.seaborn_respawn_at = b->time + 25.0;
         }
     } else if (ud->u.skadi2.seaborn_pending && b->time + 1e-9 >= ud->u.skadi2.seaborn_respawn_at) {
         int32_t pidx = u->player_idx;
@@ -2445,7 +2454,7 @@ static bool kit_skadi2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ud->p[4]  = sh_kit_bb_lookup(ctx->skill_bb, "atk_scale", 0.70);
     ud->p[5]  = sh_kit_bb_lookup(ctx->skill_bb, "hp_ratio", 0.05);
     ud->p[6]  = t6_clamp(sh_kit_bb_lookup(ctx->skill_bb, "damage_resistance", 0.50), 0.0, 1.0);
-    ud->p[7]  = 25.0; /* Seaborn duration */
+    ud->p[7]  = 30.0; /* Seaborn duration */
     ud->p[8]  = sh_kit_talent_bb(u, 1, "skadi2_t_2[atk][1].atk", 0.08);
     ud->p[9]  = sh_kit_talent_bb(u, 1, "skadi2_t_2[atk][2].atk", 0.18);
     ud->p[10] = sh_kit_talent_bb(u, 1, "skadi2_e_003_t_2[def].def", 0.0);
@@ -3070,6 +3079,7 @@ static void siege2_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
     t6_restore_profile(ud, b, u);
+    sh_unit_refresh_range(b, u);
     for (int32_t i = 0; i < ud->u.siege2.vlion_cnt; i++) {
         int32_t ls = ud->u.siege2.vlions[i];
         if (t6_valid_slot(b, ls) && b->units[ls].alive) {
@@ -3084,6 +3094,34 @@ static void siege2_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
     ShUnit *u = t6_unit_of(ud, b);
     if (!u || !sh_kit_unit_up(u)) return;
     double dt = (ctx && ctx->dt > 0.0) ? ctx->dt : SH_TICK;
+
+    /* S3: enemies blocked by allies inside the 3x3 talent area become targetable */
+    if (ud->is_default_skill && u->ally_idx >= 0 && b->ally_ranges && sh_kit_skill_active(ud->rt, u->slot)) {
+        sh_unit_refresh_range(b, u);
+        ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+        int32_t allies3[SH_MAX_ALLIES];
+        int32_t an3 = sh_kit_allies_in_range(b, u->slot, SH_KIT_GRID_NINE, 9, false, false, allies3, SH_MAX_ALLIES);
+        for (int32_t i = 0; i < an3; i++) {
+            const ShUnit *a = &b->units[allies3[i]];
+            if (a->ally_idx < 0) continue;
+            const ShAllyRange *aar = &b->ally_ranges[a->ally_idx];
+            for (int32_t j = 0; j < a->blocking_count; j++) {
+                int32_t es = aar->blocking[j];
+                if (!t6_valid_slot(b, es)) continue;
+                const ShUnit *e = &b->units[es];
+                if (!e->alive || e->hidden) continue;
+                int32_t er = sh_js_round_i32(e->y), ec = sh_js_round_i32(e->x);
+                if (!sh_grid_in_bounds(er, ec)) continue;
+                int32_t k = er * SH_COLS + ec;
+                if (!(ar->range_key_bits[k >> 6] & (UINT64_C(1) << (k & 63)))) {
+                    ar->range_key_bits[k >> 6] |= (UINT64_C(1) << (k & 63));
+                    if (ar->range_key_count < SH_MAX_RANGE_CELLS) {
+                        ar->range_keys[ar->range_key_count++] = (uint16_t)k;
+                    }
+                }
+            }
+        }
+    }
 
     ud->u.siege2.aura_acc += dt;
     if (ud->u.siege2.aura_acc + 1e-9 >= 0.25) {
@@ -3537,8 +3575,9 @@ static void cello_s1_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
                                bool *io_no_ammo, void *user_data) {
     (void)sk; (void)io_no_ammo;
     T6UnitData *ud = (T6UnitData *)user_data;
-    if (!ud || !b || !u) return;
-    /* Pick highest-priority non-burst enemy in range (fallback: any in range) */
+    if (!ud || !b || !u || !(ud->p[1] > 0.0)) return;
+    /* Normal attack already dealt Arts damage scaled by profile.dmg_mul = ud->p[0];
+     * S1 onHit adds Apoptosis elemental damage to the target. */
     int32_t foes[SH_MAX_ENEMIES];
     int32_t fn = sh_kit_enemies_in_range(b, u->slot, NULL, 0, true, false, false, foes, SH_MAX_ENEMIES);
     if (fn <= 0) return;
@@ -3550,12 +3589,7 @@ static void cello_s1_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
             break;
         }
     }
-    ShKitDmgOpts o;
-    sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, ud->p[0]);
-    o.is_attack = true;
-    o.is_skill = true;
-    sh_kit_deal_damage(b, u->slot, tgt, &o);
-    if (b->units[tgt].alive && ud->p[1] > 0.0) {
+    if (b->units[tgt].alive) {
         const ShUnitStats *us = sh_unit_stats_fast(b, u);
         sh_kit_deal_elem(b, u->slot, tgt, SH_ELEM_APOPTOSIS, us->atk * ud->p[1],
                          0.0, SH_DMG_ELEMENTAL, NULL);
@@ -3773,6 +3807,7 @@ static bool kit_cello(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         if (u->ally_idx >= 0 && b->ally_ranges) {
             b->ally_ranges[u->ally_idx].profile.no_attack_unless_skill = true;
             b->ally_ranges[u->ally_idx].profile.priority = SH_PRIO_NOT_BURST;
+            b->ally_ranges[u->ally_idx].profile.dmg_mul = ud->p[0];
         }
         sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 6.0),
@@ -6941,25 +6976,6 @@ static void agoat2_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
         }
     }
 
-    /* Native heal fallback: apply Mist + element recovery on normal heals */
-    if (u->stat_attacks > ud->last_attacks) {
-        ud->last_attacks = u->stat_attacks;
-        int32_t allies[SH_MAX_ALLIES];
-        int32_t an = sh_kit_allies_in_range(b, u->slot, NULL, 0, false, false, allies, SH_MAX_ALLIES);
-        if (an > 0) {
-            int32_t low = allies[0];
-            double lr = 2.0;
-            for (int32_t i = 0; i < an; i++) {
-                ShUnit *a = &b->units[allies[i]];
-                double mhp = sh_unit_stats_fast(b, a)->max_hp;
-                double r = mhp > 0.0 ? a->hp / mhp : 1.0;
-                if (r < lr) { lr = r; low = allies[i]; }
-            }
-            agoat2_add_mist(b, u, ud, low);
-            sh_heal_element(b, low, SH_ELEM_COUNT, sh_unit_stats_fast(b, u)->atk * ud->p[4]);
-        }
-    }
-
     /* Talent 2: Ash Healing aura (0.5s) */
     ud->u.agoat2.ash_acc += dt;
     if (ud->u.agoat2.ash_acc + 1e-9 >= 0.5) {
@@ -7001,6 +7017,9 @@ static void agoat2_on_heal(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
     ShUnit *u = t6_unit_of(ud, b);
     if (!u || !ctx || ctx->source_slot != u->slot || ud->u.agoat2.in_hot) return;
     agoat2_add_mist(b, u, ud, ctx->target_slot);
+    if (ud->p[4] > 0.0 && ctx->amount > 0.0) {
+        sh_heal_element(b, ctx->target_slot, SH_ELEM_COUNT, ctx->amount * ud->p[4]);
+    }
 }
 
 static void agoat2_on_elem_hit(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
@@ -7043,7 +7062,8 @@ static bool kit_agoat2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 
     ud->p[0]  = sh_kit_bb_lookup(ctx->skill_bb, "attack@heal_scale", 0.50);
     ud->p[1]  = sh_kit_bb_lookup(ctx->skill_bb, "ep_heal_ratio", 0.25);
-    ud->p[2]  = sh_kit_bb_lookup(ctx->skill_bb, "atk_scale", 5.0);
+    ud->p[2]  = sh_kit_bb_lookup(ctx->skill_bb, "agoat2_s_2[shield].atk_scale",
+                                 sh_kit_bb_lookup(ctx->skill_bb, "atk_scale", 5.0));
     ud->p[3]  = sh_kit_bb_lookup(ctx->skill_bb, "duration", 12.0);
     ud->p[4]  = sh_kit_trait_bb(u, "ep_heal_ratio", 0.50);
     ud->p[5]  = sh_kit_talent_bb(u, 0, "heal_scale", 0.10);

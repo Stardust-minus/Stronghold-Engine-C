@@ -487,6 +487,10 @@ static void test_http_and_static_server(void) {
  * Test 3: Live Loopback WebSocket Handshake, Lobby & Matchmaker E2E
  * ========================================================================= */
 
+static bool ws_recv_matching(
+    TestWsClient *c, const char *must1, const char *must2,
+    char *out, size_t cap, int max_reads);
+
 static void test_ws_lobby_and_matchmaker_e2e(void) {
     ShServerConfig cfg;
     sh_server_config_default(&cfg);
@@ -553,11 +557,12 @@ static void test_ws_lobby_and_matchmaker_e2e(void) {
     ASSERT_EQ_INT(rop, SH_WS_OP_PONG, "WS PING answered with WS PONG");
     ASSERT_TRUE(rlen == 6u && memcmp(msg, "hb1234", 6u) == 0, "WS PONG echoed exact payload");
 
-    /* 5. Binary frame rejected with ERR.BAD_MSG (socket stays open!) */
+    /* 5. Binary frame rejected with BAD_MSG (socket stays open!) */
     uint8_t bin_payload[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
     ASSERT_TRUE(ws_send_frame(&c1, SH_WS_OP_BIN, bin_payload, 4u), "c1 send binary frame");
     ASSERT_TRUE(ws_recv_text_expect(&c1, "presence.state", msg, sizeof(msg)), "c1 recv binary error");
-    ASSERT_STR_CONTAINS(msg, "\"code\":\"ERR.BAD_MSG\"", "binary frame rejected with ERR.BAD_MSG");
+    ASSERT_STR_CONTAINS(msg, "\"t\":\"error\"", "binary frame rejected with t:error");
+    ASSERT_STR_CONTAINS(msg, "\"code\":\"BAD_MSG\"", "binary frame rejected with BAD_MSG");
 
     /* 6. room.create (coop listed 8p) */
     ASSERT_TRUE(ws_send_text(&c1,
@@ -690,15 +695,13 @@ static void test_ws_lobby_and_matchmaker_e2e(void) {
         ASSERT_TRUE(ws_send_text(&q[i],
             "{\"t\":\"queue.join\",\"difficulties\":[\"normal\"],\"capacities\":[4],\"rules\":[\"standard\"]}"),
             "q[i] queue.join");
-        ASSERT_TRUE(ws_recv_text_expect(&q[i], "presence.state", msg, sizeof(msg)), "q[i] queue.joined");
-        ASSERT_STR_CONTAINS(msg, "\"t\":\"queue.joined\"", "q[i] got queue.joined");
+        ASSERT_TRUE(ws_recv_matching(&q[i], "\"t\":\"queue.joined\"", NULL, msg, sizeof(msg), 6), "q[i] got queue.joined");
     }
 
     /* All 4 should now receive queue.offer */
     uint32_t offer_id = 0;
     for (int i = 0; i < 4; i++) {
-        ASSERT_TRUE(ws_recv_text_expect(&q[i], "presence.state", msg, sizeof(msg)), "q[i] queue.offer");
-        ASSERT_STR_CONTAINS(msg, "\"t\":\"queue.offer\"", "q[i] got queue.offer");
+        ASSERT_TRUE(ws_recv_matching(&q[i], "\"t\":\"queue.offer\"", NULL, msg, sizeof(msg), 6), "q[i] got queue.offer");
         uint32_t oid = 0;
         ASSERT_TRUE(extract_json_u32_field(msg, "offerId", &oid) && oid > 0u, "offerId extracted");
         if (i == 0) offer_id = oid;
@@ -710,15 +713,13 @@ static void test_ws_lobby_and_matchmaker_e2e(void) {
         char acc[128];
         snprintf(acc, sizeof(acc), "{\"t\":\"queue.accept\",\"offerId\":%u}", offer_id);
         ASSERT_TRUE(ws_send_text(&q[i], acc), "q[i] queue.accept");
-        ASSERT_TRUE(ws_recv_text_expect(&q[i], "presence.state", msg, sizeof(msg)), "q[i] queue.accepted");
-        ASSERT_STR_CONTAINS(msg, "\"t\":\"queue.accepted\"", "q[i] got queue.accepted");
+        ASSERT_TRUE(ws_recv_matching(&q[i], "\"t\":\"queue.accepted\"", NULL, msg, sizeof(msg), 6), "q[i] got queue.accepted");
     }
 
     char mm_code[8] = "";
     for (int i = 0; i < 4; i++) {
-        ASSERT_TRUE(ws_recv_text_expect(&q[i], "presence.state", msg, sizeof(msg)), "q[i] matchmade room.state");
-        ASSERT_STR_CONTAINS(msg, "\"t\":\"room.state\"", "q[i] got matchmade room.state");
-        ASSERT_STR_CONTAINS(msg, "\"source\":\"matchmaking\"", "room source is matchmaking");
+        ASSERT_TRUE(ws_recv_matching(&q[i], "\"t\":\"room.state\"", "\"source\":\"matchmaking\"", msg, sizeof(msg), 8),
+                    "q[i] got matchmade room.state");
         char ctmp[8];
         ASSERT_TRUE(extract_json_str_field(msg, "code", ctmp, sizeof(ctmp)), "matchmade room code present");
         if (i == 0) snprintf(mm_code, sizeof(mm_code), "%s", ctmp);
@@ -734,23 +735,24 @@ static void test_ws_lobby_and_matchmaker_e2e(void) {
     ASSERT_TRUE(ws_recv_text_expect(&qc, "presence.state", msg, sizeof(msg)), "qc hello.ok");
     ASSERT_TRUE(ws_send_text(&qc, "{\"t\":\"queue.join\",\"difficulties\":[\"abyss\"],\"capacities\":[4]}"),
                 "qc queue.join");
-    ASSERT_TRUE(ws_recv_text_expect(&qc, "presence.state", msg, sizeof(msg)), "qc queue.joined");
+    ASSERT_TRUE(ws_recv_matching(&qc, "\"t\":\"queue.joined\"", NULL, msg, sizeof(msg), 6), "qc queue.joined");
     ASSERT_TRUE(ws_send_text(&qc, "{\"t\":\"queue.cancel\"}"), "qc queue.cancel");
-    ASSERT_TRUE(ws_recv_text_expect(&qc, "presence.state", msg, sizeof(msg)), "qc queue.cancelled");
-    ASSERT_STR_CONTAINS(msg, "\"t\":\"queue.cancelled\"", "qc got queue.cancelled");
+    ASSERT_TRUE(ws_recv_matching(&qc, "\"t\":\"queue.cancelled\"", NULL, msg, sizeof(msg), 6), "qc got queue.cancelled");
     ws_close(&qc);
 
-    /* 17. Verify rate limiter enforces burst=40 -> 41st gets ERR.RATE */
+    /* 17. Verify rate limiter enforces burst=40 -> 41st gets RATE */
     TestWsClient rlc;
     ASSERT_TRUE(ws_connect(&rlc, port, "/ws", NULL, "sp.plain", NULL, 0), "rlc connected");
     int rate_err_count = 0;
     for (int i = 0; i < 50; i++) {
         (void)ws_send_text(&rlc, "{\"t\":\"ping\"}");
         if (ws_recv_text_expect(&rlc, "presence.state", msg, sizeof(msg))) {
-            if (strstr(msg, "ERR.RATE") != NULL) rate_err_count++;
+            if (strstr(msg, "\"t\":\"error\"") != NULL && strstr(msg, "\"code\":\"RATE\"") != NULL) {
+                rate_err_count++;
+            }
         }
     }
-    ASSERT_TRUE(rate_err_count > 0, "rate limiter denied burst > 40 with ERR.RATE");
+    ASSERT_TRUE(rate_err_count > 0, "rate limiter denied burst > 40 with RATE");
     ws_close(&rlc);
 
     /* 18. Verify /metrics reflects live traffic */
@@ -800,7 +802,7 @@ static void test_64_client_1000_msg_throughput_and_fd_leaks(void) {
     TestWsClient *clients = (TestWsClient *)calloc(N_CLIENTS, sizeof(TestWsClient));
     ASSERT_TRUE(clients != NULL, "allocated 64 clients");
 
-    char msg[2048];
+    char msg[16384];
     int connected = 0;
     for (int i = 0; i < N_CLIENTS; i++) {
         if (ws_connect(&clients[i], port, "/ws", NULL, "sp.plain", NULL, 0)) {
@@ -1209,7 +1211,7 @@ static void test_browser_http_routes_and_roles(void) {
     ASSERT_TRUE(http_get(port, "/plugins/index.json", resp, sizeof(resp)), "GET /plugins/index.json");
     ASSERT_STR_CONTAINS(resp, "HTTP/1.1 200 OK", "/plugins/index.json 200");
     ASSERT_STR_CONTAINS(resp, "\"version\":2", "/plugins/index.json version 2");
-    ASSERT_STR_CONTAINS(resp, "\"vanilla\":\"0000000000000000000000000000000000000000000000000000000000000000\"",
+    ASSERT_STR_CONTAINS(resp, "\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"",
                         "/plugins/index.json vanilla hash");
 
     /* /data.js shim */
@@ -1397,7 +1399,7 @@ static void test_browser_ws_boot_protocol(void) {
 
     TestWsClient c;
     char hdr[1024];
-    char msg[8192];
+    char msg[16384];
     ASSERT_TRUE(ws_connect(&c, port, "/ws", NULL, "sp.plain, sp.lanes1.boot1.0.0", hdr, sizeof(hdr)),
                 "browser boot WS connected");
     ASSERT_STR_CONTAINS(hdr, "Sec-WebSocket-Protocol: sp.plain", "boot echoed sp.plain");
@@ -1415,7 +1417,11 @@ static void test_browser_ws_boot_protocol(void) {
     ASSERT_STR_CONTAINS(msg, "\"name\":\"BrowserOne\"", "welcome name");
     ASSERT_STR_CONTAINS(msg, "\"version\":1", "welcome version:1");
     ASSERT_STR_CONTAINS(msg, "\"resumed\":false", "welcome resumed:false");
-    ASSERT_STR_CONTAINS(msg, "\"diyKitted\":[]", "welcome diyKitted:[]");
+    ASSERT_STR_CONTAINS(msg, "\"diyKitted\":[", "welcome diyKitted array");
+    ASSERT_STR_CONTAINS(msg, "\"char_600_cpione\"", "welcome diyKitted has reserve char_600_cpione");
+    ASSERT_STR_CONTAINS(msg, "\"char_1035_wisdel\"", "welcome diyKitted has 6-star char_1035_wisdel");
+    ASSERT_STR_CONTAINS(msg, "\"content\":{\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"}", "welcome content.vanilla");
+    ASSERT_STR_CONTAINS(msg, "\"versions\":[{\"id\":\"act2autochess\"", "welcome versions array");
     ASSERT_STR_CONTAINS(msg, "\"queueRules\":[\"standard\",\"experimental\",\"custom\"]", "welcome queueRules");
 
     char tok[64];
@@ -2089,12 +2095,12 @@ static void test_prod_gamenode_prepare_and_bind(void) {
     ASSERT_TRUE(ws_connect(&gc, port, "/_cluster/game", NULL, "sp.plain", NULL, 0),
                 "WS connected to /_cluster/game");
 
-    /* Bad ticket must be rejected with ERR.BAD_TICKET */
+    /* Bad ticket must be rejected with BAD_TICKET */
     char msg[65536];
     ASSERT_TRUE(ws_send_text(&gc, "{\"t\":\"cluster.bind\",\"ticket\":\"bad.ticket\",\"rid\":1}"),
                 "send bad cluster.bind");
-    ASSERT_TRUE(ws_recv_matching(&gc, "\"t\":\"err\"", "ERR.BAD_TICKET", msg, sizeof(msg), 8),
-                "bad ticket rejected with ERR.BAD_TICKET");
+    ASSERT_TRUE(ws_recv_matching(&gc, "\"t\":\"error\"", "\"code\":\"BAD_TICKET\"", msg, sizeof(msg), 8),
+                "bad ticket rejected with BAD_TICKET");
 
     /* Valid ticket binds seat 0 -> cluster.bound + cluster.started + m.public + m.private */
     char bind_cmd[SH_TICKET_MAX_BYTES + 128u];
@@ -2121,8 +2127,8 @@ static void test_prod_gamenode_prepare_and_bind(void) {
     ASSERT_TRUE(ws_connect(&gc2, port, "/_cluster/game", NULL, "sp.plain", NULL, 0),
                 "second WS connected to /_cluster/game");
     ASSERT_TRUE(ws_send_text(&gc2, bind_cmd), "send duplicate cluster.bind");
-    ASSERT_TRUE(ws_recv_matching(&gc2, "\"t\":\"err\"", "ERR.BAD_TICKET", msg, sizeof(msg), 8),
-                "duplicate bind rejected with ERR.BAD_TICKET");
+    ASSERT_TRUE(ws_recv_matching(&gc2, "\"t\":\"error\"", "\"code\":\"BAD_TICKET\"", msg, sizeof(msg), 8),
+                "duplicate bind rejected with BAD_TICKET");
 
     ws_close(&gc2);
     ws_close(&gc);
@@ -2272,13 +2278,14 @@ static void test_prod_online_limit_hot_reload(void) {
     pthread_t th;
     ASSERT_EQ_INT(pthread_create(&th, NULL, server_thread_fn, srv), 0, "onlineLimit thread");
 
-    /* Maintenance=1 -> WS hello rejected with ERR.MAINTENANCE */
+    /* Maintenance=1 -> WS hello rejected with MAINTENANCE */
     TestWsClient c1;
-    char msg[4096];
+    char msg[16384];
     ASSERT_TRUE(ws_connect(&c1, port, "/ws", NULL, "sp.plain", NULL, 0), "c1 connected in maintenance");
     ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"hello\",\"playerId\":\"m1\",\"rid\":1}"), "c1 hello in maintenance");
     ASSERT_TRUE(ws_recv_text_expect(&c1, "presence.state", msg, sizeof(msg)), "c1 recv maintenance err");
-    ASSERT_STR_CONTAINS(msg, "ERR.MAINTENANCE", "maintenance=1 rejects hello with ERR.MAINTENANCE");
+    ASSERT_STR_CONTAINS(msg, "\"t\":\"error\"", "maintenance=1 returns t:error");
+    ASSERT_STR_CONTAINS(msg, "\"code\":\"MAINTENANCE\"", "maintenance=1 rejects hello with MAINTENANCE");
 
     /* Flip maintenance=0, limit=1 via atomic rename + trigger poll */
     char lim_tmp[280];
@@ -2292,12 +2299,13 @@ static void test_prod_online_limit_hot_reload(void) {
     ASSERT_TRUE(ws_recv_text_expect(&c1, "presence.state", msg, sizeof(msg)), "c1 recv welcome");
     ASSERT_STR_CONTAINS(msg, "\"t\":\"welcome\"", "c1 hello succeeded after maintenance=0");
 
-    /* Second client exceeds limit=1 -> ERR.SERVER_FULL */
+    /* Second client exceeds limit=1 -> SERVER_FULL */
     TestWsClient c2;
     ASSERT_TRUE(ws_connect(&c2, port, "/ws", NULL, "sp.plain", NULL, 0), "c2 connected at limit");
     ASSERT_TRUE(ws_send_text(&c2, "{\"t\":\"hello\",\"playerId\":\"m2\",\"rid\":3}"), "c2 hello at limit");
     ASSERT_TRUE(ws_recv_text_expect(&c2, "presence.state", msg, sizeof(msg)), "c2 recv server full err");
-    ASSERT_STR_CONTAINS(msg, "ERR.SERVER_FULL", "limit=1 rejects 2nd hello with ERR.SERVER_FULL");
+    ASSERT_STR_CONTAINS(msg, "\"t\":\"error\"", "limit=1 returns t:error");
+    ASSERT_STR_CONTAINS(msg, "\"code\":\"SERVER_FULL\"", "limit=1 rejects 2nd hello with SERVER_FULL");
 
     /* Raise limit=10 -> c2 hello succeeds and pong shows loadState normal */
     write_test_file(lim_tmp, "{\"limit\":10,\"maintenance\":0}");
@@ -2561,6 +2569,227 @@ static void test_prod_disk_checkpoint_roundtrip(void) {
     remove_dir_recursive_shallow(pdir);
 }
 
+/* =========================================================================
+ * Test 16: Live Protocol Parity (welcome, room.*, state.resync, error wire,
+ *          official round counts, HTTP 404 MIME & symlinked static assets)
+ * ========================================================================= */
+
+static void test_s1_protocol_and_http_parity(void) {
+    printf("  [16] Protocol parity (welcome, room.*, state.resync, error wire, rounds, HTTP MIME/symlink)...\n");
+
+    char root_dir[256];
+    char pub_dir[300];
+    char ext_assets[300];
+    char link_assets[320];
+    char fpath[360];
+    snprintf(root_dir, sizeof(root_dir), "/tmp/sh_s1_test_%d", (int)getpid());
+    snprintf(pub_dir, sizeof(pub_dir), "%s/public", root_dir);
+    snprintf(ext_assets, sizeof(ext_assets), "%s/ext_assets", root_dir);
+    snprintf(link_assets, sizeof(link_assets), "%s/assets", pub_dir);
+    mkdir(root_dir, 0755);
+    mkdir(pub_dir, 0755);
+    mkdir(ext_assets, 0755);
+    snprintf(fpath, sizeof(fpath), "%s/badge.png", ext_assets);
+    write_test_file(fpath, "PNGDATA");
+    unlink(link_assets);
+    ASSERT_EQ_INT(symlink(ext_assets, link_assets), 0, "created symlinked public/assets");
+
+    ShServerConfig cfg;
+    sh_server_config_default(&cfg);
+    cfg.port = 0;
+    cfg.bind_loopback = true;
+    cfg.public_dir = pub_dir;
+    cfg.disable_rate_limit = true;
+    cfg.max_conns = 128;
+
+    ShServer *srv = sh_server_create(&cfg);
+    ASSERT_TRUE(srv != NULL && sh_server_listen(srv) == 0, "s1 server listening");
+    uint16_t port = sh_server_port(srv);
+    pthread_t th;
+    ASSERT_EQ_INT(pthread_create(&th, NULL, server_thread_fn, srv), 0, "s1 server thread");
+
+    /* 1. HTTP 404 MIME for non-API path (/fonts/fonts.css) -> text/plain; charset=utf-8 */
+    char resp[4096];
+    ASSERT_TRUE(http_get(port, "/fonts/fonts.css", resp, sizeof(resp)), "GET /fonts/fonts.css");
+    ASSERT_STR_CONTAINS(resp, "404 Not Found", "missing /fonts/fonts.css returns 404");
+    ASSERT_STR_CONTAINS(resp, "Content-Type: text/plain; charset=utf-8", "404 uses text/plain MIME");
+    ASSERT_TRUE(strstr(resp, "application/json") == NULL, "404 does NOT use application/json");
+
+    /* 2. Symlinked /assets/badge.png returns 200 OK (no false-positive 403) */
+    ASSERT_TRUE(http_get(port, "/assets/badge.png", resp, sizeof(resp)), "GET symlinked /assets/badge.png");
+    ASSERT_STR_CONTAINS(resp, "HTTP/1.1 200 OK", "symlinked /assets/badge.png returns 200 OK");
+    ASSERT_STR_CONTAINS(resp, "image/png", "symlinked asset PNG MIME");
+    ASSERT_STR_CONTAINS(resp, "PNGDATA", "symlinked asset body");
+
+    /* 3. Traversal still strictly blocked with 403 */
+    ASSERT_TRUE(http_get(port, "/assets/../../etc/passwd", resp, sizeof(resp)), "GET /assets traversal");
+    ASSERT_STR_CONTAINS(resp, "403 Forbidden", "traversal under /assets blocked 403");
+
+    /* 4. WebSocket welcome, room.*, error wire, official round counts, state.resync */
+    TestWsClient c1, c2, c3;
+    char msg[65536];
+    ASSERT_TRUE(ws_connect(&c1, port, "/ws", NULL, "sp.plain", NULL, 0), "s1 c1 connected");
+    ASSERT_TRUE(ws_connect(&c2, port, "/ws", NULL, "sp.plain", NULL, 0), "s1 c2 connected");
+    ASSERT_TRUE(ws_connect(&c3, port, "/ws", NULL, "sp.plain", NULL, 0), "s1 c3 connected");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"hello\",\"rid\":1,\"playerId\":\"s1_h\",\"name\":\"Host\"}"), "c1 hello");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"welcome\"", "\"rid\":1", msg, sizeof(msg), 8), "c1 welcome");
+    ASSERT_STR_CONTAINS(msg, "\"content\":{\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"}", "welcome content.vanilla");
+    ASSERT_STR_CONTAINS(msg, "\"versions\":[{\"id\":\"act2autochess\"", "welcome versions");
+    ASSERT_STR_CONTAINS(msg, "\"queueRules\":[\"standard\",\"experimental\",\"custom\"]", "welcome queueRules");
+    /* Verify diyKitted has > 100 entries */
+    const char *dk = strstr(msg, "\"diyKitted\":[");
+    ASSERT_TRUE(dk != NULL, "welcome has diyKitted");
+    int dk_count = 0;
+    if (dk) {
+        const char *p = dk + 13;
+        while (*p && *p != ']') {
+            if (*p == ',') dk_count++;
+            p++;
+        }
+        if (dk[13] == '"') dk_count++;
+    }
+    ASSERT_TRUE(dk_count > 100, "welcome diyKitted has > 100 entries");
+
+    ASSERT_TRUE(ws_send_text(&c2, "{\"t\":\"hello\",\"rid\":2,\"playerId\":\"s1_p2\",\"name\":\"P2\"}"), "c2 hello");
+    ASSERT_TRUE(ws_recv_matching(&c2, "\"t\":\"welcome\"", "\"rid\":2", msg, sizeof(msg), 8), "c2 welcome");
+    ASSERT_TRUE(ws_send_text(&c3, "{\"t\":\"hello\",\"rid\":3,\"playerId\":\"s1_sp\",\"name\":\"Spec\"}"), "c3 hello");
+    ASSERT_TRUE(ws_recv_matching(&c3, "\"t\":\"welcome\"", "\"rid\":3", msg, sizeof(msg), 8), "c3 welcome");
+
+    /* Create coop room -> verify room.state schema */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.create\",\"rid\":10,\"mode\":\"coop\",\"difficulty\":\"NORMAL\"}"),
+                "c1 room.create");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"modeId\":\"mode_multi_normal\"", msg, sizeof(msg), 8),
+                "room.state has modeId");
+    ASSERT_TRUE(strstr(msg, "\"version\":\"act2autochess\"") == NULL, "default vanilla room.state omits version");
+    ASSERT_STR_CONTAINS(msg, "\"content\":{\"cs\":\"" SH_LOBBY_VANILLA_CS "\",\"vanilla\":true,\"plugins\":[]}",
+                        "room.state has content");
+    char code[16];
+    ASSERT_TRUE(extract_json_str_field(msg, "code", code, sizeof(code)) && strlen(code) == 4u, "extracted room code");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":10", msg, sizeof(msg), 8), "room.create ok");
+
+    /* room.setDifficulty -> FUNNY */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.setDifficulty\",\"rid\":11,\"difficulty\":\"FUNNY\"}"),
+                "c1 room.setDifficulty FUNNY");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"difficulty\":\"FUNNY\"", msg, sizeof(msg), 8),
+                "room.state updated difficulty to FUNNY");
+    ASSERT_STR_CONTAINS(msg, "\"modeId\":\"mode_multi_funny\"", "modeId updated to mode_multi_funny");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":11", msg, sizeof(msg), 8), "setDifficulty ok");
+
+    /* room.setAiPicksLast, room.setAiTakeover, room.addBot + room.setBotBand */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.setAiPicksLast\",\"rid\":12,\"on\":false}"), "setAiPicksLast");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"aiPicksLast\":false", msg, sizeof(msg), 8),
+                "aiPicksLast updated");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":12", msg, sizeof(msg), 8), "setAiPicksLast ok");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.setAiTakeover\",\"rid\":13,\"on\":true}"), "setAiTakeover");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"aiTakeoverEnabled\":true", msg, sizeof(msg), 8),
+                "aiTakeover updated");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":13", msg, sizeof(msg), 8), "setAiTakeover ok");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.addBot\",\"rid\":14}"), "addBot");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":14", msg, sizeof(msg), 8), "addBot ok");
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.setBotBand\",\"rid\":15,\"seat\":1,\"bandId\":\"band_yan\"}"),
+                "setBotBand");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"band\":\"band_yan\"", msg, sizeof(msg), 8),
+                "setBotBand updated room.state");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":15", msg, sizeof(msg), 8), "setBotBand ok");
+
+    /* room.voteRevival -> t:"error", code:"BAD_MSG" (no ERR. prefix!) */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.voteRevival\",\"rid\":16,\"vote\":true}"), "voteRevival");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 8),
+                "voteRevival returns t:error BAD_MSG");
+    ASSERT_TRUE(strstr(msg, "ERR.") == NULL, "error code has NO ERR. prefix");
+
+    /* room.join c2 + room.kick c2, room.spectate c3 + room.removeSpectator c3 */
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"room.join\",\"rid\":17,\"code\":\"%s\"}", code);
+    ASSERT_TRUE(ws_send_text(&c2, cmd), "c2 room.join");
+    ASSERT_TRUE(ws_recv_matching(&c2, "\"t\":\"ok\"", "\"rid\":17", msg, sizeof(msg), 8), "c2 join ok");
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.kick\",\"rid\":18,\"seat\":2,\"playerId\":\"s1_p2\"}"), "c1 kick c2");
+    ASSERT_TRUE(ws_recv_matching(&c2, "\"t\":\"room.closed\"", "\"reason\":\"kicked\"", msg, sizeof(msg), 8),
+                "c2 recv room.closed kicked");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":18", msg, sizeof(msg), 8), "c1 kick ok");
+
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"room.spectate\",\"rid\":19,\"code\":\"%s\"}", code);
+    ASSERT_TRUE(ws_send_text(&c3, cmd), "c3 spectate");
+    ASSERT_TRUE(ws_recv_matching(&c3, "\"t\":\"ok\"", "\"rid\":19", msg, sizeof(msg), 8), "c3 spectate ok");
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.removeSpectator\",\"rid\":20,\"playerId\":\"s1_sp\"}"),
+                "c1 removeSpectator");
+    ASSERT_TRUE(ws_recv_matching(&c3, "\"t\":\"room.closed\"", "\"reason\":\"kicked\"", msg, sizeof(msg), 8),
+                "c3 recv room.closed kicked");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":20", msg, sizeof(msg), 8), "c1 removeSpectator ok");
+
+    /* room.setMode -> solo, room.setSoloUnlimited -> true, room.elo, room.setPlugins, room.proposeVersion */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.setMode\",\"rid\":21,\"mode\":\"solo\"}"), "c1 setMode solo");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"mode\":\"solo\"", msg, sizeof(msg), 8),
+                "setMode solo updated room.state");
+    ASSERT_STR_CONTAINS(msg, "\"modeId\":\"mode_single_funny\"", "solo funny modeId");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":21", msg, sizeof(msg), 8), "setMode ok");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.setSoloUnlimited\",\"rid\":22,\"on\":true}"), "setSoloUnlimited");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"soloUnlimited\":true", msg, sizeof(msg), 8),
+                "soloUnlimited updated");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":22", msg, sizeof(msg), 8), "setSoloUnlimited ok");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.elo\",\"rid\":23,\"rec\":{},\"rc\":[]}"), "room.elo");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":23", msg, sizeof(msg), 8), "room.elo ok");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.setPlugins\",\"rid\":24,\"plugins\":[]}"), "room.setPlugins []");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":24", msg, sizeof(msg), 8), "room.setPlugins [] ok");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.proposeVersion\",\"rid\":25,\"version\":\"act2autochess\"}"),
+                "proposeVersion same");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"error\"", "\"code\":\"ALREADY\"", msg, sizeof(msg), 8),
+                "proposeVersion same -> ALREADY");
+
+    /* g.buy outside match -> WRONG_PHASE (t:error, no ERR.) */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.buy\",\"slot\":0,\"rid\":26}"), "g.buy outside match");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"error\"", "\"code\":\"WRONG_PHASE\"", msg, sizeof(msg), 8),
+                "g.buy outside match -> t:error WRONG_PHASE");
+    ASSERT_TRUE(strstr(msg, "ERR.") == NULL, "WRONG_PHASE has no ERR. prefix");
+
+    /* room.start in FUNNY -> official maxRounds == 9! */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.start\",\"rid\":30}"), "room.start FUNNY (no maxRounds override)");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.public\"", "\"maxRounds\":9", msg, sizeof(msg), 16),
+                "FUNNY room.start sets official maxRounds=9");
+    ASSERT_STR_CONTAINS(msg, "\"difficulty\":\"FUNNY\"", "m.public difficulty=FUNNY");
+    ASSERT_STR_CONTAINS(msg, "\"modeId\":\"mode_single_funny\"", "m.public modeId=mode_single_funny");
+
+    /* state.resync in match -> re-sends room.state + m.public + m.private */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"state.resync\",\"rid\":31}"), "state.resync in match");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"inMatch\":true", msg, sizeof(msg), 16),
+                "state.resync sent room.state");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.public\"", "\"maxRounds\":9", msg, sizeof(msg), 16),
+                "state.resync sent m.public");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.private\"", "\"seat\":0", msg, sizeof(msg), 16),
+                "state.resync sent m.private");
+
+    /* Second client creates NORMAL room -> room.start sets official maxRounds == 14! */
+    ASSERT_TRUE(ws_send_text(&c2, "{\"t\":\"room.create\",\"rid\":40,\"mode\":\"solo\",\"difficulty\":\"NORMAL\"}"),
+                "c2 room.create solo NORMAL");
+    ASSERT_TRUE(ws_recv_matching(&c2, "\"t\":\"ok\"", "\"rid\":40", msg, sizeof(msg), 8), "c2 create ok");
+    ASSERT_TRUE(ws_send_text(&c2, "{\"t\":\"room.start\",\"rid\":41}"), "c2 room.start NORMAL");
+    ASSERT_TRUE(ws_recv_matching(&c2, "\"t\":\"m.public\"", "\"maxRounds\":14", msg, sizeof(msg), 16),
+                "NORMAL room.start sets official maxRounds=14");
+    ASSERT_STR_CONTAINS(msg, "\"difficulty\":\"NORMAL\"", "m.public difficulty=NORMAL");
+    ASSERT_STR_CONTAINS(msg, "\"modeId\":\"mode_single_normal\"", "m.public modeId=mode_single_normal");
+
+    ws_close(&c1);
+    ws_close(&c2);
+    ws_close(&c3);
+    sh_server_stop(srv);
+    pthread_join(th, NULL);
+    sh_server_destroy(srv);
+
+    unlink(link_assets);
+    snprintf(fpath, sizeof(fpath), "%s/badge.png", ext_assets);
+    unlink(fpath);
+    rmdir(ext_assets);
+    rmdir(pub_dir);
+    rmdir(root_dir);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -2581,6 +2810,7 @@ int main(void) {
     test_prod_online_limit_hot_reload();
     test_prod_identity_and_receipts();
     test_prod_disk_checkpoint_roundtrip();
+    test_s1_protocol_and_http_parity();
 
     const char *sp_data_dir = getenv("SP_DATA_DIR");
     if (sp_data_dir && sp_data_dir[0] != '\0') {

@@ -1192,6 +1192,74 @@ static void swire2_on_merchant_pay(ShBattle *b, ShHookCtx *hctx, void *user_ctx)
     }
 }
 
+static bool swire2_s2_try_throw(ShBattle *b, ShUnit *u, ShOpKitState *st, KitAuxSlot *ax) {
+    if (!b || !u || !st || !ax || ax->bomb_count >= 12) return false;
+    int32_t coin_cost = st->i[6] > 0 ? st->i[6] : 1;
+    if (st->i[0] < coin_cost || b->time < st->f[11] - 1e-9) return false;
+    const ShUnitStats *us = sh_unit_stats_fast(b, u);
+    if (us->flags & (SH_FLAG_STUN | SH_FLAG_FREEZE | SH_FLAG_SLEEP | SH_FLAG_DISARM)) return false;
+    const ShGrid *g = sh_battle_grid_ro(b);
+    int32_t free_r[16], free_c[16], fn = 0;
+    for (int32_t i = 0; i < 9; i++) {
+        int32_t rr = 0, rc = 0;
+        sh_rotate_offset(K_GRID_SWIRE2_X6[i * 2], K_GRID_SWIRE2_X6[i * 2 + 1], (ShDir)u->dir, &rr, &rc);
+        int32_t r = u->tile_r + rr, c = u->tile_c + rc;
+        if (!g || !sh_grid_in_rect(g, r, c)) continue;
+        if (b->occ[r * SH_COLS + c] >= 0) continue;
+        bool reserved = false;
+        for (int32_t ai = 0; ai < b->ally_count; ai++) {
+            const ShUnit *au = &b->units[b->ally_slots[ai]];
+            if (!au->removed && au->kind == SH_KIND_OP && au->tile_r == r && au->tile_c == c) {
+                reserved = true;
+                break;
+            }
+        }
+        if (reserved) continue;
+        if (!sh_grid_can_stand(g, r, c, false) || !sh_grid_ground_passable(g, r, c, true)) continue;
+        bool has_bomb = false;
+        for (int32_t bi = 0; bi < ax->bomb_count; bi++) {
+            if (ax->bomb_r[bi] == r && ax->bomb_c[bi] == c) { has_bomb = true; break; }
+        }
+        if (has_bomb) continue;
+        free_r[fn] = r; free_c[fn] = c; fn++;
+    }
+    if (fn <= 0) return false;
+    int32_t pick_r = -1, pick_c = -1;
+    int32_t foes[SH_MAX_ENEMIES];
+    int32_t en = sh_kit_enemies_in_range(b, u->slot, K_GRID_SWIRE2_X6, 9, false, true, false, foes, SH_MAX_ENEMIES);
+    sh_kit_sort_targets(b, u->slot, foes, en, SH_SORT_NEAREST_GOAL);
+    for (int32_t e = 0; e < en && pick_r < 0; e++) {
+        int32_t er = sh_js_round_i32(b->units[foes[e]].y);
+        int32_t ec = sh_js_round_i32(b->units[foes[e]].x);
+        for (int32_t j = 0; j < fn; j++) {
+            if (free_r[j] == er && free_c[j] == ec) { pick_r = er; pick_c = ec; break; }
+        }
+    }
+    if (pick_r < 0) {
+        int32_t ri = sh_rng_int(&b->rng, fn);
+        pick_r = free_r[ri]; pick_c = free_c[ri];
+    }
+    ax->bomb_r[ax->bomb_count] = (int16_t)pick_r;
+    ax->bomb_c[ax->bomb_count] = (int16_t)pick_c;
+    ax->bomb_at[ax->bomb_count] = b->time;
+    ax->bomb_count++;
+    st->i[0] -= coin_cost;
+    return true;
+}
+
+static void swire2_s2_before_attack(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
+    ShOpKitState *st = (ShOpKitState *)user_ctx;
+    if (!b || !hctx || !st || hctx->unit_slot != st->unit_slot || st->i[2] != 2) return;
+    ShUnit *u = &b->units[st->unit_slot];
+    if (!sh_kit_unit_up(u)) return;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    KitAuxSlot *ax = rt ? k_aux_get(rt, u->slot, true) : NULL;
+    if (ax && swire2_s2_try_throw(b, u, st, ax)) {
+        hctx->cancel = true;
+        st->i[7] = 1;
+    }
+}
+
 static void swire2_on_tick(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
     (void)hctx;
     ShOpKitState *st = (ShOpKitState *)user_ctx;
@@ -1246,7 +1314,7 @@ static void swire2_on_tick(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
                     break;
                 }
                 if (trig >= 0) {
-                    int32_t hits = (b->time - ax->bomb_at[bi] >= 5.0 - 1e-9) ? 2 : 1;
+                    int32_t hits = (b->time - ax->bomb_at[bi] >= 3.0 - 1e-9) ? 2 : 1;
                     ShKitDmgOpts o;
                     sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, st->f[0] > 0.0 ? st->f[0] : 2.0);
                     o.is_skill = true;
@@ -1266,49 +1334,11 @@ static void swire2_on_tick(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
                 }
             }
             /* 2. Place a champagne bomb on a free ground tile in x-6 when ready & coin available */
-            const ShUnitStats *us = sh_unit_stats_fast(b, u);
-            if (ax->bomb_count < 12 && u->atk_cd <= 1e-9 &&
-                !(us->flags & (SH_FLAG_STUN | SH_FLAG_FREEZE | SH_FLAG_SLEEP | SH_FLAG_DISARM)) &&
-                st->i[0] >= coin_cost && b->time >= st->f[11] - 1e-9) {
-                const ShGrid *g = sh_battle_grid_ro(b);
-                int32_t free_r[16], free_c[16], fn = 0;
-                for (int32_t i = 0; i < 9; i++) {
-                    int32_t rr = 0, rc = 0;
-                    sh_rotate_offset(K_GRID_SWIRE2_X6[i * 2], K_GRID_SWIRE2_X6[i * 2 + 1], (ShDir)u->dir, &rr, &rc);
-                    int32_t r = u->tile_r + rr, c = u->tile_c + rc;
-                    if (!g || !sh_grid_in_rect(g, r, c)) continue;
-                    if (b->occ[r * SH_COLS + c] >= 0) continue;
-                    if (!sh_grid_can_stand(g, r, c, false) || !sh_grid_ground_passable(g, r, c, true)) continue;
-                    bool has_bomb = false;
-                    for (int32_t bi = 0; bi < ax->bomb_count; bi++) {
-                        if (ax->bomb_r[bi] == r && ax->bomb_c[bi] == c) { has_bomb = true; break; }
-                    }
-                    if (has_bomb) continue;
-                    free_r[fn] = r; free_c[fn] = c; fn++;
-                }
-                if (fn > 0) {
-                    int32_t pick_r = -1, pick_c = -1;
-                    int32_t foes[SH_MAX_ENEMIES];
-                    int32_t en = sh_kit_enemies_in_range(b, u->slot, K_GRID_SWIRE2_X6, 9, false, true, false, foes, SH_MAX_ENEMIES);
-                    sh_kit_sort_targets(b, u->slot, foes, en, SH_SORT_NEAREST_GOAL);
-                    for (int32_t e = 0; e < en && pick_r < 0; e++) {
-                        int32_t er = sh_js_round_i32(b->units[foes[e]].y);
-                        int32_t ec = sh_js_round_i32(b->units[foes[e]].x);
-                        for (int32_t j = 0; j < fn; j++) {
-                            if (free_r[j] == er && free_c[j] == ec) { pick_r = er; pick_c = ec; break; }
-                        }
-                    }
-                    if (pick_r < 0) {
-                        int32_t ri = sh_rng_int(&b->rng, fn);
-                        pick_r = free_r[ri]; pick_c = free_c[ri];
-                    }
-                    ax->bomb_r[ax->bomb_count] = (int16_t)pick_r;
-                    ax->bomb_c[ax->bomb_count] = (int16_t)pick_c;
-                    ax->bomb_at[ax->bomb_count] = b->time;
-                    ax->bomb_count++;
-                    st->i[0] -= coin_cost;
-                    st->f[11] = b->time + us->interval;
-                }
+            if (st->i[7]) {
+                st->i[7] = 0;
+                u->atk_cd = 0.0;
+            } else if (u->atk_cd <= 1e-9) {
+                swire2_s2_try_throw(b, u, st, ax);
             }
         }
     }
@@ -1363,6 +1393,7 @@ static bool kit_3_04_swire2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         st->i[2] = 2;
         st->f[0] = k_sbb(ctx, "atk_scale", 2.0);
         st->f[1] = k_sbb(ctx, "sluggish", 2.0);
+        k_on(ctx->rt, u->slot, SH_HOOK_BEFORE_ATTACK, swire2_s2_before_attack, st, 0);
         sh_kit_setup_skill_passive(ctx->rt, u->slot, NULL, NULL, NULL, st);
         swire2_add_coins(st, (int32_t)fmax(1.0, floor(st->f[5])));
     }
@@ -1701,7 +1732,7 @@ static void mint_sk_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user
     k_phalanx_set_guard(b, u, true, 2.0, 20.0, st->f[3], st->f[4], false);
     ShAttackProfile *p = k_prof_mut(b, u);
     if (p && st->f[0] > 0.0) p->dmg_mul = st->f[0];
-    if (st->i[0] == 1 && rt) k_range_push(rt, b, u, K_GRID_X2, 25);
+    if (st->i[0] == 1 && rt) k_range_push(rt, b, u, K_GRID_MINT_S1, 21);
     ShKitBuffSpec tp;
     memset(&tp, 0, sizeof(tp));
     tp.taunt = st->f[5];
@@ -1746,7 +1777,9 @@ static bool mint_geo_filter(const ShBattle *b, const ShUnit *src, const ShUnit *
 
 static bool kit_3_08_mint(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ShOpKitState *st = ctx->st;
-    st->f[0] = k_sbb(ctx, "attack@atk_scale", k_sbb(ctx, "atk_scale", 1.0));
+    st->f[0] = k_sel(ctx, "skchr_mint_1")
+                   ? k_sbb(ctx, "attack@atk_scale", k_sbb(ctx, "atk_scale", 1.0))
+                   : k_sbb(ctx, "attack@atk_scale", 1.0);
     st->f[2] = k_sbb(ctx, "atk_scale", 2.0);
     st->f[3] = k_trbb(ctx, "soil_e_002[buff].def", 0.0);
     st->f[4] = k_trbb(ctx, "soil_e_002[buff].magic_resistance", 0.0);
@@ -3618,7 +3651,7 @@ static void mostma_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *us
     ShAttackProfile *p = k_prof_mut(b, u);
     if (p) p->all_in_range = true;
     if (rt) {
-        k_range_push(rt, b, u, K_GRID_TRUESILVER, 16);
+        k_range_push(rt, b, u, K_GRID_MOSTMA_S3, 18);
         sh_kit_sync_auras(rt);
     }
 }
@@ -4660,7 +4693,7 @@ static bool kit_4_10_aroma(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 static bool cathy_shield_filter(const ShBattle *b, const ShUnit *src, const ShUnit *target, void *user_ctx) {
     (void)user_ctx;
     if (!target || target == src || target->kind != SH_KIND_OP) return false;
-    return sh_kit_has_buff(b, target->slot, "cat:shield");
+    return sh_kit_has_buff(b, target->slot, "cathy:shield");
 }
 
 static void cathy_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
@@ -4821,6 +4854,8 @@ static void glady_s1_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *io
 static void glady_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
     (void)sk;
     ShOpKitState *st = (ShOpKitState *)user_data;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (rt) k_range_push(rt, b, u, K_GRID_GLADY_S2, 10);
     ShAttackProfile *p = k_prof_mut(b, u);
     if (p) {
         st->i[2] = p->max_targets;
@@ -4832,6 +4867,8 @@ static void glady_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *use
 static void glady_s2_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *user_data) {
     (void)sk; (void)reason;
     ShOpKitState *st = (ShOpKitState *)user_data;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (rt) k_range_pop(rt, b, u);
     ShAttackProfile *p = k_prof_mut(b, u);
     if (p) {
         p->max_targets = st->i[2] > 0 ? st->i[2] : 1;
@@ -5123,7 +5160,7 @@ static void lionhd_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *us
     (void)sk;
     ShOpKitState *st = (ShOpKitState *)user_data;
     int32_t foes[SH_MAX_ENEMIES];
-    int32_t n = sh_kit_enemies_in_range(b, u->slot, NULL, 0, true, false, false, foes, SH_MAX_ENEMIES);
+    int32_t n = sh_kit_enemies_in_range(b, u->slot, K_GRID_LIONHD_S2, 12, true, false, false, foes, SH_MAX_ENEMIES);
     ShKitDmgOpts o;
     sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, st->f[0] > 0.0 ? st->f[0] : 1.7);
     o.is_skill = true;

@@ -1044,6 +1044,95 @@ static void test_mm_dp_oracle_fuzz(void) {
     }
 }
 
+static void test_extended_room_commands(void) {
+    ShLobby *lobby = sh_lobby_create(32, 16);
+    ShLobbyErr err = SH_LOBBY_OK;
+
+    int32_t h = sh_lobby_register_session(lobby, "h1", "Host", 1, false, 1000, &err);
+    int32_t p2 = sh_lobby_register_session(lobby, "p2", "Player2", 2, false, 1000, &err);
+    int32_t sp = sh_lobby_register_session(lobby, "sp1", "Spec1", 3, false, 1000, &err);
+
+    ShLobbyRoomCreateOpts opts = { .mode = SH_ROOM_COOP, .difficulty = SH_DIFF_NORMAL };
+    int32_t ridx = sh_lobby_create_room(lobby, h, &opts, 1000, &err);
+    assert(ridx >= 0 && err == SH_LOBBY_OK);
+
+    const ShRoom *r = sh_lobby_get_room(lobby, ridx);
+    assert(strcmp(r->version_str, SH_LOBBY_DEFAULT_VERSION) == 0);
+    assert(strcmp(r->mode_id, "mode_multi_normal") == 0);
+
+    /* room.state JSON includes version, modeId, content, experimental, revival */
+    char buf[4096];
+    int32_t rn = sh_lobby_emit_room_state_json(lobby, ridx, 1000, buf, sizeof(buf));
+    assert(rn > 0 && json_is_valid(buf));
+    assert(strstr(buf, "\"version\":\"act2autochess\"") == NULL);
+    assert(strstr(buf, "\"modeId\":\"mode_multi_normal\"") != NULL);
+    assert(strstr(buf, "\"content\":{\"cs\":\"" SH_LOBBY_VANILLA_CS "\",\"vanilla\":true,\"plugins\":[]}") != NULL);
+
+    /* setDifficulty */
+    assert(sh_lobby_set_difficulty(lobby, h, SH_DIFF_ABYSS) == SH_LOBBY_OK);
+    assert(r->difficulty == SH_DIFF_ABYSS);
+    assert(strcmp(r->mode_id, "mode_multi_abyss") == 0);
+    assert(sh_lobby_set_difficulty(lobby, p2, SH_DIFF_FUNNY) == SH_LOBBY_ERR_NOT_IN_ROOM);
+
+    /* setAiPicksLast / setAiTakeover */
+    assert(sh_lobby_set_ai_picks_last(lobby, h, false) == SH_LOBBY_OK && r->ai_picks_last == 0);
+    assert(sh_lobby_set_ai_takeover(lobby, h, true) == SH_LOBBY_OK && r->ai_takeover == 1);
+
+    /* addBot + setBotBand */
+    int8_t b1 = -1, b2 = -1;
+    assert(sh_lobby_add_bot(lobby, h, "Bot1", NULL, &b1) == SH_LOBBY_OK);
+    assert(sh_lobby_add_bot(lobby, h, "Bot2", NULL, &b2) == SH_LOBBY_OK);
+    assert(sh_lobby_set_bot_band(lobby, h, b1, "band_yan") == SH_LOBBY_OK);
+    assert(sh_lobby_set_bot_band(lobby, h, b2, "band_yan") == SH_LOBBY_ERR_BAD_TARGET); /* dup band */
+    assert(sh_lobby_set_bot_band(lobby, h, b1, NULL) == SH_LOBBY_OK);
+
+    /* join + kick + spectate + removeSpectator */
+    assert(sh_lobby_join_room(lobby, p2, r->code_key, 1100) == SH_LOBBY_OK);
+    assert(sh_lobby_set_mode(lobby, h, SH_ROOM_SOLO) == SH_LOBBY_ERR_ROOM_FULL); /* 2 humans */
+    int32_t kicked_sidx = -1;
+    assert(sh_lobby_kick_seat(lobby, h, sh_lobby_get_session(lobby, p2)->seat_idx, "p2", 1200, &kicked_sidx) == SH_LOBBY_OK);
+    assert(kicked_sidx == p2 && sh_lobby_get_session(lobby, p2)->room_idx == -1);
+
+    assert(sh_lobby_spectate(lobby, sp, r->code_key) == SH_LOBBY_OK);
+    int32_t rem_sidx = -1;
+    assert(sh_lobby_remove_spectator(lobby, h, "sp1", &rem_sidx) == SH_LOBBY_OK);
+    assert(rem_sidx == sp && sh_lobby_get_session(lobby, sp)->room_idx == -1);
+
+    /* setMode coop -> solo removes bots and shrinks capacity to 1 */
+    assert(sh_lobby_set_mode(lobby, h, SH_ROOM_SOLO) == SH_LOBBY_OK);
+    assert(r->mode == SH_ROOM_SOLO && r->capacity == 1u && r->bot_count == 0u);
+    assert(strcmp(r->mode_id, "mode_single_abyss") == 0);
+    assert(sh_lobby_bot_count(lobby) == 0u);
+
+    /* setSoloUnlimited works in solo */
+    assert(sh_lobby_set_solo_unlimited(lobby, h, true) == SH_LOBBY_OK && r->solo_unlimited == 1u);
+    rn = sh_lobby_emit_room_state_json(lobby, ridx, 1200, buf, sizeof(buf));
+    assert(rn > 0 && strstr(buf, "\"soloUnlimited\":true") != NULL);
+
+    /* setModeId switches to coop + funny */
+    assert(sh_lobby_set_mode_id(lobby, h, "mode_multi_funny") == SH_LOBBY_OK);
+    assert(r->mode == SH_ROOM_COOP && r->capacity == 4u && r->difficulty == SH_DIFF_FUNNY && r->solo_unlimited == 0u);
+    assert(sh_lobby_set_solo_unlimited(lobby, h, true) == SH_LOBBY_ERR_BAD_TARGET);
+
+    /* proposeVersion validation */
+    bool switched = false;
+    assert(sh_lobby_propose_version(lobby, h, "act2autochess", 1300, &switched) == SH_LOBBY_ERR_ALREADY);
+    assert(sh_lobby_propose_version(lobby, h, "unknown_ver", 1300, &switched) == SH_LOBBY_ERR_VERSION_UNKNOWN);
+
+    /* Post-match likes */
+    assert(sh_lobby_join_room(lobby, p2, r->code_key, 1400) == SH_LOBBY_OK);
+    assert(sh_lobby_start_match(lobby, ridx, 1500) == SH_LOBBY_OK);
+    assert(sh_lobby_end_match(lobby, ridx, 2000) == SH_LOBBY_OK);
+    char lbuf[512];
+    int32_t llen = 0;
+    assert(sh_lobby_like(lobby, h, "p2", lbuf, sizeof(lbuf), &llen) == SH_LOBBY_OK);
+    assert(llen > 0 && strstr(lbuf, "\"t\":\"room.likes\"") != NULL && strstr(lbuf, "\"p2\":1") != NULL);
+    assert(sh_lobby_like(lobby, h, "p2", lbuf, sizeof(lbuf), &llen) == SH_LOBBY_ERR_ALREADY);
+    assert(sh_lobby_like(lobby, h, "h1", lbuf, sizeof(lbuf), &llen) == SH_LOBBY_ERR_BAD_TARGET);
+
+    sh_lobby_destroy(lobby);
+}
+
 int main(void) {
     printf("=== Stronghold sh_lobby Unit Tests ===\n");
     RUN_TEST(test_code_and_experimental);
@@ -1057,6 +1146,7 @@ int main(void) {
     RUN_TEST(test_cluster_directory);
     RUN_TEST(test_matchmade_20p_and_grace_stress);
     RUN_TEST(test_mm_dp_oracle_fuzz);
+    RUN_TEST(test_extended_room_commands);
     printf("[test_lobby] ALL %d TESTS PASSED\n", g_passed);
     return 0;
 }

@@ -82,7 +82,31 @@ typedef enum ShMatchCmdType {
     SH_CMD_SET_SPEED    = 14,
     SH_CMD_WATCH        = 15,
     SH_CMD_LEAVE        = 16,
-    SH_CMD_BAND_CMD     = 17
+    SH_CMD_BAND_CMD     = 17,
+    SH_CMD_SPEED_VOTE   = 18,
+    SH_CMD_UNEQUIP      = 19,
+    SH_CMD_REWARD       = 20,
+    SH_CMD_DESTROY      = 21,
+    SH_CMD_ART          = 22,
+    SH_CMD_PAUSE        = 23,
+    SH_CMD_PEEK         = 24,
+    SH_CMD_AUTOPLAY     = 25,
+    SH_CMD_REVIVE       = 26,
+    SH_CMD_BOND_GROUP   = 27,
+    SH_CMD_REROLL_VOTE  = 28,
+    SH_CMD_DIY_CHOOSE   = 29,
+    SH_CMD_DIY_BRING    = 30,
+    SH_CMD_COMMAND_CHOICE = 31,
+    SH_CMD_OFFER        = 32,
+    SH_CMD_OFFER_REFRESH = 33,
+    SH_CMD_UNIT_STATS   = 34,
+    SH_CMD_SIM          = 35,
+    SH_CMD_BOND_PLAN    = 36,
+    SH_CMD_EMOTE        = 37,
+    SH_CMD_BAND_HOLD    = 38,
+    SH_CMD_BAND_CANCEL  = 39,
+    SH_CMD_BAND_SKIP    = 40,
+    SH_CMD_BAND_FOCUS   = 41
 } ShMatchCmdType;
 
 typedef enum ShLiveErr {
@@ -144,6 +168,9 @@ typedef struct ShMatchCmd {
     int32_t        value;      /* speed (1/2/4), lock (-1 toggle, 0 off, 1 on), ready (0/1) */
     uint32_t       rid;        /* optional client request id for m.private.ack */
     char           str_id[SH_LIVE_ID_MAX]; /* optional string bandId/effectId/choiceId/spId */
+    uint32_t       replace_uid; /* optional replaceUid for g.equip */
+    int32_t        to_area;     /* 0=unspecified, 1=board, 2=hand, 3=temp */
+    int32_t        to_idx;      /* optional target hand/temp slot index (-1 if unset) */
 } ShMatchCmd;
 
 /* =========================================================================
@@ -334,6 +361,19 @@ typedef struct ShLiveMatch {
     bool                   hidden_core_unlocked;
     bool                   hidden_core_active;
     bool                   hidden_core_cleared;
+
+    /* Match setup & extended command runtime (appended at end for ABI compatibility) */
+    char                   factions[4][24];
+    int32_t                faction_count;
+    uint32_t               drawn_disabled_bond_mask;
+    uint32_t               static_disabled_bond_mask;
+    bool                   solo_timed;
+    char                   seat_bond_plan[SH_MAX_PLAYER_CAPACITY][SH_LIVE_ID_MAX];
+    bool                   seat_peek_open[SH_MAX_PLAYER_CAPACITY];
+    uint32_t               seat_peek_pending_mask;
+    bool                   seat_local_sim[SH_MAX_PLAYER_CAPACITY];
+    int32_t                seat_unit_stats_seq[SH_MAX_PLAYER_CAPACITY];
+    uint32_t               seat_unit_stats_pending_mask;
 } ShLiveMatch;
 
 /* =========================================================================

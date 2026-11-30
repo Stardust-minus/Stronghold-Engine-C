@@ -1124,10 +1124,22 @@ static void sunbr_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
 static void sunbr_on_heal(ShBattle *b, ShHookCtx *hc, void *ud) {
     ShOpKitState *st = (ShOpKitState *)ud;
     if (!b || !hc || !st || hc->source_slot != st->unit_slot || !k_valid(b, hc->target_slot)) return;
-    if (!(st->f[3] > 0.0) || st->f[4] == 1.0) return;
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     if (!rt || !sh_kit_skill_active(rt, st->unit_slot)) return;
-    if (k_hp_ratio(b, &b->units[hc->target_slot]) < st->f[3]) {
+    /* If S2 cook disarm just expired on this tick before skill tick ran, grant serve ATK now */
+    ShUnit *u = &b->units[st->unit_slot];
+    if (st->i[2] == 2 && !sh_kit_has_buff(b, u->slot, "sunbr:cook") && !sh_kit_has_buff(b, u->slot, "sunbr:serve")) {
+        double old_atk = sh_unit_stats_fast(b, u)->atk;
+        ShKitBuffSpec sb;
+        memset(&sb, 0, sizeof(sb));
+        sb.atk_pct = sh_kit_bb(u, "atk", 0.4);
+        sh_kit_add_buff(b, u->slot, u->slot, "sunbr:serve", &sb);
+        double new_atk = sh_unit_stats_fast(b, u)->atk;
+        if (old_atk > 1e-9 && new_atk > old_atk) {
+            hc->amount *= (new_atk / old_atk);
+        }
+    }
+    if (st->f[3] > 0.0 && st->f[4] != 1.0 && k_hp_ratio(b, &b->units[hc->target_slot]) < st->f[3]) {
         hc->amount *= st->f[4];
     }
 }
@@ -1143,15 +1155,18 @@ static bool kit_1_10_sunbr(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     st->f[4] = sh_kit_trait_bb(u, "heal_scale", 1.0);
 
     if (k_is_skill(ctx, "skchr_sunbr_2")) {
-        const ShUnitBase *ub = sh_unit_base_ro(b, u);
+        st->i[2] = 2;
         ShKitBuffSpec sb;
         memset(&sb, 0, sizeof(sb));
         double bat_add = sh_kit_bb(u, "base_attack_time", 1.3);
-        sb.bat_pct = sh_kit_bat_mod(bat_add, ub ? ub->bat : 1.2, false);
+        double cook = sh_kit_bb(u, "disarm", 10.0);
+        if (cook < 0.0) cook = 0.0;
+        sb.bat_pct = bat_add > 0.0 ? bat_add : 0.0;
         sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_TAKE_DAMAGE, SH_SP_TIME,
-                                    k_sp_cost(u, 37.0), k_init_sp(u, 12.0), k_dur(u, 30.0),
+                                    k_sp_cost(u, 37.0), k_init_sp(u, 12.0), cook + k_dur(u, 30.0),
                                     &sb, sunbr_s2_start, sunbr_s2_end, sunbr_s2_tick, st);
     } else {
+        st->i[2] = 1;
         int32_t charges = (int32_t)floor(sh_kit_bb(u, "ct", 1.0));
         ShSkillRuntime *sk = NULL;
         if (charges > 1) {
@@ -1167,7 +1182,7 @@ static bool kit_1_10_sunbr(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     }
     k_on(ctx, SH_HOOK_HIT, sunbr_on_hit, 0);
     k_on(ctx, SH_HOOK_DAMAGED, sunbr_on_damaged, 0);
-    if (st->f[3] > 0.0 && st->f[4] != 1.0) k_on(ctx, SH_HOOK_HEAL, sunbr_on_heal, 0);
+    if ((st->f[3] > 0.0 && st->f[4] != 1.0) || st->i[2] == 2) k_on(ctx, SH_HOOK_HEAL, sunbr_on_heal, 0);
     return true;
 }
 

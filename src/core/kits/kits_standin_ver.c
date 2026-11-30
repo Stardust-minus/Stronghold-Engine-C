@@ -626,9 +626,10 @@ static void acguad_on_fatal(ShBattle *b, ShHookCtx *hc, void *ud) {
 static void acguad_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->source_slot != slot || !sv_valid_slot(b, hc->target_slot)) return;
+    if (hc->dmg_type == SH_DMG_ELEMENTAL) return;
     double bscale = sh_kit_trait_bb(&b->units[slot], "atk_scale", 0.0);
     if (bscale > 0.0 && b->units[hc->target_slot].blocked_by >= 0) {
-        hc->mul *= bscale;
+        hc->amount *= bscale;
     }
 }
 
@@ -730,16 +731,17 @@ static void sharp2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
 static void sharp2_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->source_slot != slot || !sv_valid_slot(b, hc->target_slot)) return;
+    if (hc->dmg_type == SH_DMG_ELEMENTAL) return;
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     if (sh_kit_skill_active(rt, slot)) return;
     ShUnit *u = &b->units[slot];
     ShUnit *e = &b->units[hc->target_slot];
     if (e->side != SH_SIDE_ENEMY || e->blocked_by == slot) return;
-    int32_t l = 0, f = 0;
-    sh_to_local(sh_js_round_i32(e->y) - u->tile_r, sh_js_round_i32(e->x) - u->tile_c, (ShDir)u->dir, &l, &f);
-    if (l == 0 && (f == 0 || f == 1)) return;
+    int32_t dr = 0, dc = 0;
+    sh_dir_vec((ShDir)u->dir, &dr, &dc);
+    if (sh_body_on_tile(e, u->tile_r, u->tile_c) || sh_body_on_tile(e, u->tile_r + dr, u->tile_c + dc)) return;
     double rscale = sh_kit_trait_bb(u, "atk_scale", 0.8);
-    if (rscale > 0.0 && rscale < 1.0) hc->mul *= rscale;
+    if (rscale > 0.0 && rscale < 1.0) hc->amount *= rscale;
 }
 
 static void sharp2_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
@@ -810,21 +812,9 @@ static void acspec_space_burst(ShBattle *b, ShUnit *u) {
     }
 }
 
-static void acspec_on_deploy_s3(ShBattle *b, ShHookCtx *hc, void *ud) {
-    int32_t slot = (int32_t)(intptr_t)ud;
-    if (!b || !hc || hc->unit_slot != slot || !sv_valid_slot(b, slot)) return;
-    acspec_space_burst(b, &b->units[slot]);
-}
-
-static void acspec_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
-    (void)hc;
-    int32_t slot = (int32_t)(intptr_t)ud;
-    if (!b || !sv_valid_slot(b, slot)) return;
-    ShUnit *u = &b->units[slot];
-    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
-    ShOpKitState *st = sh_kit_state(rt, slot);
-    if (!st) return;
-
+static void acspec_update_toggles(ShBattle *b, ShUnit *u) {
+    if (!b || !u) return;
+    int32_t slot = u->slot;
     /* T2: exactly cnt enemies on self + 4 adj */
     int32_t cnt = (int32_t)floor(sh_kit_talent_bb(u, 1, "cnt", 1.0));
     double t2_atk = sh_kit_talent_bb(u, 1, "atk", 0.20);
@@ -845,6 +835,26 @@ static void acspec_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
         bm.atk_pct = mod_atk;
         sh_kit_hold_buff(b, slot, slot, "acspec:module", sh_kit_unit_up(u) && sh_kit_unit_lonely(b, u, false), &bm);
     }
+}
+
+static void acspec_on_deploy_toggles(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || !sv_valid_slot(b, slot)) return;
+    acspec_update_toggles(b, &b->units[slot]);
+}
+
+static void acspec_on_deploy_s3(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || !sv_valid_slot(b, slot)) return;
+    acspec_update_toggles(b, &b->units[slot]);
+    acspec_space_burst(b, &b->units[slot]);
+}
+
+static void acspec_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
+    (void)hc;
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !sv_valid_slot(b, slot)) return;
+    acspec_update_toggles(b, &b->units[slot]);
 }
 
 static void acspec_before_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
@@ -872,7 +882,9 @@ static bool kit_char_615_acspec(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     if (t1.atk_pct != 0.0) sh_kit_add_buff(b, u->slot, u->slot, "acspec:t1", &t1);
 
     sv_hook(ctx, SH_HOOK_TICK, acspec_on_tick, (void *)(intptr_t)u->slot, 0, false);
+    sv_hook(ctx, SH_HOOK_DEPLOY, acspec_on_deploy_toggles, (void *)(intptr_t)u->slot, 0, false);
     sv_hook(ctx, SH_HOOK_BEFORE_ATTACK, acspec_before_attack, (void *)(intptr_t)u->slot, 0, false);
+    acspec_update_toggles(b, u);
 
     if (sel == 1) {
         ShKitBuffSpec sb = {0};
@@ -1105,10 +1117,12 @@ static void acfend_apply_feedback(ShBattle *b, ShUnit *u) {
         bf.aspd = fb * mult;
         bf.refresh = SH_REFRESH_REPLACE;
         if (s2) {
-            sh_kit_remove_buff_tag(b, es, "acfend:feedback");
-            sh_kit_add_timed_buff(b, es, u->slot, "acfend:feedback2", 0.35, &bf);
-        } else if (!sh_kit_has_buff(b, es, "acfend:feedback2")) {
-            sh_kit_add_timed_buff(b, es, u->slot, "acfend:feedback", 0.35, &bf);
+            if (!sh_kit_has_buff(b, es, "acfend:feedback2")) {
+                sh_kit_remove_buff_tag(b, es, "acfend:feedback");
+                sh_kit_add_buff(b, es, u->slot, "acfend:feedback2", &bf);
+            }
+        } else if (!sh_kit_has_buff(b, es, "acfend:feedback2") && !sh_kit_has_buff(b, es, "acfend:feedback")) {
+            sh_kit_add_buff(b, es, u->slot, "acfend:feedback", &bf);
         }
     }
 }
@@ -1120,8 +1134,13 @@ static void acfend_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
 
 static void acfend_s2_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *ud) {
     (void)sk; (void)reason; (void)ud;
+    uint32_t kh_fb2 = sh_key_hash("acfend:feedback2");
     for (int32_t i = 0; i < b->enemy_count; i++) {
-        sh_kit_remove_buff_tag(b, b->enemy_slots[i], "acfend:feedback2");
+        ShUnit *e = &b->units[b->enemy_slots[i]];
+        int32_t bi = sh_unit_find_buff(b, e, kh_fb2);
+        if (bi >= 0 && b->buff_pool[e->buff_ids[bi]].source_uid == u->slot) {
+            sh_unit_remove_buff_idx(b, e, bi);
+        }
     }
 }
 
@@ -1159,10 +1178,18 @@ static void acfend_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     ShUnit *u = &b->units[slot];
     ShOpKitState *st = sh_kit_state_unit(u);
     if (!st) return;
+    /* PRO-X module DEF while blocking (every tick, matching JS toggleBuff) */
+    double md = sh_kit_trait_bb(u, "def", 0.0);
+    if (md != 0.0) {
+        ShKitBuffSpec mb = {0};
+        mb.def_pct = md;
+        sh_kit_hold_buff(b, slot, slot, "acfend:pro", sh_kit_unit_up(u) && u->blocking_count > 0, &mb);
+    }
+
     double dt = (hc && hc->dt > 0.0) ? hc->dt : SH_TICK;
     st->f[1] += dt;
     if (st->f[1] + 1e-9 < 0.1) return;
-    st->f[1] = 0.0;
+    st->f[1] -= 0.1;
 
     /* T1 extra DEF below hp_ratio */
     double extra = sh_kit_talent_bb(u, 0, "acfend_t_1[extra].def", 0.15);
@@ -1172,12 +1199,17 @@ static void acfend_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
         eb.def_pct = extra;
         sh_kit_hold_buff(b, slot, slot, "acfend:t1:extra", sh_kit_unit_up(u) && sv_hp_ratio(b, u) < ratio - 1e-9, &eb);
     }
-    /* PRO-X module DEF while blocking */
-    double md = sh_kit_trait_bb(u, "def", 0.0);
-    if (md != 0.0) {
-        ShKitBuffSpec mb = {0};
-        mb.def_pct = md;
-        sh_kit_hold_buff(b, slot, slot, "acfend:pro", sh_kit_unit_up(u) && u->blocking_count > 0, &mb);
+    /* Clear feedback buffs on unblocked enemies (outlives Mechanist knock-out while blocked) */
+    uint32_t kh_fb = sh_key_hash("acfend:feedback");
+    uint32_t kh_fb2 = sh_key_hash("acfend:feedback2");
+    for (int32_t i = 0; i < b->enemy_count; i++) {
+        int32_t es = b->enemy_slots[i];
+        ShUnit *e = &b->units[es];
+        if (!e->alive || e->blocked_by >= 0) continue;
+        int32_t bi = sh_unit_find_buff(b, e, kh_fb);
+        if (bi >= 0 && b->buff_pool[e->buff_ids[bi]].source_uid == slot) sh_unit_remove_buff_idx(b, e, bi);
+        bi = sh_unit_find_buff(b, e, kh_fb2);
+        if (bi >= 0 && b->buff_pool[e->buff_ids[bi]].source_uid == slot) sh_unit_remove_buff_idx(b, e, bi);
     }
     acfend_apply_feedback(b, u);
 }
@@ -1494,6 +1526,12 @@ static void acnipe_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
         }
     }
 
+    /* MAR-X module: +atk_scale vs flying enemies */
+    double fly_sc = sh_kit_trait_bb(u, "atk_scale", 0.0);
+    if (fly_sc > 1.0 && sh_unit_is_flying_fast(b, &b->units[hc->target_slot])) {
+        hc->amount *= fly_sc;
+    }
+
     double sc = sh_kit_talent_bb(u, 0, "atk_scale", 1.80);
     double base_p = sh_kit_talent_bb(u, 0, "prob", 0.25);
     double p = (st && st->i[0] == 3 && sh_kit_skill_active(rt, slot)) ? sh_kit_bb(u, "talent@prob", 0.50) : base_p;
@@ -1798,7 +1836,7 @@ static void acsupo_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
     if (!st) return;
     st->f[0] += dt;
     if (st->f[0] + 1e-9 >= 0.25) {
-        st->f[0] = 0.0;
+        st->f[0] -= 0.25;
         acsupo_s3_pulse(b, u);
     }
 }

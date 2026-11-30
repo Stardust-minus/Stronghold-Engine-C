@@ -25,7 +25,12 @@ extern "C" {
 #define SH_PLAYER_NAME_MAX        40
 #define SH_BAND_ID_MAX            24
 #define SH_VERSION_STR_MAX        32
+#define SH_MODE_ID_MAX            32
 #define SH_ROOM_INLINE_SPECS      4
+
+#define SH_LOBBY_DEFAULT_VERSION  "act2autochess"
+#define SH_LOBBY_VANILLA_CS       "d59ffff760e1cd27ac5f1154416136b9a1dbfbe330e64a6ab4fd3709e59d0730"
+#define SH_VERSION_VOTE_MS_DEFAULT 60000
 
 #define SH_MM_WAIT_MS_DEFAULT     600000
 #define SH_MM_ACCEPT_MS_DEFAULT   30000
@@ -116,7 +121,12 @@ typedef enum ShLobbyErr {
     SH_LOBBY_ERR_ASSIGNMENT_CONFLICT,
     SH_LOBBY_ERR_STALE_ASSIGNMENT,
     SH_LOBBY_ERR_ROLE_CONFLICT,
-    SH_LOBBY_ERR_OOM
+    SH_LOBBY_ERR_OOM,
+    SH_LOBBY_ERR_ALREADY,
+    SH_LOBBY_ERR_VERSION_UNKNOWN,
+    SH_LOBBY_ERR_VERSION_UNSUPPORTED,
+    SH_LOBBY_ERR_VERSION_VOTE,
+    SH_LOBBY_ERR_PLUGIN_UNKNOWN
 } ShLobbyErr;
 
 typedef enum ShMmReason {
@@ -198,6 +208,8 @@ typedef struct ShSeat {
     uint8_t  connected;
     uint8_t  left;
     uint8_t  owner;
+    uint8_t  revival_vote;  /* 0 = null, 1 = false, 2 = true */
+    uint8_t  content_state; /* 0 = ready/default, 1 = loading, 2 = failed */
 } ShSeat;
 
 typedef struct ShSpectator {
@@ -247,6 +259,24 @@ typedef struct ShRoom {
     uint32_t spectator_cap;
     ShSpectator  spec_inline[SH_ROOM_INLINE_SPECS];
     ShSpectator *spec_heap;
+
+    /* Extended room settings, official version vote & post-match likes */
+    uint8_t  solo_unlimited;
+    char     mode_id[SH_MODE_ID_MAX];
+    uint8_t  version_vote_active;
+    uint32_t version_vote_id;
+    uint32_t version_vote_seq;
+    int64_t  version_vote_expires_ms;
+    char     version_vote_proposer[SH_PLAYER_ID_MAX];
+    char     version_vote_target[SH_VERSION_STR_MAX];
+    uint8_t  version_vote_voter_count;
+    char     version_vote_voters[SH_LOBBY_MAX_SEATS][SH_PLAYER_ID_MAX];
+    uint32_t version_vote_agreed_mask;
+    uint8_t  likes_active;
+    uint8_t  likes_player_count;
+    char     likes_players[SH_LOBBY_MAX_SEATS][SH_PLAYER_ID_MAX];
+    uint8_t  likes_counts[SH_LOBBY_MAX_SEATS];
+    uint32_t likes_given_mask[SH_LOBBY_MAX_SEATS];
 } ShRoom;
 
 typedef struct ShRoomListEntry {
@@ -290,6 +320,8 @@ typedef struct ShLobbyRoomCreateOpts {
     uint8_t  test;
     uint8_t  modded;
     uint8_t  listed;
+    uint8_t  solo_unlimited;
+    const char *mode_id;
 } ShLobbyRoomCreateOpts;
 
 typedef struct ShLobby ShLobby;
@@ -353,6 +385,29 @@ SH_API ShLobbyErr sh_lobby_start_match(ShLobby *lobby, int32_t room_idx, int64_t
 SH_API ShLobbyErr sh_lobby_end_match(ShLobby *lobby, int32_t room_idx, int64_t now_ms);
 SH_API ShLobbyErr sh_lobby_spectate(ShLobby *lobby, int32_t session_idx, uint32_t code_key);
 SH_API ShLobbyErr sh_lobby_become_spectator(ShLobby *lobby, int32_t session_idx);
+
+/* Extended room settings, moderation, likes & version voting */
+SH_API const char *sh_lobby_mode_id(uint8_t mode, uint8_t difficulty);
+SH_API ShLobbyErr sh_lobby_set_difficulty(ShLobby *lobby, int32_t host_session_idx, uint8_t difficulty);
+SH_API ShLobbyErr sh_lobby_set_mode(ShLobby *lobby, int32_t host_session_idx, uint8_t new_mode);
+SH_API ShLobbyErr sh_lobby_set_mode_id(ShLobby *lobby, int32_t host_session_idx, const char *mode_id);
+SH_API ShLobbyErr sh_lobby_set_solo_unlimited(ShLobby *lobby, int32_t host_session_idx, bool on);
+SH_API ShLobbyErr sh_lobby_set_bot_band(ShLobby *lobby, int32_t host_session_idx, int8_t seat_idx, const char *band_id);
+SH_API ShLobbyErr sh_lobby_set_ai_picks_last(ShLobby *lobby, int32_t host_session_idx, bool on);
+SH_API ShLobbyErr sh_lobby_set_ai_takeover(ShLobby *lobby, int32_t host_session_idx, bool on);
+SH_API ShLobbyErr sh_lobby_kick_seat(ShLobby *lobby, int32_t host_session_idx, int8_t seat_idx,
+                                     const char *opt_player_id, int64_t now_ms,
+                                     int32_t *out_kicked_session_idx);
+SH_API ShLobbyErr sh_lobby_remove_spectator(ShLobby *lobby, int32_t host_session_idx,
+                                            const char *player_id, int32_t *out_removed_session_idx);
+SH_API ShLobbyErr sh_lobby_like(ShLobby *lobby, int32_t session_idx, const char *target_player_id,
+                                char *out_likes_json, size_t out_cap, int32_t *out_json_len);
+SH_API ShLobbyErr sh_lobby_set_content_ready(ShLobby *lobby, int32_t session_idx, const char *cs, bool ok);
+SH_API ShLobbyErr sh_lobby_propose_version(ShLobby *lobby, int32_t host_session_idx, const char *version,
+                                           int64_t now_ms, bool *out_switched);
+SH_API ShLobbyErr sh_lobby_version_vote(ShLobby *lobby, int32_t session_idx, uint32_t vote_id, bool agree,
+                                        int64_t now_ms, bool *out_switched, bool *out_declined);
+SH_API ShLobbyErr sh_lobby_cancel_version_vote(ShLobby *lobby, int32_t host_session_idx, uint32_t vote_id);
 
 /* Public listed room directory & direct JSON emitters */
 SH_API uint32_t sh_lobby_list_rooms(ShLobby *lobby, ShRoomListEntry *out_entries, uint32_t max_out);

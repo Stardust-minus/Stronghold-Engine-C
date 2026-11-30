@@ -589,12 +589,32 @@ static void test_full_24_enemy_4_ally_battle(void) {
     snprintf(expect_final_h, sizeof(expect_final_h), "\"h\":%u", sh_state_hash(b));
     CHECK(strstr(sample_sync, expect_final_h) != NULL);
 
-    /* Final b.damage contains operator string IDs from ShGameData */
+    /* Final m.damage contains operator string IDs from ShGameData */
     size_t dmg_n = sh_wire_emit_damage(b, "f-main", "boss", 5, gd, sample_dmg, sizeof(sample_dmg));
     CHECK(dmg_n > 0 && json_is_valid(sample_dmg));
+    CHECK(strstr(sample_dmg, "\"t\":\"m.damage\"") != NULL);
+    CHECK(strstr(sample_dmg, "\"matchId\":\"f-main\"") != NULL);
+    CHECK(strstr(sample_dmg, "\"phase\":\"boss\"") != NULL);
+    CHECK(strstr(sample_dmg, "\"status\":\"frozen\"") != NULL);
+    CHECK(strstr(sample_dmg, "\"available\":true") != NULL);
     CHECK(strstr(sample_dmg, "\"op_vanguard_01\"") != NULL);
     CHECK(strstr(sample_dmg, "\"op_caster_03\"") != NULL);
     CHECK(strstr(sample_dmg, "\"otherDamage\":0") != NULL);
+
+    /* Explicit string playerId / name / seat via sh_wire_emit_match_damage */
+    const char *pids[1] = { "p1" };
+    const char *pnames[1] = { "Doctor One" };
+    int32_t pseats[1] = { 0 };
+    size_t mdmg_n = sh_wire_emit_match_damage(b, "m_42", "normal", 1, false,
+                                              pids, pnames, pseats, 1, gd,
+                                              sample_dmg, sizeof(sample_dmg));
+    CHECK(mdmg_n > 0 && json_is_valid(sample_dmg));
+    CHECK(strstr(sample_dmg, "\"t\":\"m.damage\"") != NULL);
+    CHECK(strstr(sample_dmg, "\"matchId\":\"m_42\"") != NULL);
+    CHECK(strstr(sample_dmg, "\"status\":\"live\"") != NULL);
+    CHECK(strstr(sample_dmg, "\"playerId\":\"p1\"") != NULL);
+    CHECK(strstr(sample_dmg, "\"name\":\"Doctor One\"") != NULL);
+    CHECK(strstr(sample_dmg, "\"defId\":\"op_vanguard_01\"") != NULL);
 
     /* Emit b.ext shared boss HP log */
     size_t ext_n = sh_wire_emit_ext(&tr, "battle-42", sample_ext, sizeof(sample_ext));

@@ -1423,7 +1423,7 @@ SH_API ShClusterProxyStatus sh_cluster_game_connect_and_bind(
         char mtype[64] = "";
         if (!cproxy_json_get_string(msg, mlen, "t", mtype, sizeof(mtype))) continue;
 
-        if (strcmp(mtype, "err") == 0) {
+        if (strcmp(mtype, "error") == 0 || strcmp(mtype, "err") == 0) {
             (void)cproxy_json_get_string(msg, mlen, "code", info.err_code, sizeof(info.err_code));
             if (info.err_code[0] == '\0') {
                 (void)cproxy_json_get_string(msg, mlen, "err", info.err_code, sizeof(info.err_code));

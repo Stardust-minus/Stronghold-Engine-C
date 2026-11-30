@@ -213,11 +213,34 @@ SH_API size_t sh_wire_emit_snap(const ShBattle *b, const char *field_id,
 SH_API size_t sh_wire_emit_sync(const ShBattle *b, const char *battle_id,
                                 char *out, size_t cap);
 
-/* Emit b.damage JSON matching damageBoard format. `gd` may be NULL. */
+/* Emit m.damage JSON matching match damageBoard format. `gd` may be NULL. */
 SH_API size_t sh_wire_emit_damage(const ShBattle *b, const char *field_id,
                                   const char *kind, int32_t round_num,
                                   const ShGameData *gd,
                                   char *out, size_t cap);
+
+/* Emit m.damage JSON with canonical string matchId, phase, status ("live"|"frozen"),
+ * available:true, and real string playerIds/names/seats. */
+SH_API size_t sh_wire_emit_match_damage(const ShBattle *b, const char *match_id,
+                                        const char *phase, int32_t round_num,
+                                        bool frozen,
+                                        const char *const *player_ids,
+                                        const char *const *player_names,
+                                        const int32_t *player_seats,
+                                        int32_t player_str_count,
+                                        const ShGameData *gd,
+                                        char *out, size_t cap);
+
+/* Emit aggregated m.damage JSON across multiple per-seat battles. */
+SH_API size_t sh_wire_emit_match_damage_multi(const ShBattle *const *battles,
+                                              int32_t seat_count,
+                                              const char *match_id,
+                                              const char *phase, int32_t round_num,
+                                              bool frozen,
+                                              const char *const *player_ids,
+                                              const char *const *player_names,
+                                              const ShGameData *gd,
+                                              char *out, size_t cap);
 
 /* Emit b.ev JSON from event ring. Returns 0 if ring is empty.
  * Drains ring only when `out != NULL && ret < cap`. */

@@ -381,7 +381,7 @@ static void test_three_node_live_cluster_e2e(void) {
     ASSERT_EQ_INT(sh_cluster_game_connect_and_bind(
                       &bad_gc, ho2.host, ho2.port, "invalid.ticket.value", 3000, &bad_info),
                   SH_CPROXY_ERR_BIND, "bad ticket rejected by game-node");
-    ASSERT_STR_EQ(bad_info.err_code, "ERR.BAD_TICKET", "bad ticket reported ERR.BAD_TICKET");
+    ASSERT_STR_EQ(bad_info.err_code, "BAD_TICKET", "bad ticket reported BAD_TICKET");
 
     ShClusterGameConn gc;
     ShClusterBindInfo binfo;

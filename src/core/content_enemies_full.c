@@ -362,6 +362,7 @@ static void rebirth_cooldowns(ShEnemyExtState *ext) {
 
 static bool can_target_ally(const ShBattle *b, ShUnit *enemy, ShUnit *ally, bool ranged) {
     if (!ally || !ally->alive || !ally->deployed || ally->hidden) return false;
+    if (ally->kind == SH_KIND_DEVICE) return false;
     const ShUnitStats *as = sh_unit_stats_fast(b, ally);
     if (as->flags & (SH_FLAG_UNTARGETABLE | SH_FLAG_SLEEP)) return false;
     if (ranged && (as->flags & (SH_FLAG_STEALTH | SH_FLAG_CAMOU))) {
@@ -525,25 +526,63 @@ static int32_t collect_field_allies(const ShBattle *b, ShUnit *src, bool no_air,
  * handle_enemy_dealt only trigger on actual normal attacks (matching isAttack). */
 static _Thread_local int32_t tls_ability_dmg_depth = 0;
 
+static double hurt_ally_ex(ShBattle *b, int32_t src_slot, int32_t dst_slot, double amount,
+                           ShDmgType type, double def_ign_pct, bool ignore_select, bool is_ability) {
+    if (!b || !valid_slot(b, dst_slot) || !(amount > 0.0)) return 0.0;
+    ShUnit *dst = &b->units[dst_slot];
+    if (!dst->alive || !dst->deployed || dst->hidden) return 0.0;
+    if (is_ability) tls_ability_dmg_depth++;
+
+    double dealt = 0.0;
+    ShHookCtx hc;
+    sh_hook_ctx_init(&hc);
+    hc.source_slot = src_slot;
+    hc.target_slot = dst_slot;
+    hc.credit_slot = src_slot;
+    hc.unit_slot = dst_slot;
+    hc.amount = amount;
+    hc.mul = 1.0;
+    hc.dmg_type = type;
+    hc.def_ign_pct = def_ign_pct;
+
+    bool blocked = false;
+    if (b->hooks) {
+        if (sh_hooks_has(b->hooks, SH_HOOK_DAMAGE_CALCULATE)) {
+            sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGE_CALCULATE, &hc);
+            if (!dst->alive || hc.cancel || hc.prevented) blocked = true;
+        }
+        if (!blocked && sh_hooks_has(b->hooks, SH_HOOK_HIT)) {
+            sh_hooks_emit(b->hooks, b, SH_HOOK_HIT, &hc);
+            if (!dst->alive || hc.cancel || hc.prevented) blocked = true;
+        }
+        if (!blocked && sh_hooks_has(b->hooks, SH_HOOK_HP_DAMAGE)) {
+            sh_hooks_emit(b->hooks, b, SH_HOOK_HP_DAMAGE, &hc);
+            if (!dst->alive || hc.cancel || hc.prevented) blocked = true;
+        }
+    }
+    if (!blocked) {
+        dealt = sh_deal_damage(b, src_slot, dst_slot, hc.amount, hc.dmg_type, hc.mul,
+                               hc.def_ign_flat, hc.def_ign_pct, hc.res_ign_flat, hc.res_ign_pct,
+                               ignore_select);
+        if (dealt > 0.0 && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_DAMAGED)) {
+            ShHookCtx dc;
+            sh_hook_ctx_init(&dc);
+            dc.source_slot = src_slot;
+            dc.target_slot = dst_slot;
+            dc.credit_slot = src_slot;
+            dc.unit_slot = dst_slot;
+            dc.amount = dealt;
+            dc.dmg_type = hc.dmg_type;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGED, &dc);
+        }
+    }
+    if (is_ability) tls_ability_dmg_depth--;
+    return dealt;
+}
+
 static double hurt_ally(ShBattle *b, int32_t src_slot, int32_t dst_slot, double amount,
                         ShDmgType type, bool ignore_select) {
-    if (!b || !valid_slot(b, dst_slot) || !(amount > 0.0)) return 0.0;
-    tls_ability_dmg_depth++;
-    double dealt = sh_deal_damage(b, src_slot, dst_slot, amount, type, 1.0,
-                                  0.0, 0.0, 0.0, 0.0, ignore_select);
-    if (dealt > 0.0 && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_DAMAGED)) {
-        ShHookCtx dc;
-        sh_hook_ctx_init(&dc);
-        dc.source_slot = src_slot;
-        dc.target_slot = dst_slot;
-        dc.credit_slot = src_slot;
-        dc.unit_slot = dst_slot;
-        dc.amount = dealt;
-        dc.dmg_type = type;
-        sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGED, &dc);
-    }
-    tls_ability_dmg_depth--;
-    return dealt;
+    return hurt_ally_ex(b, src_slot, dst_slot, amount, type, 0.0, ignore_select, true);
 }
 
 static void elem_ally(ShEnemyFullCtx *ctx, ShBattle *b, int32_t src_slot, int32_t dst_slot,
@@ -2442,7 +2481,7 @@ static void tick_zones(ShEnemyFullCtx *ctx, ShBattle *b, double dt) {
                 for (int32_t j = 0; j < b->ally_count; j++) {
                     int32_t as = b->ally_slots[j];
                     ShUnit *u = &b->units[as];
-                    if (!u->alive || !u->deployed || u->hidden) continue;
+                    if (!u->alive || !u->deployed || u->hidden || u->kind == SH_KIND_DEVICE) continue;
                     if (dist2_pts(u->x, u->y, z->x, z->y) > r2) continue;
                     double v = u->ground ? z->dmg_low : z->dmg_high;
                     if (!(v > 0.0)) continue;
@@ -2882,6 +2921,7 @@ static void tick_delayed(ShEnemyFullCtx *ctx, ShBattle *b) {
                 src->motion = SH_MOTION_FLY;
                 sext->atk_dmg_type_override = SH_DMG_ARTS;
                 if (src->spawn_idx >= 0 && b->spawns && src->spawn_idx < b->spawn_count) {
+                    if (sext->f[4] > 0.0) b->spawns[src->spawn_idx].base.range_radius = sext->f[4];
                     b->spawns[src->spawn_idx].profile.no_attack = sext->no_attack_saved;
                     b->spawns[src->spawn_idx].profile.dmg_type = SH_DMG_ARTS;
                     b->spawns[src->spawn_idx].profile.ranged = true;
@@ -4723,6 +4763,7 @@ static void on_spawn_setup(ShEnemyFullCtx *ctx, ShBattle *b, int32_t eslot, ShEn
         case SH_EK_TANK:
             ext->i[0] = (int32_t)enemy_bb(ctx, e, "Empty.sp", 2.0); /* initSp = maxSp */
             ext->i[1] = ext->i[0];
+            ext->has_tick = true;
             break;
         case SH_EK_CJHOT:
             ext->immune_mask |= SH_ESTAT_IMM_SLUGGISH;
@@ -4740,12 +4781,14 @@ static void on_spawn_setup(ShEnemyFullCtx *ctx, ShBattle *b, int32_t eslot, ShEn
             ext->has_tick = true;
             tick_enemy_refraction(ctx, b, eslot, ext);
             if (reg->kind == SH_EK_STATUE) {
-                /* Ground phase: melee only while blocked (archetypes.js statue spawn: e.profile.melee = true) */
+                /* Ground phase: melee only while blocked (keeps is_ranged_enemy=true for SH_PRIO_RANGED
+                 * since data applyWay is RANGED, while range_radius=-1 ensures only blocker is attackable). */
                 if (e->spawn_idx >= 0 && b->spawns && e->spawn_idx < b->spawn_count) {
+                    ext->f[4] = b->spawns[e->spawn_idx].base.range_radius;
+                    b->spawns[e->spawn_idx].base.range_radius = -1.0;
                     b->spawns[e->spawn_idx].profile.ranged = false;
                     b->spawns[e->spawn_idx].base.melee_apply = true;
                 }
-                e->is_ranged_enemy = false;
             }
             if (reg->kind == SH_EK_ACREFR) {
                 e->hp = sh_unit_stats(b, e)->max_hp;
@@ -5172,7 +5215,7 @@ static void on_spawn_setup(ShEnemyFullCtx *ctx, ShBattle *b, int32_t eslot, ShEn
             break;
         case SH_EK_BOSS_LUCIEN:
         case SH_EK_BOSS_PHANTOM: {
-            double pen = enemy_bb(ctx, e, "penetrate.def_penetrate", reg->p[0]);
+            double pen = (b->cfg.has_shared_boss && ctx->ds != NULL) ? 0.2 : enemy_bb(ctx, e, "penetrate.def_penetrate", reg->p[0]);
             if (pen > 0.0) {
                 double add_v[SH_ADD_COUNT] = {0};
                 add_v[SH_ADD_DEF_IGNORE_PCT] = pen;
@@ -6159,7 +6202,7 @@ static void handle_enemy_dealt(ShEnemyFullCtx *ctx, ShBattle *b, int32_t sslot,
         case SH_EK_BOSS_LUCIEN:
         case SH_EK_BOSS_PHANTOM:
             elem_ally(ctx, b, sslot, tslot, SH_ELEM_NEURAL,
-                      es->atk * enemy_bb(ctx, e, "combat.attack@ep_damage_ratio", reg ? reg->p[2] : 0.2));
+                      es->atk * ((b->cfg.has_shared_boss && ctx->ds != NULL) ? 0.12 : enemy_bb(ctx, e, "combat.attack@ep_damage_ratio", reg ? reg->p[2] : 0.2)));
             break;
         case SH_EK_BOSS_GUN:
             elem_ally(ctx, b, sslot, tslot, SH_ELEM_EROSION, es->atk * 0.4);
@@ -6217,7 +6260,7 @@ static void handle_enemy_dealt(ShEnemyFullCtx *ctx, ShBattle *b, int32_t sslot,
         }
         case SH_EK_JAKILL:
             if (ext->phase >= 2 && (ext->flags & SH_EEXT_FLAG_POWER_READY) && t->alive) {
-                sh_deal_damage(b, sslot, tslot, es->atk, SH_DMG_PHYS, 1.0, 0.0, 0.6, 0.0, 0.0, false);
+                hurt_ally_ex(b, sslot, tslot, es->atk, SH_DMG_PHYS, 0.6, false, true);
             }
             break;
         case SH_EK_XI:
@@ -6227,7 +6270,7 @@ static void handle_enemy_dealt(ShEnemyFullCtx *ctx, ShBattle *b, int32_t sslot,
         case SH_EK_BLKSWB:
             if (ext->phase >= 2 && t->alive) {
                 double pen = (tslot == e->blocked_by) ? 0.4 : 0.0;
-                sh_deal_damage(b, sslot, tslot, es->atk, dtype, 1.0, 0.0, pen, 0.0, 0.0, false);
+                hurt_ally_ex(b, sslot, tslot, es->atk, dtype, pen, false, true);
             }
             break;
         case SH_EK_BOSS_LION:
@@ -6420,9 +6463,45 @@ static void hook_before_attack(ShBattle *b, ShHookCtx *hc, void *user_ctx) {
                 }
             }
             break;
-        case SH_EK_TANK:
-            ext->i[2] = (ext->i[0] >= ext->i[1]) ? 1 : 0; /* skill attack armed */
+        case SH_EK_TANK: {
+            /* Tank only targets low-ground non-flying allies (ground && !isFlying) */
+            const ShUnitBase *eb = sh_unit_base_ro(b, e);
+            double r = (eb && eb->range_radius > 0.0) ? (eb->range_radius + SH_ALLY_COLLIDER_RADIUS) : 0.0;
+            int32_t cands[SH_MAX_ALLIES];
+            int32_t nc = (r > 0.0) ? collect_targets_near(b, e, e->x, e->y, r, true, cands, SH_MAX_ALLIES) : 0;
+            if (e->blocked_by >= 0 && valid_slot(b, e->blocked_by) && b->units[e->blocked_by].alive) {
+                bool dup = false;
+                for (int32_t i = 0; i < nc; i++) if (cands[i] == e->blocked_by) { dup = true; break; }
+                if (!dup && nc < SH_MAX_ALLIES) cands[nc++] = e->blocked_by;
+            }
+            int32_t best = -1;
+            for (int32_t i = 0; i < nc; i++) {
+                const ShUnit *a = &b->units[cands[i]];
+                if (!a->ground || a->motion == SH_MOTION_FLY) continue;
+                if (best < 0) {
+                    best = cands[i];
+                } else {
+                    int32_t ba = (cands[i] == e->blocked_by) ? 0 : 1;
+                    int32_t bb = (best == e->blocked_by) ? 0 : 1;
+                    if (ba < bb || (ba == bb && aggro_cmp_slots(b, cands[i], best) < 0)) {
+                        best = cands[i];
+                    }
+                }
+            }
+            if (best < 0) {
+                e->swing_target_count = 0;
+                hc->cancel = true;
+                e->atk_cd = 0.0;
+                e->atk_stand_until = 0.0;
+                e->move_hold_until = fmax(e->unbalance_until, e->pause_until);
+            } else {
+                e->swing_target_count = 1;
+                e->swing_targets[0] = (int16_t)best;
+                hc->target_slot = best;
+                ext->i[2] = (ext->i[0] >= ext->i[1]) ? 1 : 0; /* skill attack armed */
+            }
             break;
+        }
         case SH_EK_MLASRT:
         case SH_EK_YMGPRC:
         case SH_EK_JAKILL: {
@@ -7766,6 +7845,34 @@ static void tick_enemy_unit(ShEnemyFullCtx *ctx, ShBattle *b, int32_t eslot, ShE
             }
             break;
         }
+        case SH_EK_TANK: {
+            /* Cancel any windup that locked onto a high-ground or flying ally */
+            if (e->swing_active && e->swing_target_count > 0) {
+                int32_t ts = e->swing_targets[0];
+                if (!valid_slot(b, ts) || !b->units[ts].ground || b->units[ts].motion == SH_MOTION_FLY) {
+                    const ShUnitBase *eb = sh_unit_base_ro(b, e);
+                    double r = (eb && eb->range_radius > 0.0) ? (eb->range_radius + SH_ALLY_COLLIDER_RADIUS) : 0.0;
+                    int32_t cands[SH_MAX_ALLIES];
+                    int32_t nc = (r > 0.0) ? collect_targets_near(b, e, e->x, e->y, r, true, cands, SH_MAX_ALLIES) : 0;
+                    int32_t best = -1;
+                    for (int32_t i = 0; i < nc; i++) {
+                        const ShUnit *a = &b->units[cands[i]];
+                        if (!a->ground || a->motion == SH_MOTION_FLY) continue;
+                        if (best < 0 || aggro_cmp_slots(b, cands[i], best) < 0) best = cands[i];
+                    }
+                    if (best >= 0) {
+                        e->swing_targets[0] = (int16_t)best;
+                    } else {
+                        e->swing_active = false;
+                        e->swing_target_count = 0;
+                        e->atk_cd = 0.0;
+                        e->atk_stand_until = 0.0;
+                        e->move_hold_until = fmax(e->unbalance_until, e->pause_until);
+                    }
+                }
+            }
+            break;
+        }
         case SH_EK_DSUBRL:
         case SH_EK_CJHOT: {
             if (e->hidden) break;
@@ -8525,7 +8632,7 @@ static void tick_enemy_unit(ShEnemyFullCtx *ctx, ShBattle *b, int32_t eslot, ShE
             if (on != (ext->i[0] != 0)) {
                 ext->i[0] = on ? 1 : 0;
                 if (on) {
-                    double prob = enemy_bb(ctx, e, "evade.prob", 0.4);
+                    double prob = (b->cfg.has_shared_boss && ctx->ds != NULL) ? 0.2 : enemy_bb(ctx, e, "evade.prob", 0.4);
                     double add_v[SH_ADD_COUNT] = {0};
                     add_v[SH_ADD_DODGE_PHYS] = prob; add_v[SH_ADD_DODGE_ARTS] = prob;
                     add_simple_buff(b, e, sh_key_hash("boss:evade"), INFINITY, true, false, 0,
@@ -8609,8 +8716,12 @@ static void tick_enemy_unit(ShEnemyFullCtx *ctx, ShBattle *b, int32_t eslot, ShE
             if (ext->phase < 2 && unit_hp_ratio(b, e) < 0.5) {
                 ext->phase = 2;
                 ctx->boss_phase_shifts++;
+                double dr = (b->cfg.has_shared_boss && b->player_count >= 2)
+                                ? 0.3
+                                : enemy_bb(ctx, e, "Madness.damage_resistance", 0.6);
+                double take = clamp01(1.0 - dr);
                 double mul_v[SH_MUL_COUNT] = {0};
-                mul_v[SH_MUL_PHYS_TAKEN] = 0.4; mul_v[SH_MUL_ARTS_TAKEN] = 0.4;
+                mul_v[SH_MUL_PHYS_TAKEN] = take; mul_v[SH_MUL_ARTS_TAKEN] = take;
                 add_simple_buff(b, e, sh_key_hash("boss:madness"), INFINITY, true, true, 0,
                                 0, NULL, (1u << SH_MUL_PHYS_TAKEN) | (1u << SH_MUL_ARTS_TAKEN), mul_v, SH_REFRESH_REPLACE, 1);
             }
@@ -8639,8 +8750,7 @@ static void tick_enemy_unit(ShEnemyFullCtx *ctx, ShBattle *b, int32_t eslot, ShE
                                     ShUnit *u = &b->units[as];
                                     if (u->tile_c == cols[k] && area_selectable(b, e, u)) {
                                         /* 冰凌 is a normal attack (isAttack: true) */
-                                        sh_deal_damage(b, eslot, as, es->atk, SH_DMG_PHYS, 1.0,
-                                                       0.0, 0.0, 0.0, 0.0, false);
+                                        hurt_ally_ex(b, eslot, as, es->atk, SH_DMG_PHYS, 0.0, false, false);
                                     }
                                 }
                             }

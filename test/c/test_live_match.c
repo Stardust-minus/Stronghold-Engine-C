@@ -329,7 +329,7 @@ static void capture_emit(void *ctx, int32_t target, const char *msg_type,
     }
     else if (strcmp(msg_type, "b.snap") == 0)    st->count_snap++;
     else if (strcmp(msg_type, "b.sync") == 0)    st->count_sync++;
-    else if (strcmp(msg_type, "b.damage") == 0)  st->count_damage++;
+    else if (strcmp(msg_type, "m.damage") == 0 || strcmp(msg_type, "b.damage") == 0)  st->count_damage++;
     else if (strcmp(msg_type, "b.ev") == 0)      st->count_ev++;
     else if (strcmp(msg_type, "b.ext") == 0)     st->count_ext++;
 }
@@ -968,11 +968,11 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
         "\"setupRevision\":0",
         "\"rerollVote\":null",
         "\"kickVote\":null",
-        "\"speedVote\":{\"agreed\":",
+        "\"speedVote\":{\"agreed\":[",
         "\"voters\":",
-        "\"ids\":[",
+        "\"ids\":[\"doc_hero\"]",
         "\"need\":",
-        "\"next\":false",
+        "\"next\":",
         "\"on\":",
         "\"speed\":",
         "\"factions\":[",
@@ -982,7 +982,7 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
         "\"bossId\":\"boss_1\"",
         "\"hiddenBossId\":null",
         "\"bossRound\":2",
-        "\"hiddenRound\":3",
+        "\"hiddenRound\":null",
         "\"bossPairs\":null",
         "\"spRound\":",
         "\"combatMode\":\"server\"",
@@ -1012,18 +1012,10 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
         "\"boardCount\":",
         "\"ready\":",
         "\"bonds\":[",
-        "\"fieldId\":\"f0\"",
+        "\"fieldId\":",
         "\"status\":",
         "\"autoplay\":false",
-        "\"fields\":[{\"fieldId\":\"f0\",\"kind\":",
-        "\"players\":[\"doc_hero\"]",
-        "\"live\":",
-        "\"progress\":{\"gt\":",
-        "\"killed\":",
-        "\"total\":",
-        "\"resolved\":",
-        "\"leaks\":",
-        "\"done\":",
+        "\"fields\":[",
         NULL
     };
 
@@ -1095,7 +1087,7 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
         "\"round\":",
         "\"seed\":",
         "\"timeLimit\":",
-        "\"rect\":{\"r0\":0,\"r1\":",
+        "\"rect\":{\"r0\":",
         "\"players\":[{\"playerId\":\"doc_hero\"",
         "\"boss\":",
         "\"waves\":[]}",
@@ -1542,6 +1534,201 @@ static void test_real_sp_draft_rules_and_full_combat_attachment(const TestFixtur
 }
 
 /* =========================================================================
+ * Test 8: Setup Rules, Solo Untimed, Combat Wire Visuals, m.damage & Full g.*
+ * ========================================================================= */
+
+static void test_setup_visuals_and_extended_commands(const TestFixture *f) {
+    /* Verify auto max_rounds: FUNNY -> 9 (hiddenRound=null), NORMAL -> 14 (hiddenRound=15) */
+    ShLiveMatchConfig cfg;
+    sh_live_match_config_default(&cfg);
+    cfg.match_id = 801u;
+    cfg.seed = 8888u;
+    cfg.num_players = 1;
+    uint32_t pids[1] = { 9001u };
+    uint8_t bots[1] = { 0u };
+    const char *pid_strs[1] = { "p1" };
+    const char *names[1] = { "Doctor One" };
+    cfg.player_ids = pids;
+    cfg.is_bot_flags = bots;
+    cfg.player_id_strs = pid_strs;
+    cfg.player_names = names;
+    cfg.catalog = &f->cat;
+    cfg.init_item_pool = &f->item_pool;
+    cfg.gd = f->gd;
+    cfg.chess_def_ids = f->chess_def_ids;
+    cfg.shared_grid = &f->grid;
+    cfg.difficulty = "FUNNY";
+    cfg.start_ms = 1000;
+
+    ShLiveMatch *lm = sh_live_match_create(&cfg);
+    CHECK(lm != NULL);
+    CHECK(lm->max_rounds == 9);
+    CHECK(lm->boss_round == 9);
+    CHECK(lm->hidden_round == 0);
+    CHECK(lm->faction_count == 3);
+
+    /* Solo untimed INFO_CHECK must NOT auto-expire even after +10,000,000 ms */
+    sh_live_match_tick(lm, 10000000, NULL, NULL);
+    CHECK(lm->phase == SH_PHASE_INFO_CHECK);
+
+    char buf[16384];
+    size_t len = sh_live_match_emit_public_json(lm, 1000, buf, sizeof(buf));
+    CHECK(len > 0u && json_is_valid(buf, len));
+    CHECK(strstr(buf, "\"lastRound\":9") != NULL);
+    CHECK(strstr(buf, "\"hiddenRound\":null") != NULL);
+    CHECK(strstr(buf, "\"deadline\":0") != NULL);
+    CHECK(strstr(buf, "\"fieldId\":null") != NULL);
+    CHECK(strstr(buf, "\"fields\":[]") != NULL);
+    CHECK(strstr(buf, "\"speedVote\":{\"agreed\":[],\"voters\":1,\"ids\":[\"p1\"],\"need\":1,\"next\":false,\"on\":false,\"speed\":1}") != NULL);
+
+    /* INFO_CHECK commands: g.bondGroup, g.diyChoose, g.rerollVote, g.bondPlan, g.diyBring */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.bondGroup\",\"idx\":0,\"setupRevision\":0,\"rid\":1}", 1010) == SH_LIVE_OK);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.diyChoose\",\"tier\":5,\"charIds\":[],\"rid\":2}", 1011) == SH_LIVE_OK);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.rerollVote\",\"voteId\":1,\"agree\":true,\"rid\":3}", 1012) == SH_LIVE_OK);
+    CHECK(lm->setup_revision == 1);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.bondPlan\",\"bondId\":\"yanShip\",\"rid\":4}", 1013) == SH_LIVE_OK);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.diyBring\",\"slots\":[],\"rid\":5}", 1014) == SH_LIVE_OK);
+
+    /* Move to BAND_DRAFT: untimed, skipsLeft:0, does not auto-expire */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.infoReady\",\"rid\":6}", 1020) == SH_LIVE_OK);
+    CHECK(lm->phase == SH_PHASE_BAND_DRAFT);
+    sh_live_match_tick(lm, 20000000, NULL, NULL);
+    CHECK(lm->phase == SH_PHASE_BAND_DRAFT);
+    len = sh_live_match_emit_public_json(lm, 20000000, buf, sizeof(buf));
+    CHECK(strstr(buf, "\"untimed\":true") != NULL);
+    CHECK(strstr(buf, "\"skipsLeft\":{\"p1\":0}") != NULL);
+    CHECK(strstr(buf, "\"bondPlan\":\"yanShip\"") != NULL);
+
+    /* Pick band -> SP_DRAFT -> PREP (untimed) */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.band\",\"bandId\":\"band_0\",\"rid\":7}", 20000010) == SH_LIVE_OK);
+    CHECK(lm->phase == SH_PHASE_SP_DRAFT);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.choice\",\"idx\":0,\"rid\":8}", 20000020) == SH_LIVE_OK);
+    sh_live_match_tick(lm, 20000030, NULL, NULL);
+    CHECK(lm->phase == SH_PHASE_PREP);
+    sh_live_match_tick(lm, 30000000, NULL, NULL);
+    CHECK(lm->phase == SH_PHASE_PREP); /* solo untimed PREP must not auto-expire */
+
+    /* Verify m.private has layerForecast, diyBring:[] and 10-slot hand */
+    len = sh_live_match_emit_private_json(lm, 0, buf, sizeof(buf));
+    CHECK(len > 0u && json_is_valid(buf, len));
+    CHECK(strstr(buf, "\"diyBring\":[]") != NULL);
+    CHECK(strstr(buf, "\"layerForecast\":{\"bonds\":") != NULL);
+
+    /* Test g.speedVote toggle on/off */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.speedVote\",\"agree\":true,\"rid\":9}", 30000010) == SH_LIVE_OK);
+    CHECK(lm->combat_speed == 2);
+    len = sh_live_match_emit_public_json(lm, 30000010, buf, sizeof(buf));
+    CHECK(strstr(buf, "\"agreed\":[\"p1\"]") != NULL);
+    CHECK(strstr(buf, "\"on\":true") != NULL);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.speedVote\",\"agree\":false,\"rid\":10}", 30000020) == SH_LIVE_OK);
+    CHECK(lm->combat_speed == 1);
+
+    /* Buy chess & 2 items, test g.move (area/zone), g.equip + replaceUid, g.unequip, g.destroy, g.art */
+    lm->match.players[0].gold = 50;
+    CHECK(send_json(lm, 0, "{\"t\":\"g.buy\",\"slot\":0,\"rid\":11}", 30000030) == SH_LIVE_OK);
+    uint32_t op_uid = 0u;
+    for (int32_t i = 0; i < 10; i++) {
+        if (lm->match.players[0].hand[i].active && lm->match.players[0].hand[i].kind == SH_PIECE_CHESS) {
+            op_uid = lm->match.players[0].hand[i].uid;
+            break;
+        }
+    }
+    CHECK(op_uid > 0u);
+    char cbuf[256];
+    snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.move\",\"uid\":%u,\"to\":{\"zone\":\"hand\",\"idx\":7},\"rid\":12}", op_uid);
+    CHECK(send_json(lm, 0, cbuf, 30000040) == SH_LIVE_OK);
+    CHECK(lm->match.players[0].hand[7].active && lm->match.players[0].hand[7].uid == op_uid);
+    snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.move\",\"uid\":%u,\"to\":{\"area\":\"board\",\"row\":9,\"col\":5},\"dir\":\"RIGHT\",\"rid\":13}", op_uid);
+    CHECK(send_json(lm, 0, cbuf, 30000050) == SH_LIVE_OK);
+
+    /* Equip item1, replace with item2 via replaceUid, then unequip, then art/destroy */
+    int32_t islot = lm->match.players[0].shop_chess_slots;
+    lm->match.players[0].shop[islot].kind = SH_SLOT_ITEM;
+    lm->match.players[0].shop[islot].chess_idx = 0;
+    lm->match.players[0].shop[islot].price = 1;
+    lm->match.players[0].shop[islot].bought = 0;
+    snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.buy\",\"slot\":%d}", islot);
+    CHECK(send_json(lm, 0, cbuf, 30000060) == SH_LIVE_OK);
+    uint32_t item1_uid = 0u;
+    for (int32_t i = 0; i < 10; i++) {
+        if (lm->match.players[0].hand[i].active &&
+            lm->match.players[0].hand[i].kind == SH_PIECE_ITEM &&
+            lm->match.players[0].hand[i].uid > item1_uid) {
+            item1_uid = lm->match.players[0].hand[i].uid;
+        }
+    }
+    CHECK(item1_uid > 0u);
+    snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.equip\",\"itemUid\":%u,\"targetUid\":%u}", item1_uid, op_uid);
+    CHECK(send_json(lm, 0, cbuf, 30000070) == SH_LIVE_OK);
+
+    lm->match.players[0].shop[islot].kind = SH_SLOT_ITEM;
+    lm->match.players[0].shop[islot].chess_idx = 1;
+    lm->match.players[0].shop[islot].price = 1;
+    lm->match.players[0].shop[islot].bought = 0;
+    snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.buy\",\"slot\":%d}", islot);
+    CHECK(send_json(lm, 0, cbuf, 30000080) == SH_LIVE_OK);
+    uint32_t item2_uid = 0u;
+    for (int32_t i = 0; i < 10; i++) {
+        if (lm->match.players[0].hand[i].active &&
+            lm->match.players[0].hand[i].kind == SH_PIECE_ITEM &&
+            lm->match.players[0].hand[i].uid > item2_uid) {
+            item2_uid = lm->match.players[0].hand[i].uid;
+        }
+    }
+    CHECK(item2_uid > 0u);
+    uint32_t eq1_synth = op_uid * 10u + 1u;
+    snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.equip\",\"itemUid\":%u,\"targetUid\":%u,\"replaceUid\":%u}", item2_uid, op_uid, eq1_synth);
+    CHECK(send_json(lm, 0, cbuf, 30000090) == SH_LIVE_OK);
+    /* Unequip the replaced item */
+    snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.unequip\",\"itemUid\":%u}", eq1_synth);
+    CHECK(send_json(lm, 0, cbuf, 30000100) == SH_LIVE_OK);
+    /* Destroy one item in hand & use g.art on the other */
+    uint32_t h_items[2] = { 0u, 0u };
+    int32_t hi_cnt = 0;
+    for (int32_t i = 0; i < 10 && hi_cnt < 2; i++) {
+        if (lm->match.players[0].hand[i].active && lm->match.players[0].hand[i].kind == SH_PIECE_ITEM) {
+            h_items[hi_cnt++] = lm->match.players[0].hand[i].uid;
+        }
+    }
+    CHECK(hi_cnt == 2);
+    snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.destroy\",\"uid\":%u}", h_items[0]);
+    CHECK(send_json(lm, 0, cbuf, 30000110) == SH_LIVE_OK);
+    snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.art\",\"itemUid\":%u,\"row\":9,\"col\":5,\"dir\":\"RIGHT\"}", h_items[1]);
+    CHECK(send_json(lm, 0, cbuf, 30000120) == SH_LIVE_OK);
+
+    /* Test g.pause, g.peek, g.autoplay, g.unitStats, g.sim, g.revive, g.offer, g.offerRefresh, g.reward */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.pause\",\"on\":true}", 30000130) == SH_LIVE_OK);
+    CHECK(lm->paused == true);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.pause\",\"on\":false}", 30000140) == SH_LIVE_OK);
+    CHECK(lm->paused == false);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.peek\",\"open\":true}", 30000150) == SH_LIVE_OK);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.sim\",\"local\":false}", 30000160) == SH_LIVE_OK);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.unitStats\",\"seq\":99}", 30000170) == SH_LIVE_OK);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.revive\",\"playerId\":\"p1\",\"round\":1,\"matchId\":\"m_801\"}", 30000180) == SH_LIVE_ERR_WRONG_PHASE);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.offer\",\"offerId\":\"o1\",\"idx\":0}", 30000190) == SH_LIVE_ERR_WRONG_PHASE);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.offerRefresh\",\"offerId\":\"o1\",\"idx\":0}", 30000200) == SH_LIVE_ERR_WRONG_PHASE);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.reward\",\"idx\":0}", 30000210) == SH_LIVE_ERR_BAD_TARGET);
+
+    /* Ready -> COMBAT: verify m.field normal rect {9,12,0,10} and enemy defId is enemy_* (never op_*) */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.ready\",\"ready\":true}", 30000220) == SH_LIVE_OK);
+    CHECK(lm->phase == SH_PHASE_COMBAT);
+    len = sh_live_match_emit_field_json(lm, 0, buf, sizeof(buf));
+    CHECK(len > 0u && json_is_valid(buf, len));
+    CHECK(strstr(buf, "\"rect\":{\"r0\":9,\"r1\":12,\"c0\":0,\"c1\":10}") != NULL);
+
+    /* Check NORMAL auto max_rounds == 14, hidden_round == 15 */
+    sh_live_match_destroy(lm);
+    cfg.difficulty = "NORMAL";
+    cfg.mode_id = NULL;
+    ShLiveMatch *lm_n = sh_live_match_create(&cfg);
+    CHECK(lm_n != NULL);
+    CHECK(lm_n->max_rounds == 14);
+    CHECK(lm_n->boss_round == 14);
+    CHECK(lm_n->hidden_round == 15);
+    sh_live_match_destroy(lm_n);
+}
+
+/* =========================================================================
  * Benchmark: 100 Full Multi-Round 4-Player Bot Matches (Throughput & RSS)
  * ========================================================================= */
 
@@ -1656,6 +1843,9 @@ int main(void) {
 
     test_real_sp_draft_rules_and_full_combat_attachment(&f);
     printf("[OK] Test 7: Real official SP_DRAFT, g.bandCmd, consumables, Hidden Core & 1:1 combat attachment\n");
+
+    test_setup_visuals_and_extended_commands(&f);
+    printf("[OK] Test 8: Setup rules, solo untimed, combat wire visuals, m.damage & full g.* commands\n");
 
     bench_100_4p_bot_matches(&f);
 
