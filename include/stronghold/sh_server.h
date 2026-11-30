@@ -105,6 +105,7 @@ typedef struct ShServerConfig {
     const char            *redis_url;          /* Redis/Valkey URL (--redis-url / REDIS_URL) */
     const char            *disk_persist_dir;   /* Atomic local disk persist dir (--disk-persist / ARK_PERSIST_DIR) */
     const char            *node_id;            /* Node identifier (--node-id, default "node-1") */
+    const char            *build_tag;          /* Client build tag returned by /client-build & /healthz (--build-tag / SP_CLIENT_BUILD) */
     bool                   allow_healthz_on_all_roles; /* Default false: ingress/game-node return 404 on /healthz */
 } ShServerConfig;
 

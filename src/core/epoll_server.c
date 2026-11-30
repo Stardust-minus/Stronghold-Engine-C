@@ -4637,8 +4637,9 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         return;
     }
 
-    /* ---- 1. WebSocket upgrade: /ws, /_cluster/game, or /_cluster/link ---- */
-    bool is_ws_path = (clean_len == 3u && memcmp(clean_path, "/ws", 3u) == 0);
+    /* ---- 1. WebSocket upgrade: /ws (or /_release/.../ws), /_cluster/game, or /_cluster/link ---- */
+    bool is_ws_path = (clean_len == 3u && memcmp(clean_path, "/ws", 3u) == 0) ||
+                      (clean_len > 3u && memcmp(clean_path + clean_len - 3u, "/ws", 3u) == 0);
     bool is_cluster_game = (clean_len == 14u && memcmp(clean_path, "/_cluster/game", 14u) == 0);
     bool is_cluster_path = (clean_len == 14u && memcmp(clean_path, "/_cluster/link", 14u) == 0);
 
@@ -5066,19 +5067,29 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         int64_t up_sec = st.uptime_ms / 1000;
         bool maint = srv->has_online_limit && srv->online_limit.values.maintenance;
         int32_t max_online = srv->has_online_limit ? srv->online_limit.values.limit : 0;
-        char body[1024];
+        const char *btag = (srv->cfg.build_tag && srv->cfg.build_tag[0]) ? srv->cfg.build_tag : "stronghold-c1";
+        char body[1536];
         int n = snprintf(
             body, sizeof(body),
             "{\"ok\":true,\"version\":1,\"app\":\"0.4.0\",\"role\":\"%s\",\"nodeId\":\"%s\","
-            "\"uptimeSec\":%lld,\"uptimeMs\":%lld,\"build\":\"stronghold-c1\","
-            "\"online\":%u,\"rooms\":%u,\"activeConns\":%u,\"active_matches\":%u,"
+            "\"uptimeSec\":%lld,\"uptimeMs\":%lld,\"build\":\"%s\","
+            "\"engine\":\"stronghold-engine-c\","
+            "\"sockets\":%u,\"sessions\":%u,\"online\":%u,\"queued\":%u,"
+            "\"rooms\":%u,\"matches\":%u,\"humans\":%u,\"bots\":0,\"spectators\":0,"
+            "\"maxRooms\":0,\"activeConns\":%u,\"active_matches\":%u,"
             "\"maintenance\":%s,\"maxOnline\":%d,"
+            "\"combat\":{\"backend\":\"c23\",\"workers\":%u},"
+            "\"trial\":{\"backend\":\"c23\",\"workers\":%u},"
             "\"data_loaded\":%s,\"dataLoaded\":%s,\"persistBackend\":\"%s\","
             "\"stages\":%u,\"chess\":%u}",
             srv_role_str(srv->cfg.role), srv->node_id,
-            (long long)up_sec, (long long)st.uptime_ms,
-            st.online, st.rooms, st.active_conns, st.active_matches,
+            (long long)up_sec, (long long)st.uptime_ms, btag,
+            st.ws_conns, st.online, st.online, st.queue_entries,
+            st.rooms, st.active_matches, st.active_matches,
+            st.active_conns, st.active_matches,
             maint ? "true" : "false", (int)max_online,
+            srv->cfg.worker_threads ? srv->cfg.worker_threads : 1u,
+            srv->cfg.worker_threads ? srv->cfg.worker_threads : 1u,
             st.data_loaded ? "true" : "false", st.data_loaded ? "true" : "false",
             srv_persist_backend_str(srv),
             st.stages, st.chess);
@@ -5129,10 +5140,12 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
 
     /* ---- 3. GET/HEAD /client-build ---- */
     if (clean_len == 13u && memcmp(clean_path, "/client-build", 13u) == 0) {
-        static const char body[] = "{\"build\":\"stronghold-c1\"}";
+        const char *btag = (srv->cfg.build_tag && srv->cfg.build_tag[0]) ? srv->cfg.build_tag : "stronghold-c1";
+        char body[160];
+        int bn = snprintf(body, sizeof(body), "{\"build\":\"%s\"}", btag);
         send_http_response_ex(srv, idx, 200, "OK", "application/json",
                               "Cache-Control: no-store\r\n",
-                              is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
+                              is_head ? NULL : body, (size_t)(bn > 0 ? bn : 0), false, conn_close_hdr);
         return;
     }
 

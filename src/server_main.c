@@ -64,6 +64,7 @@ static void print_usage(const char *prog) {
             "  --ws-compression <on|off>   Enable RFC 7692 permessage-deflate (default: on)\n"
             "  --role <role>               standalone | ingress | coordinator | game-node (default: standalone)\n"
             "  --node-id <id>              Cluster node identifier (default: node-1; env: ARK_NODE_ID)\n"
+            "  --build-tag <tag>           Client build tag for /client-build & /healthz (env: SP_CLIENT_BUILD)\n"
             "  --cluster-secret <str>      Cluster HMAC secret (env: ARK_CLUSTER_SECRET)\n"
             "  --identity-key <str>        Identity signing key/keyring (env: ARK_IDENTITY_SECRET)\n"
             "  --result-key <str>          Match receipt signing key/keyring (env: ARK_RESULT_SECRET)\n"
@@ -124,6 +125,8 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(arg, "--node-id") == 0 && i + 1 < argc) {
             cfg.node_id = argv[++i];
+        } else if (strcmp(arg, "--build-tag") == 0 && i + 1 < argc) {
+            cfg.build_tag = argv[++i];
         } else if (strcmp(arg, "--cluster-secret") == 0 && i + 1 < argc) {
             cfg.cluster_secret = argv[++i];
         } else if (strcmp(arg, "--identity-key") == 0 && i + 1 < argc) {
@@ -190,6 +193,10 @@ int main(int argc, char **argv) {
     if (!cfg.node_id) {
         const char *env = getenv("ARK_NODE_ID");
         if (env && env[0]) cfg.node_id = env;
+    }
+    if (!cfg.build_tag) {
+        const char *env = getenv("SP_CLIENT_BUILD");
+        if (env && env[0]) cfg.build_tag = env;
     }
 
     signal(SIGPIPE, SIG_IGN);
