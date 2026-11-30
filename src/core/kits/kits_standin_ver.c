@@ -79,9 +79,17 @@ typedef struct SvLureSource {
     double arts_cut;
 } SvLureSource;
 
+typedef struct SvLureRoll {
+    const ShBattle *battle;
+    int32_t unit_id;
+    int32_t stat_attacks;
+    bool miss;
+} SvLureRoll;
+
 static SvUnitAux g_sv_aux[SV_AUX_CAP];
 static SvHboundZone g_sv_hbound_zones[SV_ZONE_CAP];
 static SvLureSource g_sv_lures[SV_LURE_CAP];
+static SvLureRoll g_sv_lure_rolls[SH_MAX_UNITS];
 
 static inline const ShTile *sv_tile(const ShGrid *g, int32_t r, int32_t c) {
     if (!g || !sh_grid_in_bounds(r, c)) return NULL;
@@ -301,6 +309,10 @@ static inline bool sv_is_caster(const ShBattle *b, const ShUnit *a) {
     if (!b || !a || a->kind != SH_KIND_OP) return false;
     const ShOpKitState *st = sh_kit_state_unit(a);
     if (st) {
+        if (strcmp(st->char_id, "char_612_accast") == 0 || strcmp(st->char_id, "char_604_ccast") == 0) return true;
+        if (strcmp(st->char_id, "char_614_acsupo") == 0 || strcmp(st->char_id, "char_606_csuppo") == 0) return false;
+        if (st->subprof == SH_SUBPROF_BARD ||
+            st->subprof == SH_SUBPROF_MEDIC || st->subprof == SH_SUBPROF_CHAIN_MEDIC) return false;
         if (st->subprof == SH_SUBPROF_CHAIN || st->subprof == SH_SUBPROF_DRONE ||
             st->subprof == SH_SUBPROF_MYSTIC) return true;
     }
@@ -396,7 +408,17 @@ static void sv_on_deploy_activate_cb(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (!b || !hc || hc->unit_slot != slot || !sv_valid_slot(b, slot)) return;
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     ShSkillRuntime *sk = sh_kit_skill_rt(rt, slot);
-    if (sk) sv_activate_deploy_skill(sk, b, &b->units[slot]);
+    if (!sk) return;
+    if (hc->initial && sk->active) return;
+    sv_activate_deploy_skill(sk, b, &b->units[slot]);
+}
+
+static void sv_set_trig_range(ShSkillRuntime *sk, const int32_t *rel_rc, int32_t count) {
+    if (!sk || !rel_rc || count <= 0) return;
+    if (count > SH_MAX_RANGE_CELLS) count = SH_MAX_RANGE_CELLS;
+    sk->has_range_override = true;
+    sk->range_override_count = (int16_t)count;
+    for (int32_t i = 0; i < count * 2; i++) sk->range_override_rc[i] = (int8_t)rel_rc[i];
 }
 
 static bool sv_is_abnormal(ShStatusId s) {
@@ -428,17 +450,16 @@ static const int32_t SV_GRID_3X3[18] = {
      1, -1,  1, 0,  1, 1
 };
 
-static const int32_t SV_GRID_TOUCH_S2[24] = {
-    -1, 0, -1, 1, -1, 2, -1, 3,
-     0, 0,  0, 1,  0, 2,  0, 3,
-     1, 0,  1, 1,  1, 2,  1, 3
+static const int32_t SV_GRID_TOUCH_S2[30] = {
+    -1, 0, -1, 1, -1, 2, -1, 3, -1, 4,
+     0, 0,  0, 1,  0, 2,  0, 3,  0, 4,
+     1, 0,  1, 1,  1, 2,  1, 3,  1, 4
 };
 
-static const int32_t SV_GRID_TOUCH_S3[30] = {
-    -2, 0, -2, 1, -2, 2,
-    -1, 0, -1, 1, -1, 2, -1, 3,
-     0, 0,  0, 1,  0, 2,  0, 3,
-     1, 0,  1, 1,  1, 2,  1, 3
+static const int32_t SV_GRID_TOUCH_S3[36] = {
+    -1, 0, -1, 1, -1, 2, -1, 3, -1, 4, -1, 5,
+     0, 0,  0, 1,  0, 2,  0, 3,  0, 4,  0, 5,
+     1, 0,  1, 1,  1, 2,  1, 3,  1, 4,  1, 5
 };
 
 static const int32_t SV_GRID_CASTER_WIDE[26] = {
@@ -447,18 +468,26 @@ static const int32_t SV_GRID_CASTER_WIDE[26] = {
      1, 0,  1, 1,  1, 2,  1, 3
 };
 
-static const int32_t SV_GRID_ACPION_S3[24] = {
+static const int32_t SV_GRID_ACCAST_SPCX[20] = {
+    -1, 0, -1, 1, -1, 2,
+     0, 0,  0, 1,  0, 2,  0, 3,
+     1, 0,  1, 1,  1, 2
+};
+
+static const int32_t SV_GRID_ACPION_S3[26] = {
     -2, 0,
     -1, -1, -1, 0, -1, 1,
      0, -2,  0, -1, 0, 0, 0, 1, 0, 2,
-     1, -1,  1, 0,  1, 1
+     1, -1,  1, 0,  1, 1,
+     2, 0
 };
 
-static const int32_t SV_GRID_ACSUPO_S3[34] = {
-    -2, 0, -2, 1, -2, 2,
-    -1, -1, -1, 0, -1, 1, -1, 2, -1, 3,
+static const int32_t SV_GRID_ACSUPO_S3[38] = {
+    -2, -1, -2, 0, -2, 1,
+    -1, -1, -1, 0, -1, 1, -1, 2,
      0, -1,  0, 0,  0, 1,  0, 2,  0, 3,
-     1, -1,  1, 0,  1, 1,  1, 2
+     1, -1,  1, 0,  1, 1,  1, 2,
+     2, -1,  2, 0,  2, 1
 };
 
 /* =========================================================================
@@ -524,16 +553,21 @@ static void acguad_s3_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
     }
 }
 
-static void acguad_s3_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *io_no_ammo, void *ud) {
-    (void)sk; (void)io_no_ammo; (void)ud;
+static void acguad_before_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || (hc->source_slot != slot && hc->unit_slot != slot) || !sv_valid_slot(b, slot)) return;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!sh_kit_skill_active(rt, slot)) return;
+    ShUnit *u = &b->units[slot];
     ShOpKitState *st = sh_kit_state_unit(u);
-    if (!st) return;
+    if (!st || st->i[0] != 3) return;
     double layer = sh_kit_bb(u, "atk_each_stack", 0.2);
     int32_t cap = (int32_t)floor(sh_kit_bb(u, "max_atk_stack_cnt", 8.0));
     if (cap < 1) cap = 1;
     if (!(layer > 0.0)) return;
-    int32_t tgt = -1;
-    if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, &tgt) <= 0) return;
+    int32_t tgt = (sv_valid_slot(b, hc->target_slot) && b->units[hc->target_slot].side == SH_SIDE_ENEMY &&
+                   b->units[hc->target_slot].alive) ? hc->target_slot : -1;
+    if (tgt < 0 && sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, &tgt) <= 0) return;
     int32_t tid = b->units[tgt].id;
     if (st->i[1] != tid) {
         st->i[1] = tid;
@@ -612,10 +646,10 @@ static bool kit_char_609_acguad(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     } else {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.9);
-        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             sv_sp_cost(u, 40.0), sv_init_sp(u, 25.0), sv_dur(u, 25.0), &sb,
             acguad_s3_start, acguad_s3_end, NULL, NULL);
-        if (sk) sk->on_attack = acguad_s3_atk;
+        sv_hook(ctx, SH_HOOK_BEFORE_ATTACK, acguad_before_attack, (void *)(intptr_t)u->slot, -100, false);
     }
     return true;
 }
@@ -661,15 +695,35 @@ static void sharp2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     sh_kit_hold_buff(b, slot, slot, "sharp2:t2", want, &bs);
 }
 
+static void sharp2_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !sv_valid_slot(b, hc->target_slot)) return;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (sh_kit_skill_active(rt, slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShUnit *e = &b->units[hc->target_slot];
+    if (e->side != SH_SIDE_ENEMY || e->blocked_by == slot) return;
+    int32_t l = 0, f = 0;
+    sh_to_local(sh_js_round_i32(e->y) - u->tile_r, sh_js_round_i32(e->x) - u->tile_c, (ShDir)u->dir, &l, &f);
+    if (l == 0 && (f == 0 || f == 1)) return;
+    double rscale = sh_kit_trait_bb(u, "atk_scale", 0.8);
+    if (rscale > 0.0 && rscale < 1.0) hc->mul *= rscale;
+}
+
 static void sharp2_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || hc->source_slot != slot || !sv_valid_slot(b, hc->target_slot)) return;
     ShUnit *u = &b->units[slot];
     ShUnit *e = &b->units[hc->target_slot];
-    if (!sh_kit_unit_up(u) || e->side != SH_SIDE_ENEMY || !e->alive) return;
-    double magic = sh_kit_module_bb(u, "magic_atk_scale", 0.0);
-    if (magic > 0.0 && hc->amount > 0.0) {
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (!st || st->i[1]) return;
+    if (!sh_kit_unit_up(u) || e->side != SH_SIDE_ENEMY || !e->alive || !(e->hp > 0.0)) return;
+    double magic = sh_kit_talent_bb(u, 2, "magic_atk_scale",
+                                    sh_kit_module_bb(u, "magic_atk_scale", 0.0));
+    if (magic > 0.0) {
+        st->i[1] = 1;
         sh_deal_hp_lose(b, slot, hc->target_slot, sh_unit_stats_fast(b, u)->atk * magic);
+        st->i[1] = 0;
     }
 }
 
@@ -680,8 +734,9 @@ static bool kit_char_617_sharp2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     t1.persist = true;
     if (t1.atk_pct != 0.0 || t1.dodge_arts != 0.0) sh_kit_add_buff(b, u->slot, u->slot, "sharp2:t1", &t1);
 
+    sv_hook(ctx, SH_HOOK_HIT, sharp2_on_hit, (void *)(intptr_t)u->slot, 0, false);
     sv_hook(ctx, SH_HOOK_TICK, sharp2_on_tick, (void *)(intptr_t)u->slot, 0, false);
-    if (sh_kit_module_bb(u, "magic_atk_scale", 0.0) > 0.0) {
+    if (sh_kit_talent_bb(u, 2, "magic_atk_scale", sh_kit_module_bb(u, "magic_atk_scale", 0.0)) > 0.0) {
         sv_hook(ctx, SH_HOOK_DAMAGED, sharp2_on_damaged, (void *)(intptr_t)u->slot, 0, false);
     }
 
@@ -787,7 +842,7 @@ static bool kit_char_615_acspec(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ctx->st->i[3] = u->stat_attacks;
 
     ShKitBuffSpec t1 = {0};
-    t1.atk_pct = sh_kit_talent_bb(u, 0, "atk", 0.08);
+    t1.atk_pct = sh_kit_talent_bb(u, 0, "atk", 0.0);
     t1.persist = true;
     if (t1.atk_pct != 0.0) sh_kit_add_buff(b, u->slot, u->slot, "acspec:t1", &t1);
 
@@ -832,7 +887,7 @@ static bool acmedc_s2_medic_filter(const ShBattle *b, const ShUnit *src, const S
 static void acmedc_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
     (void)sk; (void)ud;
     sv_save_profile(b, u);
-    sv_apply_range(b, u, SV_GRID_TOUCH_S2, 12);
+    sv_apply_range(b, u, SV_GRID_TOUCH_S2, 15);
     ShAttackProfile *p = sv_profile_mut(b, u);
     if (p) {
         p->is_heal = true;
@@ -851,7 +906,7 @@ static void acmedc_s2_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
 static void acmedc_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
     (void)sk; (void)ud;
     sv_save_profile(b, u);
-    sv_apply_range(b, u, SV_GRID_TOUCH_S3, 15);
+    sv_apply_range(b, u, SV_GRID_TOUCH_S3, 18);
     ShAttackProfile *p = sv_profile_mut(b, u);
     if (p) {
         p->is_heal = true;
@@ -985,15 +1040,17 @@ static bool kit_char_613_acmedc(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ac.filter_fn = acmedc_s2_medic_filter;
         if (ac.spec.atk_pct > 0.0) sh_kit_register_aura(ctx->rt, u->slot, &ac);
 
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
             sv_sp_cost(u, 40.0), sv_init_sp(u, 20.0), sv_dur(u, 30.0), NULL,
             acmedc_s2_start, acmedc_s2_end, NULL, NULL);
+        sv_set_trig_range(sk, SV_GRID_TOUCH_S2, 15);
     } else {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "atk", 0.50);
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
             sv_sp_cost(u, 45.0), sv_init_sp(u, 25.0), sv_dur(u, 40.0), &sb,
             acmedc_s3_start, acmedc_s3_end, NULL, NULL);
+        sv_set_trig_range(sk, SV_GRID_TOUCH_S3, 18);
         if (sk) sk->on_attack = acmedc_on_attack;
     }
     return true;
@@ -1178,15 +1235,19 @@ static void acpion_s3_slash_cb(ShBattle *b, uint32_t sched_id, int32_t fire_coun
     if (!b || !sv_valid_slot(b, slot)) return;
     ShUnit *u = &b->units[slot];
     if (!sh_kit_unit_up(u)) return;
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (st && st->i[3] != 0 && u->deploy_seq != st->i[3]) return;
     ShKitDmgOpts o;
     sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, sh_kit_bb(u, "atk_scale", 1.0));
     o.def_ignore_pct = sh_kit_bb(u, "def_penetrate", 0.50);
     o.is_skill = true;
-    sh_kit_deal_in_range(b, slot, SV_GRID_ACPION_S3, 12, &o, true, false, 0, NULL);
+    sh_kit_deal_in_range(b, slot, SV_GRID_ACPION_S3, 13, &o, true, false, 0, NULL);
 }
 
 static void acpion_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
     (void)sk; (void)ud;
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (st) st->i[3] = u->deploy_seq;
     sh_kit_add_dp(b, u->slot, sh_kit_bb(u, "cost", 12.0));
     int32_t times = (int32_t)floor(sh_kit_bb(u, "times", 8.0));
     if (times < 1) times = 1;
@@ -1299,8 +1360,9 @@ static bool kit_char_608_acpion(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
             sv_sp_cost(u, 28.0), sv_init_sp(u, 14.0), sv_dur(u, 10.0), &sb,
             acpion_s2_start, acpion_s2_end, acpion_s2_tick, NULL);
     } else {
-        sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_SKILL_RANGE, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
             sv_sp_cost(u, 32.0), sv_init_sp(u, 18.0), false, acpion_s3_start, NULL, NULL);
+        sv_set_trig_range(sk, SV_GRID_ACPION_S3, 13);
     }
     return true;
 }
@@ -1347,22 +1409,27 @@ static void acnipe_s3_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
 
 static void acnipe_s3_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *io_no_ammo, void *ud) {
     (void)sk; (void)io_no_ammo; (void)ud;
-    double ratio = sh_kit_bb(u, "attack@hp_ratio", 0.90);
+    SvUnitAux *aux = sv_aux_get(b, u, false);
+    if (!aux || aux->id_count <= 0) return;
     double ex_sc = sh_kit_bb(u, "attack@atk_scale_extra", 1.0);
-    int32_t mt = (int32_t)floor(sh_kit_bb(u, "attack@max_target", 3.0));
-    if (mt < 1) mt = 1;
-    if (mt > 8) mt = 8;
-    int32_t foes[8];
-    int32_t fn = sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_FLYING_FIRST, mt, true, false, foes);
-    for (int32_t i = 0; i < fn; i++) {
-        ShUnit *e = &b->units[foes[i]];
-        if (e->alive && sv_hp_ratio(b, e) >= ratio - 1e-9) {
+    int32_t saved[8];
+    int32_t sn = aux->id_count < 8 ? aux->id_count : 8;
+    for (int32_t i = 0; i < sn; i++) saved[i] = aux->ids[i];
+    aux->id_count = 0;
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (st) st->i[1] = 1; /* guard: T1 does not roll on S3 extra hit */
+    for (int32_t i = 0; i < sn; i++) {
+        int32_t es = saved[i];
+        if (!sv_valid_slot(b, es)) continue;
+        ShUnit *e = &b->units[es];
+        if (e->alive) {
             ShKitDmgOpts o;
             sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, ex_sc);
             o.is_skill = true;
-            sh_kit_deal_damage(b, u->slot, foes[i], &o);
+            sh_kit_deal_damage(b, u->slot, es, &o);
         }
     }
+    if (st) st->i[1] = 0;
 }
 
 static void acnipe_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
@@ -1370,10 +1437,35 @@ static void acnipe_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (!b || !hc || hc->source_slot != slot || !sv_valid_slot(b, hc->target_slot)) return;
     if (b->units[hc->target_slot].side != SH_SIDE_ENEMY || hc->dmg_type == SH_DMG_ELEMENTAL) return;
     ShUnit *u = &b->units[slot];
-    double sc = sh_kit_talent_bb(u, 0, "atk_scale", 1.80);
-    double base_p = sh_kit_talent_bb(u, 0, "prob", 0.25);
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     ShOpKitState *st = sh_kit_state(rt, slot);
+    if (st && st->i[1]) return; /* S3 extra hit: neither T1 nor re-trigger */
+
+    /* S3: check target HP ratio BEFORE the first hit of each attack */
+    if (st && st->i[0] == 3 && sh_kit_skill_active(rt, slot)) {
+        SvUnitAux *aux = sv_aux_get(b, u, true);
+        if (aux) {
+            if (aux->ai[0] != u->stat_attacks) {
+                aux->ai[0] = u->stat_attacks;
+                aux->id_count = 0;
+                aux->queue_count = 0;
+            }
+            bool seen = false;
+            for (int32_t i = 0; i < aux->queue_count; i++) {
+                if (aux->queue[i].target_id == hc->target_slot) { seen = true; break; }
+            }
+            if (!seen && aux->queue_count < SV_QUEUE_CAP) {
+                aux->queue[aux->queue_count++].target_id = hc->target_slot;
+                double ratio = sh_kit_bb(u, "attack@hp_ratio", 0.90);
+                if (sv_hp_ratio(b, &b->units[hc->target_slot]) >= ratio - 1e-9 && aux->id_count < 8) {
+                    aux->ids[aux->id_count++] = hc->target_slot;
+                }
+            }
+        }
+    }
+
+    double sc = sh_kit_talent_bb(u, 0, "atk_scale", 1.80);
+    double base_p = sh_kit_talent_bb(u, 0, "prob", 0.25);
     double p = (st && st->i[0] == 3 && sh_kit_skill_active(rt, slot)) ? sh_kit_bb(u, "talent@prob", 0.50) : base_p;
     if (sc > 1.0 && p > 0.0 && sh_rng_chance(&b->rng, p)) {
         hc->amount *= sc;
@@ -1485,6 +1577,16 @@ static bool kit_char_612_accast(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         p->splash_radius = sh_kit_trait_bb(u, "attack@projectile_range", 1.1);
     }
 
+    /* Module SPC-X: expanded 10-tile range (3x3 + [0,3]) on elite / module 002 */
+    if (ctx->golden || (ctx->module_id && strstr(ctx->module_id, "002") != NULL)) {
+        if (u->ally_idx >= 0 && b->ally_ranges) {
+            ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+            ar->rel_range_count = 10;
+            for (int32_t i = 0; i < 20; i++) ar->rel_range_rc[i] = (int8_t)SV_GRID_ACCAST_SPCX[i];
+            sh_unit_refresh_range(b, u);
+        }
+    }
+
     /* T1: flat RES ignore */
     ShKitBuffSpec t1 = {0};
     t1.res_ignore_flat = sh_kit_talent_bb(u, 0, "magic_resist_penetrate_fixed", 12.0);
@@ -1568,24 +1670,35 @@ static void acsupo_lure_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (!b || !hc || !sv_valid_slot(b, hc->source_slot)) return;
     ShUnit *e = &b->units[hc->source_slot];
     if (e->side != SH_SIDE_ENEMY || (hc->dmg_type != SH_DMG_PHYS && hc->dmg_type != SH_DMG_ARTS)) return;
-    double best_cut = 0.0;
-    for (int32_t i = 0; i < SV_LURE_CAP; i++) {
-        SvLureSource *ls = &g_sv_lures[i];
-        if (!ls->active || ls->battle != b) continue;
-        if (!sv_valid_slot(b, ls->unit_slot) || b->units[ls->unit_slot].id != ls->unit_id) continue;
-        ShUnit *u = &b->units[ls->unit_slot];
-        if (!sh_kit_unit_up(u) || u->ally_idx < 0 || !b->ally_ranges) continue;
-        double v = fabs(hc->dmg_type == SH_DMG_ARTS ? ls->arts_cut : ls->phys_cut);
-        if (v <= best_cut) continue;
-        int32_t r = sh_js_round_i32(e->y), c = sh_js_round_i32(e->x);
-        if (sh_grid_in_bounds(r, c)) {
-            int32_t k = r * SH_COLS + c;
-            if (b->ally_ranges[u->ally_idx].range_key_bits[k >> 6] & (UINT64_C(1) << (k & 63))) {
-                best_cut = v;
+    SvLureRoll *lr = &g_sv_lure_rolls[hc->source_slot];
+    bool miss = false;
+    if (lr->battle == b && lr->unit_id == e->id && lr->stat_attacks == e->stat_attacks) {
+        miss = lr->miss;
+    } else {
+        double best_cut = 0.0;
+        for (int32_t i = 0; i < SV_LURE_CAP; i++) {
+            SvLureSource *ls = &g_sv_lures[i];
+            if (!ls->active || ls->battle != b) continue;
+            if (!sv_valid_slot(b, ls->unit_slot) || b->units[ls->unit_slot].id != ls->unit_id) continue;
+            ShUnit *u = &b->units[ls->unit_slot];
+            if (!sh_kit_unit_up(u) || u->ally_idx < 0 || !b->ally_ranges) continue;
+            double v = fabs(hc->dmg_type == SH_DMG_ARTS ? ls->arts_cut : ls->phys_cut);
+            if (v <= best_cut) continue;
+            int32_t r = sh_js_round_i32(e->y), c = sh_js_round_i32(e->x);
+            if (sh_grid_in_bounds(r, c)) {
+                int32_t k = r * SH_COLS + c;
+                if (b->ally_ranges[u->ally_idx].range_key_bits[k >> 6] & (UINT64_C(1) << (k & 63))) {
+                    best_cut = v;
+                }
             }
         }
+        miss = (best_cut > 0.0 && sh_rng_chance(&b->rng, best_cut > 1.0 ? 1.0 : best_cut));
+        lr->battle = b;
+        lr->unit_id = e->id;
+        lr->stat_attacks = e->stat_attacks;
+        lr->miss = miss;
     }
-    if (best_cut > 0.0 && sh_rng_chance(&b->rng, best_cut > 1.0 ? 1.0 : best_cut)) {
+    if (miss) {
         hc->cancel = true;
         hc->stop_propagation = true;
     }
@@ -1633,7 +1746,7 @@ static void acsupo_s2_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *io_n
 
 static void acsupo_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
     (void)sk; (void)ud;
-    sv_apply_range(b, u, SV_GRID_ACSUPO_S3, 17);
+    sv_apply_range(b, u, SV_GRID_ACSUPO_S3, 19);
     acsupo_s3_pulse(b, u);
 }
 
@@ -1658,7 +1771,8 @@ static void acsupo_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !sv_valid_slot(b, slot)) return;
     ShUnit *u = &b->units[slot];
-    double sp_per = sh_kit_module_bb(u, "sp_recovery_per_sec", 0.0);
+    double sp_per = sh_kit_talent_bb(u, 2, "sp_recovery_per_sec",
+                                     sh_kit_module_bb(u, "sp_recovery_per_sec", 0.0));
     if (sp_per > 0.0) {
         int32_t foes[4];
         bool has_e = sh_kit_unit_up(u) &&
@@ -1741,9 +1855,10 @@ static bool kit_char_614_acsupo(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShKitBuffSpec sb = {0};
         sb.atk_pct = sh_kit_bb(u, "acsupo_s_3.atk", 0.60);
         sb.aspd = self_aspd * (scale - 1.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             sv_sp_cost(u, 45.0), sv_init_sp(u, 25.0), sv_dur(u, 35.0), &sb,
             acsupo_s3_start, acsupo_s3_end, acsupo_s3_tick, NULL);
+        sv_set_trig_range(sk, SV_GRID_ACSUPO_S3, 19);
     }
     return true;
 }
@@ -6877,7 +6992,8 @@ static void hbound_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (!b || !sv_valid_slot(b, slot)) return;
     ShUnit *u = &b->units[slot];
     ShOpKitState *st = sh_kit_state_unit(u);
-    double sp_per = sh_kit_module_bb(u, "sp_recovery_per_sec", 0.0);
+    double sp_per = sh_kit_talent_bb(u, 2, "sp_recovery_per_sec",
+                                     sh_kit_module_bb(u, "sp_recovery_per_sec", 0.0));
     if (st && sp_per > 0.0) {
         ShKitBuffSpec sb = {0};
         sb.sp_recovery_flat = sp_per;
@@ -7065,11 +7181,73 @@ static bool kit_char_618_acrbot(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     return true;
 }
 
+/* -------------------------------------------------------------------------
+ * Generic Reserve Stand-Ins (char_600_cpione .. char_607_cspec)
+ * Covers skcom_charge_cost, skcom_atk_up, skcom_def_up, skcom_magic_rage,
+ * skcom_heal_up, skcom_born_up + unconditional stat talent 0.
+ * ------------------------------------------------------------------------- */
+static void reserve_dp_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
+    (void)sk; (void)ud;
+    double cost = sh_kit_bb(u, "cost", 12.0);
+    if (cost > 0.0) sh_kit_add_dp(b, u->slot, cost);
+}
+
+static bool kit_char_60x_generic(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
+    ShKitBuffSpec t0 = {0};
+    t0.atk_pct = sh_kit_talent_bb(u, 0, "atk", 0.0);
+    t0.def_pct = sh_kit_talent_bb(u, 0, "def", 0.0);
+    t0.hp_pct  = sh_kit_talent_bb(u, 0, "max_hp", 0.0);
+    t0.aspd    = sh_kit_talent_bb(u, 0, "attack_speed", 0.0);
+    t0.persist = true;
+    if (t0.atk_pct != 0.0 || t0.def_pct != 0.0 || t0.hp_pct != 0.0 || t0.aspd != 0.0) {
+        sh_kit_add_buff(b, u->slot, u->slot, "talent:generic:0", &t0);
+    }
+
+    const char *sid = (ctx && ctx->skill_id) ? ctx->skill_id : "";
+    if (strncmp(sid, "skcom_charge_cost", 17) == 0) {
+        sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_SP_FULL, SH_SP_TIME,
+            sv_sp_cost(u, 41.0), sv_init_sp(u, 12.0), false, reserve_dp_start, NULL, NULL);
+    } else if (strncmp(sid, "skcom_born_up", 13) == 0) {
+        ShKitBuffSpec sb = {0};
+        sb.atk_pct = sh_kit_bb(u, "atk", 0.30);
+        sb.def_pct = sh_kit_bb(u, "def", 0.25);
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_NEVER, SH_SP_NONE,
+            0.0, 0.0, sv_dur(u, 10.0), &sb, NULL, NULL, NULL, NULL);
+        sv_hook(ctx, SH_HOOK_DEPLOY, sv_on_deploy_activate_cb, (void *)(intptr_t)u->slot, 0, false);
+        sv_activate_deploy_skill(sk, b, u);
+    } else if (strncmp(sid, "skcom_heal_up", 13) == 0) {
+        ShKitBuffSpec sb = {0};
+        sb.atk_pct = sh_kit_bb(u, "atk", 0.55);
+        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+            sv_sp_cost(u, 35.0), sv_init_sp(u, 20.0), sv_dur(u, 30.0), &sb, NULL, NULL, NULL, NULL);
+    } else if (strncmp(sid, "skcom_def_up", 12) == 0) {
+        ShKitBuffSpec sb = {0};
+        sb.def_pct = sh_kit_bb(u, "def", 0.35);
+        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+            sv_sp_cost(u, 40.0), sv_init_sp(u, 5.0), sv_dur(u, 35.0), &sb, NULL, NULL, NULL, NULL);
+    } else if (strncmp(sid, "skcom_magic_rage", 16) == 0) {
+        ShKitBuffSpec sb = {0};
+        sb.aspd = sh_kit_bb(u, "attack_speed", 30.0);
+        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+            sv_sp_cost(u, 35.0), sv_init_sp(u, 5.0), sv_dur(u, 30.0), &sb, NULL, NULL, NULL, NULL);
+    } else {
+        /* skcom_atk_up[2/3] or fallback stat skill */
+        ShKitBuffSpec sb = {0};
+        sb.atk_pct = sh_kit_bb(u, "atk", 0.35);
+        sb.def_pct = sh_kit_bb(u, "def", 0.0);
+        sb.aspd    = sh_kit_bb(u, "attack_speed", 0.0);
+        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+            sv_sp_cost(u, 37.0), sv_init_sp(u, 5.0), sv_dur(u, 30.0), &sb, NULL, NULL, NULL, NULL);
+    }
+    return true;
+}
+
 /* =========================================================================
  * PART 3: REGISTRATION OF ALL 65 OPERATORS (9 Stand-In + 56 Version)
  * ========================================================================= */
 
 SH_API void sh_opkits_register_standin_ver(ShOpKitRegistry *reg) {
+    bool is_full_registry = (reg && sh_opkit_count(reg) > 0);
     static const ShOpKitEntry k_entries[65] = {
         /* --- 9 Stand-In Operators (standin-*.js) --- */
         { .char_id = "char_609_acguad",  .chess_id = NULL, .tier = 0, .fn = kit_char_609_acguad,  .default_skill_id = "skchr_acguad_3" },
@@ -7141,4 +7319,17 @@ SH_API void sh_opkits_register_standin_ver(ShOpKitRegistry *reg) {
         { .char_id = "char_618_acrbot",  .chess_id = NULL, .tier = 0, .fn = kit_char_618_acrbot,  .default_skill_id = "skchr_acrbot_1" }
     };
     sh_opkit_register_batch(reg, k_entries, 65);
+    if (is_full_registry) {
+        static const ShOpKitEntry k_reserves[8] = {
+            { .char_id = "char_600_cpione", .chess_id = NULL, .tier = 0, .fn = kit_char_60x_generic, .default_skill_id = "skcom_charge_cost[3]" },
+            { .char_id = "char_601_cguard", .chess_id = NULL, .tier = 0, .fn = kit_char_60x_generic, .default_skill_id = "skcom_atk_up[3]" },
+            { .char_id = "char_602_cdfend", .chess_id = NULL, .tier = 0, .fn = kit_char_60x_generic, .default_skill_id = "skcom_def_up[3]" },
+            { .char_id = "char_603_csnipe", .chess_id = NULL, .tier = 0, .fn = kit_char_60x_generic, .default_skill_id = "skcom_atk_up[3]" },
+            { .char_id = "char_604_ccast",  .chess_id = NULL, .tier = 0, .fn = kit_char_60x_generic, .default_skill_id = "skcom_magic_rage[3]" },
+            { .char_id = "char_605_cmedic", .chess_id = NULL, .tier = 0, .fn = kit_char_60x_generic, .default_skill_id = "skcom_heal_up[3]" },
+            { .char_id = "char_606_csuppo", .chess_id = NULL, .tier = 0, .fn = kit_char_60x_generic, .default_skill_id = "skcom_magic_rage[3]" },
+            { .char_id = "char_607_cspec",  .chess_id = NULL, .tier = 0, .fn = kit_char_60x_generic, .default_skill_id = "skcom_born_up[2]" }
+        };
+        sh_opkit_register_batch(reg, k_reserves, 8);
+    }
 }

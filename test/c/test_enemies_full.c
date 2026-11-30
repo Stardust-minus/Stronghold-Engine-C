@@ -562,32 +562,33 @@ static void test_passengers_camel_and_bus(void) {
  * ========================================================================= */
 
 static void test_fly_hover_bomb_mortar(void) {
-    /* 5a. Syufo (enemy_2025_syufo): hover -> crawl permanently on stun */
+    /* 5a. Syufo (enemy_2025_syufo): hover (SH_FLAG_FLOAT on ground path) -> crawl permanently on stun */
     {
         ShEnemyFullCtx *ctx = NULL;
         ShBattle *b = make_battle(&ctx, NULL, false, 0.0);
         int32_t ufo = spawn_enemy_key(b, ctx, "enemy_2025_syufo", 5.0, 10.0, 3000.0, 300.0, 100.0, 20.0,
-                                      0.0, SH_MOTION_FLY, SH_RANK_NORMAL, false, 1, 2.0);
-        assert(b->units[ufo].motion == SH_MOTION_FLY);
+                                      0.0, SH_MOTION_GROUND, SH_RANK_NORMAL, false, 1, 2.0);
+        assert(sh_unit_is_flying_fast(b, &b->units[ufo]));
         sh_unit_apply_status(b, &b->units[ufo], SH_STATUS_STUN, 1.0, 0.0, -1);
         step_seconds(b, 0.2);
-        assert(b->units[ufo].motion == SH_MOTION_GROUND);
+        assert(!sh_unit_is_flying_fast(b, &b->units[ufo]));
         assert(sh_enemies_full_get_ext(ctx, b, ufo)->form == SH_EFORM_CRAWL);
         cleanup_battle(b, ctx);
     }
 
-    /* 5b. Parrot (enemy_10045_parrot): hover -> grounded 8s -> re-float */
+    /* 5b. Parrot (enemy_10045_parrot): hover (SH_FLAG_FLOAT on ground path) -> grounded 8s -> re-float */
     {
         ShEnemyFullCtx *ctx = NULL;
         ShBattle *b = make_battle(&ctx, NULL, false, 0.0);
         int32_t par = spawn_enemy_key(b, ctx, "enemy_10045_parrot", 5.0, 10.0, 3000.0, 300.0, 100.0, 20.0,
-                                      0.0, SH_MOTION_FLY, SH_RANK_NORMAL, false, 1, 2.0);
+                                      0.0, SH_MOTION_GROUND, SH_RANK_NORMAL, false, 1, 2.0);
+        assert(sh_unit_is_flying_fast(b, &b->units[par]));
         sh_unit_apply_status(b, &b->units[par], SH_STATUS_STUN, 1.0, 0.0, -1);
         step_seconds(b, 0.2);
-        assert(b->units[par].motion == SH_MOTION_GROUND);
+        assert(!sh_unit_is_flying_fast(b, &b->units[par]));
         assert(sh_enemies_full_get_ext(ctx, b, par)->form == SH_EFORM_GROUNDED);
         step_seconds(b, 8.5);
-        assert(b->units[par].motion == SH_MOTION_FLY);
+        assert(sh_unit_is_flying_fast(b, &b->units[par]));
         assert(sh_enemies_full_get_ext(ctx, b, par)->form == SH_EFORM_HOVER);
         cleanup_battle(b, ctx);
     }

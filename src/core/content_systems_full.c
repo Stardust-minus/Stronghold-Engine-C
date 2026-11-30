@@ -402,6 +402,14 @@ static bool csys_redeploy_unit(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t uni
     if (keep_sp && u->has_skill && u->ally_idx >= 0 && b->ally_ranges) {
         saved_sp = b->ally_ranges[u->ally_idx].skill.sp;
     }
+    double saved_rt_sp = -1.0;
+    if (ctx && ctx->units[unit_slot].skill_rt) {
+        ShSkillRuntime *sk_rt = ctx->units[unit_slot].skill_rt;
+        if (keep_sp) saved_rt_sp = sh_skill_rt_sp_total(sk_rt, b, u);
+        if (sk_rt->active && sk_rt->kind != SH_SK_PASSIVE) {
+            sh_skill_rt_end(sk_rt, b, u, keep_sp ? SH_SK_END_WITHDRAWN : SH_SK_END_DEATH);
+        }
+    }
 
     u->alive = true;
     u->deployed = true;
@@ -424,6 +432,9 @@ static bool csys_redeploy_unit(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t uni
         sk->active = false;
         sk->active_left = 0.0;
         sk->sp = keep_sp ? saved_sp : sk->init_sp;
+    }
+    if (ctx && ctx->units[unit_slot].skill_rt) {
+        sh_skill_rt_reset(ctx->units[unit_slot].skill_rt, b, u, keep_sp ? saved_rt_sp : -1.0);
     }
 
     sh_unit_refresh_range(b, u);
@@ -1770,11 +1781,13 @@ static void raid_poll_player(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx)
         bool sk_ready = false;
         if (ctx->units[s].skill_rt) {
             ShSkillRuntime *rt = ctx->units[s].skill_rt;
-            sk_ready = (rt->sp >= sh_skill_rt_effective_cost(rt, st->sp_cost_flat) - SH_CSYS_EPS && !rt->active) ||
-                       (rt->active && (rt->kind == SH_SK_PASSIVE || rt->sp_type == SH_SP_NONE));
+            bool deploy_on = rt->active && (rt->kind == SH_SK_PASSIVE || rt->sp_type == SH_SP_NONE);
+            bool normal_ready = (rt->sp_type != SH_SP_NONE && rt->kind != SH_SK_PASSIVE &&
+                                 rt->charges >= 1 && !rt->active);
+            sk_ready = deploy_on || normal_ready;
         } else if (u->has_skill && u->ally_idx >= 0 && b->ally_ranges) {
             const ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
-            sk_ready = sk->enabled && !sk->active && sk->sp >= sk->sp_cost - SH_CSYS_EPS;
+            sk_ready = sk->enabled && sk->sp_cost > 0.0 && !sk->active && sk->sp >= sk->sp_cost - SH_CSYS_EPS;
         }
         if (!(revived || sk_ready || idle_ok)) continue;
 
@@ -1789,10 +1802,9 @@ static void raid_poll_player(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx)
             if (any_in_range) continue;
         }
 
-        /* Select best ground enemy candidate (distance or taunt+distance after revive) */
-        int32_t best_e = -1;
-        double best_score = INFINITY;
-        double best_taunt = -1e9;
+        /* Collect & sort ground enemy candidates (own field first, else other; distance or taunt+distance) */
+        int32_t own_cands[SH_MAX_ENEMIES], other_cands[SH_MAX_ENEMIES];
+        int32_t own_n = 0, other_n = 0;
         for (int32_t ei = 0; ei < b->enemy_count; ei++) {
             int32_t es = b->enemy_slots[ei];
             if (!valid_slot(b, es)) continue;
@@ -1800,38 +1812,84 @@ static void raid_poll_player(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx)
             if (!e->alive || e->hidden || !e->deployed || sh_unit_is_flying_fast(b, e)) continue;
             const ShUnitStats *est = sh_unit_stats_fast(b, e);
             if (est->flags & (SH_FLAG_UNTARGETABLE | SH_FLAG_SLEEP)) continue;
-            double dist = e->rem_dist_valid ? e->cached_rem_dist : 0.0;
-            if (revived) {
-                if (est->taunt > best_taunt + SH_CSYS_EPS ||
-                    (fabs(est->taunt - best_taunt) <= SH_CSYS_EPS && dist < best_score - SH_CSYS_EPS)) {
-                    best_taunt = est->taunt;
-                    best_score = dist;
-                    best_e = es;
-                }
-            } else if (dist < best_score - SH_CSYS_EPS) {
-                best_score = dist;
-                best_e = es;
-            }
+            if (e->player_idx == pidx) own_cands[own_n++] = es;
+            else other_cands[other_n++] = es;
         }
-        if (best_e < 0) continue;
+        int32_t *cands = own_n > 0 ? own_cands : other_cands;
+        int32_t cand_n = own_n > 0 ? own_n : other_n;
+        if (cand_n <= 0) continue;
 
-        /* Find best free landing tile within Chebyshev 2 of enemy */
-        const ShUnit *e = &b->units[best_e];
-        int32_t er = (int32_t)llround(e->y), ec = (int32_t)llround(e->x);
+        for (int32_t ci = 1; ci < cand_n; ci++) {
+            int32_t key = cands[ci];
+            ShUnit *ek = &b->units[key];
+            double dk = ek->rem_dist_valid ? ek->cached_rem_dist : 0.0;
+            double tk = revived ? sh_unit_stats_fast(b, ek)->taunt : 0.0;
+            int32_t cj = ci - 1;
+            while (cj >= 0) {
+                ShUnit *ej = &b->units[cands[cj]];
+                double dj = ej->rem_dist_valid ? ej->cached_rem_dist : 0.0;
+                double tj = revived ? sh_unit_stats_fast(b, ej)->taunt : 0.0;
+                bool before = false;
+                if (revived && fabs(tk - tj) > SH_CSYS_EPS) before = (tk > tj);
+                else if (fabs(dk - dj) > SH_CSYS_EPS) before = (dk < dj);
+                else before = (ek->id < ej->id);
+                if (!before) break;
+                cands[cj + 1] = cands[cj];
+                cj--;
+            }
+            cands[cj + 1] = key;
+        }
+
+        /* Precompute unit's relative range offsets for landing reach check */
+        int32_t rel_tmp[SH_MAX_RANGE_CELLS * 2];
+        int32_t rel_cnt = 0;
+        if (u->ally_idx >= 0 && b->ally_ranges) {
+            const ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+            rel_cnt = ar->rel_range_count < SH_MAX_RANGE_CELLS ? ar->rel_range_count : SH_MAX_RANGE_CELLS;
+            for (int32_t ri = 0; ri < rel_cnt * 2; ri++) rel_tmp[ri] = (int32_t)ar->rel_range_rc[ri];
+        }
+        if (rel_cnt <= 0) { rel_tmp[0] = 0; rel_tmp[1] = 0; rel_cnt = 1; }
+        int32_t ext = st->base_range_extend;
+
         bool ranged = unit_is_ranged_op(ctx, b, s);
         int32_t land_r = -1, land_c = -1;
-        int32_t best_p = 2;
-        double best_d = INFINITY;
-        for (int32_t r = er - 2; r <= er + 2; r++) {
-            for (int32_t c = ec - 2; c <= ec + 2; c++) {
-                if (!sh_grid_in_rect(g, r, c)) continue;
-                if (!sh_grid_can_stand(g, r, c, ranged)) continue;
-                if (b->occ[r * SH_COLS + c] >= 0) continue;
-                int32_t p = (!ranged && st->block_cnt > 0 && sh_grid_walkable(g, r, c, false)) ? 0 : 1;
-                double d = fmax((double)abs(r - er), (double)abs(c - ec)) +
-                           0.01 * (double)(abs(r - er) + abs(c - ec));
-                if (p < best_p || (p == best_p && d < best_d - SH_CSYS_EPS)) {
-                    best_p = p; best_d = d; land_r = r; land_c = c;
+        int32_t try_n = cand_n < 8 ? cand_n : 8;
+        for (int32_t ci = 0; ci < try_n && land_r < 0; ci++) {
+            const ShUnit *e = &b->units[cands[ci]];
+            int32_t er = (int32_t)llround(e->y), ec = (int32_t)llround(e->x);
+            int32_t e_keys[32];
+            int32_t e_kn = 0;
+            if (e->hit_area.active) {
+                e_kn = sh_body_keys(e, e_keys, 32);
+            } else if (sh_grid_in_bounds(er, ec)) {
+                e_keys[0] = er * SH_COLS + ec;
+                e_kn = 1;
+            }
+            if (e_kn <= 0) continue;
+
+            int32_t best_p = 2;
+            double best_d = INFINITY;
+            for (int32_t r = er - 2; r <= er + 2; r++) {
+                for (int32_t c = ec - 2; c <= ec + 2; c++) {
+                    if (!sh_grid_in_rect(g, r, c)) continue;
+                    if (!sh_grid_can_stand(g, r, c, ranged)) continue;
+                    if (b->occ[r * SH_COLS + c] >= 0) continue;
+                    /* Verify target enemy will be inside unit's attack range from (r, c) */
+                    int32_t lkeys[SH_MAX_RANGE_CELLS];
+                    int32_t lkn = sh_absolute_range_keys(rel_tmp, rel_cnt, r, c, (ShDir)u->dir, ext, lkeys, SH_MAX_RANGE_CELLS);
+                    bool reaches = false;
+                    for (int32_t li = 0; li < lkn && !reaches; li++) {
+                        for (int32_t ek_i = 0; ek_i < e_kn; ek_i++) {
+                            if (lkeys[li] == e_keys[ek_i]) { reaches = true; break; }
+                        }
+                    }
+                    if (!reaches) continue;
+                    int32_t p = (!ranged && st->block_cnt > 0 && sh_grid_walkable(g, r, c, false)) ? 0 : 1;
+                    double d = fmax((double)abs(r - er), (double)abs(c - ec)) +
+                               0.01 * (double)(abs(r - er) + abs(c - ec));
+                    if (p < best_p || (p == best_p && d < best_d - SH_CSYS_EPS)) {
+                        best_p = p; best_d = d; land_r = r; land_c = c;
+                    }
                 }
             }
         }

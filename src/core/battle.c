@@ -2073,7 +2073,21 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
     if (e->blocked_by >= 0 && (eflags & (SH_FLAG_UNBLOCKABLE | SH_FLAG_LEVITATE | SH_FLAG_FEAR | SH_FLAG_SLEEP))) {
         battle_unblock_enemy(b, e);
     }
-    if (e->hidden || !e->alive) return;
+    if (!e->alive) return;
+    if (e->hidden) {
+        /* Hidden enemy inside a portal DISAPPEAR->WAIT->APPEAR sequence still advances its legs */
+        if (e->route_idx >= 0 && b->routes) {
+            ShRoute *rt = &b->routes[e->route_idx];
+            const ShRouteSpec *rs = battle_route_spec(b, rt->spawn_idx);
+            if (rs && rt->leg_idx < rt->leg_count) {
+                ShLegType lt = (ShLegType)rs->legs[rt->leg_idx].type;
+                if (lt == SH_LEG_WAIT || lt == SH_LEG_APPEAR || lt == SH_LEG_DISAPPEAR) {
+                    advance_route(b, e, es, dt);
+                }
+            }
+        }
+        return;
+    }
 
     if (eflags & SH_FLAG_STUN) {
         e->swing_active = false;

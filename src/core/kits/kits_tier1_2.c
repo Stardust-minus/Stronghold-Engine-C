@@ -52,7 +52,8 @@ static uint32_t k_on(ShOpKitCtx *ctx, ShHookEvent ev, ShHookFn fn, int32_t prio)
 }
 
 static inline double k_sp_cost(const ShUnit *u, double def) {
-    return sh_kit_bb(u, "sp_cost", def);
+    double v = sh_kit_bb(u, "sp_cost", def);
+    return v > 0.0 ? v : def;
 }
 
 static inline double k_init_sp(const ShUnit *u, double def) {
@@ -60,7 +61,8 @@ static inline double k_init_sp(const ShUnit *u, double def) {
 }
 
 static inline double k_dur(const ShUnit *u, double def) {
-    return sh_kit_bb(u, "duration", def);
+    double v = sh_kit_bb(u, "duration", def);
+    return v > 0.0 ? v : def;
 }
 
 static inline bool k_is_skill(const ShOpKitCtx *ctx, const char *id) {
@@ -323,18 +325,49 @@ static void leizi_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     ShUnit *u = &b->units[st->unit_slot];
     const ShUnitStats *us = sh_unit_stats_fast(b, u);
 
-    /* Apply chain bounces to secondary targets */
+    if (slug > 0.0 && e->alive) {
+        sh_kit_apply_status(b, hc->target_slot, st->unit_slot, SH_STATUS_SLUGGISH, slug, 0.0);
+    }
+
+    /* Apply chain bounces ONLY to secondary targets (primary was already hit by attack) */
     st->i[0] = 1;
-    ShChainConfig ccfg;
-    memset(&ccfg, 0, sizeof(ccfg));
-    ccfg.max_targets = max_t;
-    ccfg.bounce_mul = bmul;
-    ccfg.radius = SH_CHAIN_RADIUS;
-    ccfg.sluggish_dur = slug;
-    ccfg.can_hit_fly = true;
-    int32_t hits[16];
-    int32_t hn = 0;
-    sh_prof_chain_attack(b, st->unit_slot, hc->target_slot, us->atk * bmul, SH_DMG_ARTS, &ccfg, hits, &hn);
+    bool visited[SH_MAX_UNITS];
+    memset(visited, 0, sizeof(visited));
+    visited[hc->target_slot] = true;
+    double prev_x = e->x;
+    double prev_y = e->y;
+    double hop_amt = us->atk;
+
+    for (int32_t k = 1; k < max_t; k++) {
+        int32_t best = -1;
+        double best_dist = INFINITY;
+        for (int32_t i = 0; i < b->enemy_count; i++) {
+            int32_t es = b->enemy_slots[i];
+            if (visited[es]) continue;
+            const ShUnit *cand = &b->units[es];
+            if (!sh_kit_can_target_enemy(b, u, cand, true, false, false)) continue;
+            double d = sh_hypot_fast(cand->x - prev_x, cand->y - prev_y);
+            if (d > SH_CHAIN_RADIUS + 1e-9) continue;
+            if (best < 0 || d < best_dist - 1e-9 ||
+                (fabs(d - best_dist) <= 1e-9 && cand->spawn_seq < b->units[best].spawn_seq)) {
+                best_dist = d;
+                best = es;
+            }
+        }
+        if (best < 0) break;
+        visited[best] = true;
+        hop_amt *= bmul;
+        ShKitDmgOpts o;
+        sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, 0.0);
+        o.flat_amount = hop_amt;
+        o.is_attack = true;
+        sh_kit_deal_damage(b, st->unit_slot, best, &o);
+        if (slug > 0.0 && b->units[best].alive) {
+            sh_kit_apply_status(b, best, st->unit_slot, SH_STATUS_SLUGGISH, slug, 0.0);
+        }
+        prev_x = b->units[best].x;
+        prev_y = b->units[best].y;
+    }
     st->i[0] = 0;
 }
 
@@ -613,18 +646,40 @@ static void vendla_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
         o.ignore_select = true;
         st->i[2] = 1;
         double dealt = sh_kit_deal_damage(b, u->slot, hc->source_slot, &o);
-        if (dealt > 0.0 && trait_scale > 0.0) {
-            sh_kit_heal(b, u->slot, st->i[0], dealt * trait_scale, false, 0.0, false);
+        /* kits_shared.c already applies base 0.50 incantation heal; add only module surplus if any */
+        if (dealt > 0.0 && trait_scale > 0.5 + 1e-9) {
+            sh_kit_heal(b, u->slot, st->i[0], dealt * (trait_scale - 0.5), false, 0.0, false);
         }
         st->i[2] = 0;
         return;
     }
 
-    /* Own normal attack incantation trait heal: lowest-HP ally in range (self included) */
+    /* kits_shared.c applies 0.50 incantation heal to OTHER injured allies in range (exclude_self=true).
+     * Handle two gaps cleanly without double-healing:
+     * 1) If another injured ally is in range, add only the elite module surplus (trait_scale - 0.5).
+     * 2) If NO other injured ally is in range but Vendla herself is injured, heal Vendla for full trait_scale. */
     if (hc->source_slot == u->slot && hc->amount > 0.0 && trait_scale > 0.0 &&
         k_valid(b, hc->target_slot) && b->units[hc->target_slot].side == SH_SIDE_ENEMY) {
+        int32_t others[SH_MAX_ALLIES];
+        int32_t on = sh_kit_allies_in_range(b, u->slot, NULL, 0, true, false, others, SH_MAX_ALLIES);
+        bool other_injured = false;
+        for (int32_t i = 0; i < on; i++) {
+            ShUnit *au = &b->units[others[i]];
+            const ShUnitStats *aus = sh_unit_stats_fast(b, au);
+            if ((aus->flags & (SH_FLAG_HEAL_FREE | SH_FLAG_NO_HEAL)) != 0u) continue;
+            if (au->hp < aus->max_hp - 1e-9) { other_injured = true; break; }
+        }
         st->i[2] = 1;
-        sh_kit_heal_lowest(b, u->slot, 0.0, true, 1, hc->amount * trait_scale, false, 0.0, false, 1.0, NULL, NULL);
+        if (other_injured) {
+            if (trait_scale > 0.5 + 1e-9) {
+                sh_kit_heal_lowest(b, u->slot, 0.0, false, 1, hc->amount * (trait_scale - 0.5), false, 0.0, false, 1.0, NULL, NULL);
+            }
+        } else {
+            const ShUnitStats *us = sh_unit_stats_fast(b, u);
+            if (!(us->flags & SH_FLAG_HEAL_FREE) && u->hp < us->max_hp - 1e-9) {
+                sh_kit_heal(b, u->slot, u->slot, hc->amount * trait_scale, false, 0.0, false);
+            }
+        }
         st->i[2] = 0;
     }
 }
@@ -1875,7 +1930,7 @@ static void liskam_s2_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
         if (st->i[1] > 0) p->max_targets = st->i[1];
     }
     double self_stun = sh_kit_bb(u, "stun", 5.0);
-    if (reason != SH_SK_END_DEATH && u->alive && self_stun > 0.0) {
+    if (reason == SH_SK_END_DURATION && u->alive && self_stun > 0.0) {
         sh_kit_apply_status(b, u->slot, u->slot, SH_STATUS_STUN, self_stun, 0.0);
     }
 }

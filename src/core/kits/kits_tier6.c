@@ -51,6 +51,79 @@ static const int32_t T6_STORM_GRID[26] = {
     -1, -1, -1,  0, -1,  1,
     -2,  0
 };
+static const int32_t T6_GRID_N4[8] = {
+    -1, 0,  1, 0,  0, -1,  0, 1
+};
+static const int32_t T6_GRID_X_3[50] = {
+     3,  0,
+     2, -1,  2,  0,  2,  1,
+     1, -2,  1, -1,  1,  0,  1,  1,  1,  2,
+     0, -3,  0, -2,  0, -1,  0,  0,  0,  1,  0,  2,  0,  3,
+    -1, -2, -1, -1, -1,  0, -1,  1, -1,  2,
+    -2, -1, -2,  0, -2,  1,
+    -3,  0
+};
+static const int32_t T6_GRID_Y_8[46] = {
+     2, -1,  2,  0,  2,  1,  2,  2,
+     1, -1,  1,  0,  1,  1,  1,  2,  1,  3,
+     0, -1,  0,  0,  0,  1,  0,  2,  0,  3,
+    -1, -1, -1,  0, -1,  1, -1,  2, -1,  3,
+    -2, -1, -2,  0, -2,  1, -2,  2
+};
+static const int32_t T6_GRID_2_5[14] = {
+     1,  1,  1,  2,
+     0,  0,  0,  1,  0,  2,
+    -1,  1, -1,  2
+};
+static const int32_t T6_GRID_3_18[28] = {
+     2,  0,  2,  1,
+     1,  0,  1,  1,  1,  2,
+     0,  0,  0,  1,  0,  2,  0,  3,
+    -1,  0, -1,  1, -1,  2,
+    -2,  0, -2,  1
+};
+static const int32_t T6_GRID_1_4[12] = {
+     1,  0,  1,  1,
+     0,  0,  0,  1,
+    -1,  0, -1,  1
+};
+static const int32_t T6_GRID_X_2[42] = {
+     2, -1,  2,  0,  2,  1,
+     1, -2,  1, -1,  1,  0,  1,  1,  1,  2,
+     0, -2,  0, -1,  0,  0,  0,  1,  0,  2,
+    -1, -2, -1, -1, -1,  0, -1,  1, -1,  2,
+    -2, -1, -2,  0, -2,  1
+};
+static const int32_t T6_GRID_2_2[6] = {
+     0,  0,  0,  1,  0,  2
+};
+static const int32_t T6_GRID_3_3[24] = {
+     1,  0,  1,  1,  1,  2,  1,  3,
+     0,  0,  0,  1,  0,  2,  0,  3,
+    -1,  0, -1,  1, -1,  2, -1,  3
+};
+static const int32_t T6_GRID_4_1[10] = {
+     0,  0,  0,  1,  0,  2,  0,  3,  0,  4
+};
+static const int32_t T6_GRID_3_1[20] = {
+     1,  0,  1,  1,  1,  2,
+     0,  0,  0,  1,  0,  2,  0,  3,
+    -1,  0, -1,  1, -1,  2
+};
+static const int32_t T6_GRID_Y_4[38] = {
+     2, -1,  2,  0,  2,  1,
+     1, -1,  1,  0,  1,  1,  1,  2,
+     0, -1,  0,  0,  0,  1,  0,  2,  0,  3,
+    -1, -1, -1,  0, -1,  1, -1,  2,
+    -2, -1, -2,  0, -2,  1
+};
+static const int32_t T6_GRID_2_1[18] = {
+     2,  0,
+     1,  0,  1,  1,
+     0,  0,  0,  1,  0,  2,
+    -1,  0, -1,  1,
+    -2,  0
+};
 
 /* =========================================================================
  * Zero-Malloc Thread-Local State Pools
@@ -420,6 +493,9 @@ typedef struct T6UnitData {
             bool in_hot;
         } agoat2;
     } u;
+    bool range_saved;
+    int8_t saved_rel_rc[SH_MAX_RANGE_CELLS * 2];
+    int16_t saved_rel_cnt;
 } T6UnitData;
 
 typedef struct T6BattleData {
@@ -618,6 +694,45 @@ static double t6_bat_of(double v, double base_bat, bool is_mul) {
     double bat = base_bat > 0.0 ? base_bat : 1.0;
     double r = v / bat;
     return r < -0.9 ? -0.9 : r;
+}
+
+static inline double t6_dur(const ShBlackboard *bb, double def_dur) {
+    double v = sh_kit_bb_lookup(bb, "duration", def_dur);
+    return v > 0.0 ? v : def_dur;
+}
+
+static void t6_set_trig_range(ShSkillRuntime *sk, const int32_t *rc, int32_t cnt) {
+    if (!sk || !rc || cnt <= 0) return;
+    if (cnt > SH_MAX_RANGE_CELLS) cnt = SH_MAX_RANGE_CELLS;
+    sk->has_range_override = true;
+    sk->range_override_count = (int16_t)cnt;
+    for (int32_t i = 0; i < cnt * 2; i++) sk->range_override_rc[i] = (int8_t)rc[i];
+}
+
+static void t6_save_range(T6UnitData *ud, const ShBattle *b, const ShUnit *u) {
+    if (!ud || !b || !u || u->ally_idx < 0 || !b->ally_ranges || ud->range_saved) return;
+    const ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+    ud->saved_rel_cnt = ar->rel_range_count;
+    memcpy(ud->saved_rel_rc, ar->rel_range_rc, sizeof(ud->saved_rel_rc));
+    ud->range_saved = true;
+}
+
+static void t6_set_range(ShBattle *b, ShUnit *u, const int32_t *rc, int32_t cnt) {
+    if (!b || !u || u->ally_idx < 0 || !b->ally_ranges || !rc || cnt <= 0) return;
+    ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+    if (cnt > SH_MAX_RANGE_CELLS) cnt = SH_MAX_RANGE_CELLS;
+    ar->rel_range_count = (int16_t)cnt;
+    for (int32_t i = 0; i < cnt * 2; i++) ar->rel_range_rc[i] = (int8_t)rc[i];
+    sh_unit_refresh_range(b, u);
+}
+
+static void t6_restore_range(T6UnitData *ud, ShBattle *b, ShUnit *u) {
+    if (!ud || !ud->range_saved || !b || !u || u->ally_idx < 0 || !b->ally_ranges) return;
+    ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+    ar->rel_range_count = ud->saved_rel_cnt;
+    memcpy(ar->rel_range_rc, ud->saved_rel_rc, sizeof(ar->rel_range_rc));
+    ud->range_saved = false;
+    sh_unit_refresh_range(b, u);
 }
 
 static void t6_save_profile(T6UnitData *ud, const ShBattle *b, const ShUnit *u) {
@@ -1225,6 +1340,34 @@ static void lemuen_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
         }
     }
 
+    /* Sync Lemuen extra range with all live, visible Wanted enemies (battle.setExtraRange) */
+    if (u->ally_idx >= 0 && b->ally_ranges) {
+        sh_unit_refresh_range(b, u);
+        ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+        for (int32_t i = 0; i < b->enemy_count; i++) {
+            int32_t eslot = b->enemy_slots[i];
+            const ShUnit *e = &b->units[eslot];
+            if (!e->alive || e->hidden || !sh_kit_has_buff(b, eslot, "lemuen:wanted")) continue;
+            int32_t ekeys[32];
+            int32_t ekn = 0;
+            if (e->hit_area.active) {
+                ekn = sh_body_keys(e, ekeys, 32);
+            } else {
+                int32_t er = sh_js_round_i32(e->y), ec = sh_js_round_i32(e->x);
+                if (sh_grid_in_bounds(er, ec)) { ekeys[0] = er * SH_COLS + ec; ekn = 1; }
+            }
+            for (int32_t ki = 0; ki < ekn; ki++) {
+                int32_t k = ekeys[ki];
+                if (k >= 0 && k < SH_TILES && !(ar->range_key_bits[k >> 6] & (UINT64_C(1) << (k & 63)))) {
+                    ar->range_key_bits[k >> 6] |= (UINT64_C(1) << (k & 63));
+                    if (ar->range_key_count < SH_MAX_RANGE_CELLS) {
+                        ar->range_keys[ar->range_key_count++] = (uint16_t)k;
+                    }
+                }
+            }
+        }
+    }
+
     /* Module trait fallback: native non-lethal hit while skill off grants +tb.sp */
     if (ud->p[16] > 0.0 && u->stat_attacks > ud->last_attacks) {
         int32_t d_atk = u->stat_attacks - ud->last_attacks;
@@ -1458,6 +1601,8 @@ static void sbell2_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void 
     (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_X_2, 21);
     double dur = ud->p[4]; /* attract_time */
     if (!(dur > 0.0)) return;
     const ShGrid *g = sh_battle_grid_ro(b);
@@ -1480,6 +1625,13 @@ static void sbell2_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void 
             sh_kit_apply_attract(ud->rt, b, u->slot, foes[i], best_r, best_c, dur);
         }
     }
+}
+
+static void sbell2_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
+                             ShSkillEndReason reason, void *user_data) {
+    (void)sk; (void)reason;
+    T6UnitData *ud = (T6UnitData *)user_data;
+    if (ud) t6_restore_range(ud, b, u);
 }
 
 static void sbell2_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
@@ -1680,11 +1832,13 @@ static bool kit_sbell2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sb.aspd = sh_kit_bb_lookup(ctx->skill_bb, "attack_speed", 30.0);
         sb.res_ignore_flat = sh_kit_bb_lookup(ctx->skill_bb, "magic_resist_penetrate_fixed", 15.0);
         sb.atk_scale_mul = sh_kit_bb_lookup(ctx->skill_bb, "attack@atk_scale_s3", 1.5);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
-                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 45.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 30.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 20.0),
-                                    &sb, sbell2_s3_on_start, NULL, NULL, ud);
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(
+            ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
+            sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 45.0),
+            sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 30.0),
+            t6_dur(ctx->skill_bb, 20.0),
+            &sb, sbell2_s3_on_start, sbell2_s3_on_end, NULL, ud);
+        t6_set_trig_range(sk, T6_GRID_X_2, 21);
     }
 
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_TICK, sbell2_on_tick, ud, 0);
@@ -1955,11 +2109,13 @@ static bool kit_yu(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sb.hp_pct = sh_kit_bb_lookup(ctx->skill_bb, "max_hp", 0.6);
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.8);
         sb.block_cnt = sh_kit_bb_lookup(ctx->skill_bb, "block_cnt", 1.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
-                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 25.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 15.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 20.0),
-                                    &sb, yu_s2_on_start, yu_s2_on_end, NULL, ud);
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(
+            ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
+            sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 25.0),
+            sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 15.0),
+            t6_dur(ctx->skill_bb, 20.0),
+            &sb, yu_s2_on_start, yu_s2_on_end, NULL, ud);
+        t6_set_trig_range(sk, T6_STORM_GRID, 13);
     } else {
         ShKitBuffSpec sb;
         memset(&sb, 0, sizeof(sb));
@@ -2329,7 +2485,7 @@ static void pasngr_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void 
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
     int32_t tgt = -1;
-    if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_HIGHEST_HP, 1, true, false, &tgt) <= 0) {
+    if (sh_kit_pick_n_targets(b, u->slot, T6_GRID_X_3, 25, SH_SORT_HIGHEST_HP, 1, true, false, &tgt) <= 0) {
         return;
     }
     const ShUnit *e = &b->units[tgt];
@@ -2454,7 +2610,7 @@ static void pasngr_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
     if (ud->u.pasngr.lone_acc + 1e-9 >= 0.25) {
         ud->u.pasngr.lone_acc = 0.0;
         int32_t near_foes[8];
-        int32_t nn = sh_kit_enemies_in_range(b, u->slot, SH_KIT_GRID_X5, 5, true, false, true, near_foes, 8);
+        int32_t nn = sh_kit_enemies_in_range(b, u->slot, T6_GRID_N4, 4, true, false, true, near_foes, 8);
         if (nn == 0 && (ud->p[11] != 0.0 || ud->p[12] != 0.0)) {
             ShKitBuffSpec lb;
             memset(&lb, 0, sizeof(lb));
@@ -2501,7 +2657,7 @@ static bool kit_pasngr(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ud->p[1]  = tr_s1_scale >= 0.0 ? (1.0 - tr_s1_scale) : tr_falloff;
     ud->p[2]  = sh_kit_bb_lookup(ctx->skill_bb, "sluggish", 0.5);
     ud->ip[1] = (int32_t)floor(sh_kit_bb_lookup(ctx->skill_bb, "attack@max_target", 5.0));
-    ud->p[3]  = sh_kit_bb_lookup(ctx->skill_bb, "duration", 4.0);
+    ud->p[3]  = t6_dur(ctx->skill_bb, 4.0);
     ud->p[4]  = fmax(0.1, sh_kit_bb_lookup(ctx->skill_bb, "interval", 0.5));
     ud->p[5]  = sh_kit_bb_lookup(ctx->skill_bb, "atk_scale", 1.5);
     ud->ip[2] = (int32_t)floor(sh_kit_bb_lookup(ctx->skill_bb, "chain.max_target", 4.0));
@@ -2533,13 +2689,14 @@ static bool kit_pasngr(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                     sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 25.0),
                                     sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 15.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 25.0),
+                                    t6_dur(ctx->skill_bb, 25.0),
                                     &sb, pasngr_s2_on_start, pasngr_s2_on_end, NULL, ud);
     } else {
-        sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_TIME,
                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 30.0),
                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 20.0),
                                    2, false, pasngr_s3_on_start, NULL, NULL, ud);
+        t6_set_trig_range(sk, T6_GRID_X_3, 25);
     }
 
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_TICK, pasngr_on_tick, ud, 0);
@@ -2573,11 +2730,23 @@ static void pepe_s1_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
     if (!ud || !b || !u) return;
     int32_t tgt = -1;
     if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, false, true, &tgt) > 0) {
+        double tx = b->units[tgt].x, ty = b->units[tgt].y;
         ShKitDmgOpts o;
         sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, ud->p[0]);
         o.is_attack = true;
         o.is_skill = true;
-        sh_kit_deal_splash(b, u->slot, b->units[tgt].x, b->units[tgt].y, 1.0, &o, false, true, 0, NULL);
+        sh_kit_deal_damage(b, u->slot, tgt, &o);
+        double smul = (u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].profile.splash_mul > 0.0)
+                      ? b->ally_ranges[u->ally_idx].profile.splash_mul : 0.5;
+        double srad = (u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].profile.splash_radius > 0.0)
+                      ? b->ally_ranges[u->ally_idx].profile.splash_radius : 1.0;
+        int32_t foes[SH_MAX_ENEMIES];
+        int32_t fn = sh_kit_enemies_in_radius(b, u->slot, tx, ty, srad, false, true, false, foes, SH_MAX_ENEMIES);
+        o.atk_scale = ud->p[0] * smul;
+        o.is_splash = true;
+        for (int32_t i = 0; i < fn; i++) {
+            if (foes[i] != tgt && b->units[foes[i]].alive) sh_kit_deal_damage(b, u->slot, foes[i], &o);
+        }
     }
 }
 
@@ -2585,6 +2754,8 @@ static void pepe_s2_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *u
     (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_2_5, 7);
     ud->u.pepe.kills = 0;
     int32_t n = ud->u.pepe.rage_stacks;
     if (n > 0 && ud->p[1] > 0.0) {
@@ -2602,6 +2773,7 @@ static void pepe_s2_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
     (void)sk; (void)reason;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_restore_range(ud, b, u);
     sh_kit_remove_buff_tag(b, u->slot, "pepe:rage");
     pepe_past_sp(ud, u);
 }
@@ -3161,20 +3333,6 @@ static void reed2_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
         ud->u.reed2.in_scorch = false;
     }
 
-    /* Native attack fallback: apply Scorch + Incantation Medic trait heal */
-    if (u->stat_attacks > ud->last_attacks) {
-        ud->last_attacks = u->stat_attacks;
-        int32_t tgt = -1;
-        if (sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, true, false, &tgt) > 0) {
-            double prob = sh_kit_skill_active(ud->rt, u->slot) ? ud->p[9] : ud->p[10];
-            if (prob >= 1.0 || (prob > 0.0 && sh_rng_chance(&b->rng, prob))) {
-                reed2_apply_scorch(b, u, ud, tgt);
-            }
-            const ShUnitStats *us = sh_unit_stats_fast(b, u);
-            sh_kit_heal_lowest(b, u->slot, 0.0, true, 1, us->atk * 0.5, false, 0.0, false, 1.0, NULL, NULL);
-        }
-    }
-
     /* Module: +dmg when injured other ally op is in range */
     if (ud->p[13] > 1.0) {
         ud->u.reed2.corner_acc += dt;
@@ -3214,9 +3372,10 @@ static void reed2_on_kill(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
     T6UnitData *ud = (T6UnitData *)user_ctx;
     ShUnit *u = t6_unit_of(ud, b);
     if (!u || !sh_kit_unit_up(u) || !ctx || !sh_kit_skill_active(ud->rt, u->slot) || !(ud->p[8] > 0.0)) return;
-    if (!t6_valid_slot(b, ctx->target_slot)) return;
-    const ShUnit *v = &b->units[ctx->target_slot];
-    if (v->side != SH_SIDE_ENEMY || !sh_kit_has_buff(b, ctx->target_slot, "reed2:scorch")) return;
+    int32_t vs = ctx->unit_slot >= 0 ? ctx->unit_slot : ctx->target_slot;
+    if (!t6_valid_slot(b, vs)) return;
+    const ShUnit *v = &b->units[vs];
+    if (v->side != SH_SIDE_ENEMY || !sh_kit_has_buff(b, vs, "reed2:scorch")) return;
     if (ud->u.reed2.burst_cnt < 8) {
         ud->u.reed2.burst_x[ud->u.reed2.burst_cnt] = v->x;
         ud->u.reed2.burst_y[ud->u.reed2.burst_cnt] = v->y;
@@ -3278,12 +3437,13 @@ static bool kit_reed2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     } else {
         ShKitBuffSpec sb;
         memset(&sb, 0, sizeof(sb));
-        sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.65);
+        sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "reed2_skil_3[switch_mode].atk",
+                                      sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.25));
         sb.max_targets = (double)(ud->ip[0] - 1);
         sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                     sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 40.0),
                                     sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 25.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 20.0),
+                                    t6_dur(ctx->skill_bb, 30.0),
                                     &sb, reed2_s3_on_start, NULL, reed2_s3_on_tick, ud);
     }
 
@@ -3320,8 +3480,9 @@ static void cello_pick_partner(ShBattle *b, ShUnit *u, T6UnitData *ud) {
     }
 }
 
-static void cello_s1_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
-    (void)sk;
+static void cello_s1_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
+                               bool *io_no_ammo, void *user_data) {
+    (void)sk; (void)io_no_ammo;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
     /* Pick highest-priority non-burst enemy in range (fallback: any in range) */
@@ -3379,6 +3540,8 @@ static void cello_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *
     (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_Y_8, 23);
     t6_save_profile(ud, b, u);
     if (u->ally_idx >= 0 && b->ally_ranges) {
         b->ally_ranges[u->ally_idx].profile.no_attack = true;
@@ -3424,6 +3587,7 @@ static void cello_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
     (void)sk; (void)reason;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_restore_range(ud, b, u);
     t6_restore_profile(ud, b, u);
     ud->u.cello.boost = 1.0;
 }
@@ -3560,7 +3724,7 @@ static bool kit_cello(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 6.0),
                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 6.0),
-                                   3, false, cello_s1_on_start, NULL, NULL, ud);
+                                   3, true, NULL, NULL, cello_s1_on_attack, ud);
     } else if (ud->skill_choice == 2) {
         ShKitBuffSpec sb;
         memset(&sb, 0, sizeof(sb));
@@ -3569,17 +3733,18 @@ static bool kit_cello(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                     sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 30.0),
                                     sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 15.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 25.0),
+                                    t6_dur(ctx->skill_bb, 25.0),
                                     &sb, cello_s2_on_start, cello_s2_on_end, cello_s2_on_tick, ud);
     } else {
         ShKitBuffSpec sb;
         memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 1.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
                                     sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 50.0),
                                     sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 35.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 30.0),
+                                    t6_dur(ctx->skill_bb, 30.0),
                                     &sb, cello_s3_on_start, cello_s3_on_end, cello_s3_on_tick, ud);
+        t6_set_trig_range(sk, T6_GRID_Y_8, 23);
     }
 
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_TICK, cello_on_tick, ud, 0);
@@ -3742,6 +3907,21 @@ static void nymph_on_elem_burst(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
     sh_kit_add_buff(b, u->slot, u->slot, "nymph:key", &kb);
 }
 
+static void nymph_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
+    (void)sk;
+    T6UnitData *ud = (T6UnitData *)user_data;
+    if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_3_3, 12);
+}
+
+static void nymph_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
+                            ShSkillEndReason reason, void *user_data) {
+    (void)sk; (void)reason;
+    T6UnitData *ud = (T6UnitData *)user_data;
+    if (ud) t6_restore_range(ud, b, u);
+}
+
 static bool kit_nymph(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     (void)b;
     T6UnitData *ud = t6_alloc_unit(ctx);
@@ -3780,12 +3960,14 @@ static bool kit_nymph(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 1.1);
         sb.aspd = sh_kit_bb_lookup(ctx->skill_bb, "attack_speed", 30.0);
         sb.max_targets = sh_kit_bb_lookup(ctx->skill_bb, "attack@max_target", 2.0) - 1.0;
-        sb.atk_scale_mul = sh_kit_bb_lookup(ctx->skill_bb, "attack@split_atk_scale", 0.85);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
-                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 35.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 20.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 25.0),
-                                    &sb, NULL, NULL, NULL, ud);
+        sb.atk_scale_mul = sh_kit_bb_lookup(ctx->skill_bb, "attack@split_atk_scale", 1.0);
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(
+            ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
+            sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 35.0),
+            sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 20.0),
+            t6_dur(ctx->skill_bb, 25.0),
+            &sb, nymph_s3_on_start, nymph_s3_on_end, NULL, ud);
+        t6_set_trig_range(sk, T6_GRID_3_3, 12);
     } else {
         sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 15.0),
@@ -4204,6 +4386,10 @@ static void rosmon_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void 
     (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_save_profile(ud, b, u);
+    if (u->ally_idx >= 0 && b->ally_ranges) {
+        b->ally_ranges[u->ally_idx].profile.no_attack = true;
+    }
     int32_t uslot = ud->slot;
     ShDir udir = (ShDir)u->dir;
     ud->u.rosmon.gear_cnt = 0;
@@ -4213,6 +4399,50 @@ static void rosmon_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void 
             ud->u.rosmon.gears[ud->u.rosmon.gear_cnt++] = gs;
         }
     }
+}
+
+static void rosmon_s3_on_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt, void *user_data) {
+    (void)sk; (void)dt;
+    T6UnitData *ud = (T6UnitData *)user_data;
+    if (!ud || !b || !u || !sh_kit_unit_up(u) || !t6_can_act(b, u)) return;
+    const ShUnitStats *us = sh_unit_stats_fast(b, u);
+    if ((us->flags & SH_FLAG_DISARM) || u->atk_cd > 1e-9) return;
+    /* S3: blocked enemies in range only, up to attack@max_target (2) */
+    int32_t all[SH_MAX_ENEMIES];
+    int32_t an = sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, SH_MAX_ENEMIES, false, true, all);
+    int32_t picked[4];
+    int32_t pn = 0;
+    int32_t max_t = ud->ip[1] > 0 ? ud->ip[1] : 2;
+    if (max_t > 4) max_t = 4;
+    for (int32_t i = 0; i < an && pn < max_t; i++) {
+        if (b->units[all[i]].blocked_by >= 0) picked[pn++] = all[i];
+    }
+    if (pn <= 0) return;
+    u->atk_cd = us->interval;
+    u->stat_attacks++;
+    double rad = (u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].profile.splash_radius > 0.0)
+                 ? b->ally_ranges[u->ally_idx].profile.splash_radius : 0.9;
+    for (int32_t i = 0; i < pn; i++) {
+        int32_t ts = picked[i];
+        if (!b->units[ts].alive) continue;
+        double tx = b->units[ts].x, ty = b->units[ts].y;
+        ShKitDmgOpts o;
+        sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, 1.0);
+        o.is_attack = true;
+        sh_kit_deal_splash(b, u->slot, tx, ty, rad, &o, false, true, 0, NULL);
+        /* Flinger aftershock (0.5x ATK) */
+        ShKitDmgOpts o2;
+        sh_kit_dmg_opts_default(&o2, SH_DMG_PHYS, 0.5);
+        o2.is_splash = true;
+        sh_kit_deal_splash(b, u->slot, tx, ty, rad, &o2, false, true, 0, NULL);
+    }
+}
+
+static void rosmon_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
+                             ShSkillEndReason reason, void *user_data) {
+    (void)sk; (void)reason;
+    T6UnitData *ud = (T6UnitData *)user_data;
+    if (ud) t6_restore_profile(ud, b, u);
 }
 
 static void rosmon_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
@@ -4272,15 +4502,16 @@ static bool kit_rosmon(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 0.0),
                                    true, NULL, rosmon_s1_on_attack, ud);
     } else if (ud->skill_choice == 3) {
+        ud->ip[1] = (int32_t)floor(sh_kit_bb_lookup(ctx->skill_bb, "attack@max_target", 2.0));
+        if (ud->ip[1] < 1) ud->ip[1] = 2;
         ShKitBuffSpec sb; memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.75);
         sb.bat_pct = t6_bat_of(sh_kit_bb_lookup(ctx->skill_bb, "base_attack_time", -0.5), t6_unit_bat(b, u), true);
-        sb.max_targets = sh_kit_bb_lookup(ctx->skill_bb, "attack@max_target", 2.0) - 1.0;
         sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                     sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 60.0),
                                     sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 30.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 30.0),
-                                    &sb, rosmon_s3_on_start, NULL, NULL, ud);
+                                    t6_dur(ctx->skill_bb, 30.0),
+                                    &sb, rosmon_s3_on_start, rosmon_s3_on_end, rosmon_s3_on_tick, ud);
     } else {
         ShKitBuffSpec sb; memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.55);
@@ -4437,9 +4668,8 @@ static void angel2_s2_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void 
 
 static void angel2_s2_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
                                 bool *io_no_ammo, void *user_data) {
-    (void)io_no_ammo;
-    T6UnitData *ud = (T6UnitData *)user_data;
-    if (ud && sk) t6_emit_ammo_used(b, ud->rt->bus, u->slot, sk->ammo_left - 1);
+    (void)sk; (void)b; (void)u; (void)io_no_ammo; (void)user_data;
+    /* Bullet 1 AMMO_USED is already emitted by kits_shared.c rt_on_attack */
 }
 
 static void angel2_s2_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
@@ -4498,7 +4728,7 @@ static void angel2_s3_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
     (void)io_no_ammo;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !sk) return;
-    t6_emit_ammo_used(b, ud->rt->bus, u->slot, sk->ammo_left - 1);
+    /* Bullet 1 AMMO_USED is emitted by kits_shared.c; emit bullets 2..5 here */
     for (int32_t i = 1; i < 5 && sk->ammo_left > 1; i++) {
         sk->ammo_left--;
         t6_emit_ammo_used(b, ud->rt->bus, u->slot, sk->ammo_left - 1);
@@ -4756,15 +4986,13 @@ static void lumen_s2_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *
 
 static void lumen_s3_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
                                bool *io_no_ammo, void *user_data) {
+    (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
     int32_t ab = lumen_pick_abnormal_ally(b, u);
     if (ab >= 0) {
-        const ShUnitStats *us = sh_unit_stats_fast(b, u);
-        sh_kit_heal(b, u->slot, ab, us->atk * ud->p[0], false, 0.0, false);
         sh_kit_cleanse_abnormal(b, ab);
         if (io_no_ammo) *io_no_ammo = false;
-        t6_emit_ammo_used(b, ud->rt->bus, u->slot, sk ? sk->ammo_left - 1 : 0);
     } else {
         if (io_no_ammo) *io_no_ammo = true;
     }
@@ -4796,18 +5024,27 @@ static void lumen_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
         }
     }
 
-    /* S3 forced heal on abnormal allies at full HP */
+    /* S3 forced heal on abnormal allies at full HP (only when no injured ally in range) */
     if (ud->is_default_skill && sh_kit_skill_active(ud->rt, u->slot) &&
         t6_can_act(b, u) && u->atk_cd <= 0.0 && !(sh_unit_stats_fast(b, u)->flags & SH_FLAG_DISARM)) {
-        int32_t ab = lumen_pick_abnormal_ally(b, u);
-        if (ab >= 0) {
-            const ShUnitStats *us = sh_unit_stats_fast(b, u);
-            sh_kit_heal(b, u->slot, ab, us->atk * ud->p[0], false, 0.0, false);
-            sh_kit_cleanse_abnormal(b, ab);
-            u->atk_cd = us->interval;
-            sh_kit_consume_ammo(ud->rt, u->slot);
-            ShSkillRuntime *sk = sh_kit_skill_rt(ud->rt, u->slot);
-            t6_emit_ammo_used(b, ud->rt->bus, u->slot, sk ? sk->ammo_left : 0);
+        int32_t allies[SH_MAX_ALLIES];
+        int32_t an = sh_kit_allies_in_range(b, u->slot, NULL, 0, false, false, allies, SH_MAX_ALLIES);
+        bool has_inj = false;
+        for (int32_t i = 0; i < an; i++) {
+            ShUnit *a = &b->units[allies[i]];
+            if (a->hp < sh_unit_stats_fast(b, a)->max_hp - 1e-9) { has_inj = true; break; }
+        }
+        if (!has_inj) {
+            int32_t ab = lumen_pick_abnormal_ally(b, u);
+            if (ab >= 0) {
+                const ShUnitStats *us = sh_unit_stats_fast(b, u);
+                sh_kit_heal(b, u->slot, ab, us->atk * ud->p[0], false, 0.0, false);
+                sh_kit_cleanse_abnormal(b, ab);
+                u->atk_cd = us->interval;
+                sh_kit_consume_ammo(ud->rt, u->slot);
+                ShSkillRuntime *sk = sh_kit_skill_rt(ud->rt, u->slot);
+                t6_emit_ammo_used(b, ud->rt->bus, u->slot, sk ? sk->ammo_left : 0);
+            }
         }
     }
 }
@@ -4974,6 +5211,8 @@ static void qiubai_s2_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void 
     (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_4_1, 5);
     ShKitDmgOpts o;
     sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, ud->p[2]);
     o.is_skill = true;
@@ -4993,17 +5232,22 @@ static void qiubai_s2_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
                              ShSkillEndReason reason, void *user_data) {
     (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
-    if (!ud || !b || !u || reason == SH_SK_END_DEATH || !u->alive) return;
-    ShKitDmgOpts o;
-    sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, ud->p[3]);
-    o.is_skill = true;
-    sh_kit_deal_in_range(b, u->slot, NULL, 0, &o, false, true, 0, NULL);
+    if (!ud || !b || !u) return;
+    if (reason != SH_SK_END_DEATH && u->alive) {
+        ShKitDmgOpts o;
+        sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, ud->p[3]);
+        o.is_skill = true;
+        sh_kit_deal_in_range(b, u->slot, NULL, 0, &o, false, true, 0, NULL);
+    }
+    t6_restore_range(ud, b, u);
 }
 
 static void qiubai_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
     (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_3_1, 10);
     t6_save_profile(ud, b, u);
     if (u->ally_idx >= 0 && b->ally_ranges) {
         b->ally_ranges[u->ally_idx].profile.dmg_type = SH_DMG_ARTS;
@@ -5032,6 +5276,7 @@ static void qiubai_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
     (void)sk; (void)reason;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_restore_range(ud, b, u);
     t6_restore_profile(ud, b, u);
     sh_kit_remove_buff_tag(b, u->slot, "qiubai:snow");
     ud->u.qiubai.snow_stacks = 0;
@@ -5085,18 +5330,6 @@ static void qiubai_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
             o.is_talent = true;
             sh_kit_deal_damage(b, u->slot, ts, &o);
             ud->u.qiubai.in_gap = false;
-        }
-    }
-
-    /* Native attack trigger for T1 & T2 */
-    if (u->stat_attacks > ud->last_attacks) {
-        ud->last_attacks = u->stat_attacks;
-        int32_t foes[4];
-        int32_t max_t = (u->ally_idx >= 0 && b->ally_ranges) ? b->ally_ranges[u->ally_idx].profile.max_targets : 1;
-        if (max_t > 4) max_t = 4;
-        int32_t fn = sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, max_t, true, false, foes);
-        for (int32_t i = 0; i < fn; i++) {
-            qiubai_trigger_talents(b, u, ud, foes[i]);
         }
     }
 
@@ -5160,20 +5393,23 @@ static bool kit_qiubai(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     } else if (ud->skill_choice == 2) {
         ShKitBuffSpec sb; memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.8);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
-                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 12.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 5.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 5.0),
-                                    &sb, qiubai_s2_on_start, qiubai_s2_on_end, qiubai_s2_on_tick, ud);
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(
+            ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_ATTACK,
+            sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 12.0),
+            sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 5.0),
+            t6_dur(ctx->skill_bb, 5.0),
+            &sb, qiubai_s2_on_start, qiubai_s2_on_end, qiubai_s2_on_tick, ud);
+        t6_set_trig_range(sk, T6_GRID_4_1, 5);
     } else {
         ShKitBuffSpec sb; memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.85);
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(
-            ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+            ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 45.0),
             sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 30.0),
-            sh_kit_bb_lookup(ctx->skill_bb, "duration", 30.0),
+            t6_dur(ctx->skill_bb, 30.0),
             &sb, qiubai_s3_on_start, qiubai_s3_on_end, NULL, ud);
+        t6_set_trig_range(sk, T6_GRID_3_1, 10);
         if (sk) sk->on_attack = qiubai_s3_on_attack;
     }
 
@@ -5264,16 +5500,21 @@ static void halo2_s2_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
 }
 
 static void halo2_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
-    (void)sk; (void)b; (void)u;
+    (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
-    if (ud) ud->u.halo2.lock_cnt = 0;
+    if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_Y_4, 19);
+    ud->u.halo2.lock_cnt = 0;
 }
 
 static void halo2_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
                             ShSkillEndReason reason, void *user_data) {
-    (void)sk; (void)b; (void)u; (void)reason;
+    (void)sk; (void)reason;
     T6UnitData *ud = (T6UnitData *)user_data;
-    if (ud) ud->u.halo2.lock_cnt = 0;
+    if (!ud) return;
+    t6_restore_range(ud, b, u);
+    ud->u.halo2.lock_cnt = 0;
 }
 
 static void halo2_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
@@ -5316,10 +5557,7 @@ static void halo2_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
             for (int32_t i = 0; i < kcnt; i++) {
                 ud->u.halo2.locks[i] = keep[i];
                 ud->u.halo2.lock_ids[i] = keep_ids[i];
-                sh_kit_apply_status(b, keep[i], u->slot, SH_STATUS_SLUGGISH, 0.8, 0.0);
             }
-        } else if (fn > 0) {
-            sh_kit_apply_status(b, foes[0], u->slot, SH_STATUS_SLUGGISH, 0.8, 0.0);
         }
     }
 
@@ -5469,11 +5707,13 @@ static bool kit_halo2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.80);
         sb.bat_pct = t6_bat_of(sh_kit_bb_lookup(ctx->skill_bb, "base_attack_time", 0.2), t6_unit_bat(b, u), false);
         sb.max_targets = (double)(ud->ip[3] - 1);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
-                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 40.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 25.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 25.0),
-                                    &sb, halo2_s3_on_start, halo2_s3_on_end, NULL, ud);
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(
+            ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
+            sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 40.0),
+            sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 25.0),
+            t6_dur(ctx->skill_bb, 25.0),
+            &sb, halo2_s3_on_start, halo2_s3_on_end, NULL, ud);
+        t6_set_trig_range(sk, T6_GRID_Y_4, 19);
     }
 
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_TICK, halo2_on_tick, ud, 0);
@@ -5524,6 +5764,21 @@ static bool nearl2_prev_kazimierz(const T6UnitData *ud, const ShUnit *u) {
     return ps >= 0 && ps != u->slot && t6_is_kazimierz(ud->rt, ps);
 }
 
+static void nearl2_s1_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
+    (void)sk;
+    T6UnitData *ud = (T6UnitData *)user_data;
+    if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_2_2, 3);
+}
+
+static void nearl2_s1_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
+                             ShSkillEndReason reason, void *user_data) {
+    (void)sk; (void)reason;
+    T6UnitData *ud = (T6UnitData *)user_data;
+    if (ud) t6_restore_range(ud, b, u);
+}
+
 static void nearl2_s2_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
@@ -5548,6 +5803,8 @@ static void nearl2_s2_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
 static void nearl2_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_2_1, 9);
     int32_t uslot = ud->slot;
     ShDir udir = (ShDir)u->dir;
     int32_t rs[8], cs[8];
@@ -5569,9 +5826,10 @@ static void nearl2_s3_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void 
 
 static void nearl2_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
                              ShSkillEndReason reason, void *user_data) {
-    (void)sk; (void)u; (void)reason;
+    (void)sk; (void)reason;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b) return;
+    if (u) t6_restore_range(ud, b, u);
     if (ud->u.nearl2.sun_slot >= 0 && t6_valid_slot(b, ud->u.nearl2.sun_slot) &&
         b->units[ud->u.nearl2.sun_slot].id == ud->u.nearl2.sun_id &&
         b->units[ud->u.nearl2.sun_slot].alive) {
@@ -5694,27 +5952,27 @@ static bool kit_nearl2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShKitBuffSpec sb; memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.85);
         sb.aspd = sh_kit_bb_lookup(ctx->skill_bb, "attack_speed", 40.0);
-        sb.range_extend = 1.0;
         sh_kit_setup_skill_toggle(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                   sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 40.0),
                                   sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 20.0),
-                                  0.0, &sb, NULL, NULL, NULL, ud);
+                                  0.0, &sb, nearl2_s1_on_start, nearl2_s1_on_end, NULL, ud);
     } else if (ud->skill_choice == 2) {
         ShKitBuffSpec sb; memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 1.6);
         sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_NEVER, SH_SP_NONE,
-                                    0.0, 0.0, sh_kit_bb_lookup(ctx->skill_bb, "duration", 22.0),
+                                    0.0, 0.0, t6_dur(ctx->skill_bb, 22.0),
                                     &sb, nearl2_s2_on_start, nearl2_s2_on_end, NULL, ud);
     } else {
         ShKitBuffSpec sb; memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 1.4);
         sb.def_pct = sh_kit_bb_lookup(ctx->skill_bb, "def", 1.0);
-        sb.range_extend = 1.0;
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
-                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 35.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 20.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 25.0),
-                                    &sb, nearl2_s3_on_start, nearl2_s3_on_end, NULL, ud);
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(
+            ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
+            sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 35.0),
+            sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 20.0),
+            t6_dur(ctx->skill_bb, 25.0),
+            &sb, nearl2_s3_on_start, nearl2_s3_on_end, NULL, ud);
+        t6_set_trig_range(sk, T6_GRID_2_1, 9);
     }
 
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_TICK, nearl2_on_tick, ud, 0);
@@ -5905,9 +6163,19 @@ static void whitw2_s1_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
 }
 
 static void whitw2_s2_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
-    (void)sk; (void)b; (void)u;
+    (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
-    if (ud) ud->u.whitw2.hunt_cnt = 0;
+    if (!ud || !b || !u) return;
+    t6_save_range(ud, b, u);
+    t6_set_range(b, u, T6_GRID_3_18, 14);
+    ud->u.whitw2.hunt_cnt = 0;
+}
+
+static void whitw2_s2_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
+                             ShSkillEndReason reason, void *user_data) {
+    (void)sk; (void)reason;
+    T6UnitData *ud = (T6UnitData *)user_data;
+    if (ud) t6_restore_range(ud, b, u);
 }
 
 static void whitw2_s2_on_attack(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
@@ -6076,6 +6344,26 @@ static void whitw2_on_skill_start(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
     sh_kit_add_buff(b, ctx->unit_slot, u->slot, "whitw2:honor", &hb);
 }
 
+static void whitw2_on_attack(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
+    T6UnitData *ud = (T6UnitData *)user_ctx;
+    ShUnit *u = t6_unit_of(ud, b);
+    if (!u || !ctx || (ctx->source_slot != u->slot && ctx->unit_slot != u->slot)) return;
+    /* Mech-Accord base drone: 1 drone hit alongside each normal attack (not during S2/S3, which have their own drones) */
+    if ((ud->skill_choice == 2 || ud->skill_choice == 3) && sh_kit_skill_active(ud->rt, u->slot)) return;
+    int32_t tgt = (t6_valid_slot(b, ctx->target_slot) && b->units[ctx->target_slot].side == SH_SIDE_ENEMY &&
+                   b->units[ctx->target_slot].alive) ? ctx->target_slot : -1;
+    if (tgt < 0 && sh_kit_pick_n_targets(b, u->slot, NULL, 0, SH_SORT_NEAREST_GOAL, 1, true, false, &tgt) <= 0) return;
+    int32_t drones = (ud->u.whitw2.wolf_stage >= 3) ? 2 : 1;
+    double fmax_val = ud->u.whitw2.base_funnel_max * (ud->u.whitw2.wolf_stage >= 1 ? ud->p[7] : 1.0);
+    for (int32_t di = 0; di < drones && b->units[tgt].alive; di++) {
+        double sc = sh_kit_funnel_step(ud->rt, b, u->slot, b->units[tgt].id,
+                                       SH_FUNNEL_INIT_DEFAULT, SH_FUNNEL_DELTA_DEFAULT, fmax_val);
+        ShKitDmgOpts o;
+        sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, sc);
+        sh_kit_deal_damage(b, u->slot, tgt, &o);
+    }
+}
+
 static bool kit_whitw2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     T6UnitData *ud = t6_alloc_unit(ctx);
     if (!ud) return false;
@@ -6116,11 +6404,12 @@ static bool kit_whitw2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShKitBuffSpec sb; memset(&sb, 0, sizeof(sb));
         sb.atk_pct = sh_kit_bb_lookup(ctx->skill_bb, "atk", 0.90);
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(
-            ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+            ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 30.0),
             sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 15.0),
-            sh_kit_bb_lookup(ctx->skill_bb, "duration", 20.0),
-            &sb, whitw2_s2_on_start, NULL, NULL, ud);
+            t6_dur(ctx->skill_bb, 20.0),
+            &sb, whitw2_s2_on_start, whitw2_s2_on_end, NULL, ud);
+        t6_set_trig_range(sk, T6_GRID_3_18, 14);
         if (sk) sk->on_attack = whitw2_s2_on_attack;
     } else {
         ShKitBuffSpec sb; memset(&sb, 0, sizeof(sb));
@@ -6128,10 +6417,11 @@ static bool kit_whitw2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
                                     sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 45.0),
                                     sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 30.0),
-                                    sh_kit_bb_lookup(ctx->skill_bb, "duration", 40.0),
+                                    t6_dur(ctx->skill_bb, 40.0),
                                     &sb, whitw2_s3_on_start, whitw2_s3_on_end, whitw2_s3_on_tick, ud);
     }
 
+    t6_hook_on(ctx->rt, u->slot, SH_HOOK_ATTACK, whitw2_on_attack, ud, 0);
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_TICK, whitw2_on_tick, ud, 0);
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_DAMAGED, whitw2_on_damaged, ud, 0);
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_DEPLOY, whitw2_on_deploy, ud, 0);
@@ -6194,9 +6484,8 @@ static void blkkgt_s2_on_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void 
     (void)sk;
     T6UnitData *ud = (T6UnitData *)user_data;
     if (!ud || !b || !u) return;
-    static const int32_t k_front[4] = { 0, 0, 0, 1 };
     int32_t foes[SH_MAX_ENEMIES];
-    int32_t fn = sh_kit_pick_n_targets(b, u->slot, k_front, 2, SH_SORT_NEAREST_GOAL,
+    int32_t fn = sh_kit_pick_n_targets(b, u->slot, T6_GRID_1_4, 6, SH_SORT_NEAREST_GOAL,
                                        ud->ip[0], false, true, foes);
     ud->u.blkkgt.dgb_finale = true; /* skill active prob boost */
     for (int32_t i = 0; i < fn; i++) {
@@ -6342,7 +6631,7 @@ static bool kit_blkkgt(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ud->p[7]  = sh_kit_talent_bb(u, 0, "atk_scale", 1.45);
     ud->p[8]  = sh_kit_talent_bb(u, 0, "not_combat", 5.0);
     ud->p[9]  = sh_kit_talent_bb(u, 1, "def_penetrate", 0.25);
-    ud->p[10] = sh_kit_trait_bb(u, "damage_scale", 1.10);
+    ud->p[10] = sh_kit_trait_bb(u, "damage_scale", 1.0);
     ud->p[12] = sh_kit_talent_bb(u, 1, "not_combat", 0.0);
     ud->p[13] = sh_kit_bb_lookup(ctx->skill_bb, "prob", 1.0);
 
@@ -6355,21 +6644,24 @@ static bool kit_blkkgt(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     }
 
     if (ud->skill_choice == 1) {
-        sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
+        ShSkillRuntime *sk = sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_SKILL_RANGE, SH_SP_ATTACK,
                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 5.0),
                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 0.0),
                                    true, NULL, blkkgt_s1_on_attack, ud);
+        t6_set_trig_range(sk, SH_KIT_GRID_NINE, 9);
     } else if (ud->skill_choice == 2) {
-        sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
+        ShSkillRuntime *sk = sh_kit_setup_skill_charges(ctx->rt, u->slot, SH_TRIG_SKILL_RANGE, SH_SP_ATTACK,
                                    sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 8.0),
                                    sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 4.0),
                                    2, false, blkkgt_s2_on_start, NULL, NULL, ud);
+        t6_set_trig_range(sk, T6_GRID_1_4, 6);
     } else {
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_CUSTOM_RANGE, SH_SP_ATTACK,
                                     sh_kit_bb_lookup(ctx->skill_bb, "sp_cost", 20.0),
                                     sh_kit_bb_lookup(ctx->skill_bb, "init_sp", 15.0),
                                     (double)ud->ip[3] * ud->p[2],
                                     NULL, blkkgt_s3_on_start, blkkgt_s3_on_end, blkkgt_s3_on_tick, ud);
+        t6_set_trig_range(sk, T6_STORM_GRID, 13);
     }
 
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_TICK, blkkgt_on_tick, ud, 0);
