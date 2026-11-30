@@ -28,6 +28,7 @@ extern "C" {
 #define SH_SERVER_HARD_BUFFER_BYTES    (16u * 1024u * 1024u)
 #define SH_SERVER_HEARTBEAT_SLICES     30u
 #define SH_SERVER_HEARTBEAT_TICK_MS    1000u
+#define SH_SERVER_MATCH_TICK_MS        33u
 #define SH_SERVER_HTTP_MAX_HEADER      8192u
 #define SH_SERVER_SUBPROTO_MAX         128u
 
@@ -63,6 +64,7 @@ typedef struct ShServerConfig {
     const char            *bind_host;          /* NULL / "" / "any" -> INADDR_ANY; "localhost" -> loopback */
     uint16_t               port;               /* 0 -> OS ephemeral port */
     const char            *public_dir;         /* Optional static asset directory (NULL disables static files) */
+    const char            *data_dir;           /* Optional game data directory (NULL uses built-in synthetic data) */
     uint32_t               max_conns;          /* 0 -> SH_SERVER_DEFAULT_MAX_CONNS (16384) */
     uint32_t               worker_threads;     /* Optional worker thread hint */
     size_t                 ws_max_payload;     /* 0 -> 64 KiB */
@@ -70,6 +72,7 @@ typedef struct ShServerConfig {
     size_t                 hard_buffer_bytes;  /* 0 -> 16 MiB (hard disconnect threshold) */
     uint32_t               heartbeat_slices;   /* 0 -> 30 slices */
     uint32_t               heartbeat_tick_ms;  /* 0 -> 1000 ms per slice (30s full cycle) */
+    uint32_t               match_tick_ms;      /* 0 -> 33 ms (~30 Hz live match reactor tick) */
     bool                   reuse_port;         /* Enable SO_REUSEPORT */
     bool                   bind_loopback;      /* Force INADDR_LOOPBACK when bind_host is NULL */
     bool                   disable_rate_limit; /* Disable per-connection token bucket (for benchmarks) */
@@ -91,6 +94,10 @@ typedef struct ShServerStats {
     uint32_t rooms;
     uint32_t listed_rooms;
     uint32_t queue_entries;
+    uint32_t active_matches;
+    bool     data_loaded;
+    uint32_t stages;
+    uint32_t chess;
     uint64_t total_accepted;
     uint64_t rx_frames;
     uint64_t tx_frames;

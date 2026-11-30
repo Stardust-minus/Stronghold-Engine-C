@@ -40,7 +40,12 @@ include/stronghold/
   sh_match.h       Bit-exact SharedPool / SharedItemPool / static split, prep economy, CRC32 checkpoints
   sh_bot.h         Bitmask formation contact repair & zero-IPC parallel rehearsal engine
   sh_wire.h        Shared ShGameData registry & zero-alloc b.snap / b.ev / b.damage / b.sync / b.ext emitters
-  sh_server.h      Standalone Linux epoll WebSocket + HTTP sendfile + Coop Lobby server API
+  sh_data.h        Zero-dep pure-C23 data/*.json loader & lock-free shared ShDataStore (7.55 MB)
+  sh_content.h     Stage devices (airflow/crate/turret/salt-cannon/mound), genericKit & zero-JS Plugin DSL VM
+  sh_content_rules.h  Official enemies, bosses, 8 core + 22 addon bonds, items, garrisons, bands & choices
+  sh_kits.h        Official 22 token archetypes, shared kit primitives & native C23 operator kit registry
+  sh_live_match.h  Zero-Node 9-phase live match state machine, 16 g.* commands, AI bot turns & wire emitters
+  sh_server.h      Standalone Linux epoll WebSocket + HTTP sendfile + Coop Lobby + LiveMatch server API
 
 src/
   core/
@@ -66,8 +71,16 @@ src/
     match_pool.c   SharedPool, SharedItemPool, dealByTier/splitPoolGroup, prep economy, CRC32 checkpoints
     bot_engine.c   7-word 399-tile bitmask formation contact repair & 64-tick pruned parallel rehearsal
     combat_wire.c  Shared ShGameData + fast custom fixed-point b.snap/b.ev/b.damage/b.sync/b.ext encoders
-    epoll_server.c Embedded SHA-1/Base64 RFC 6455 handshake, epoll reactor, sendfile static server, 30-slice heartbeat
-  server_main.c    Standalone CLI server executable (`build/stronghold_server`)
+    data_loader.c  Zero-dep RFC 8259 arena JSON loader for all 12 official data/*.json files + SPFA prewarm
+    content_core.c Stage devices (airflow/crate/turret/salt-cannon/mound) & blackboard genericKit/genericTalents
+    content_dsl.c  Zero-JS Plugin DSL sandbox VM (12 triggers/6 conds/12 actions/8000 budget/anti-reentrancy)
+    content_enemies.c  Global enemy & boss_1..10 dispatcher (reborn prio 1000, erosion immunity, parts)
+    content_rules.c    8 core + 22 addon bonds, items (fatal/revive prio), garrisons (weakness), bands, choices
+    content_tokens.c   All 22 official token IDs & 7 full token runtimes (heal drone, clone copy, mines, Yan Guard)
+    content_kits.c     Shared kit primitives & 28 native C23 operator kit archetypes + 282-chess fallback
+    live_match.c   Complete 9-phase zero-Node live match engine, 16 g.* commands, AI bot turns & CRC32 checkpoints
+    epoll_server.c Embedded SHA-1/Base64 RFC 6455 handshake, epoll reactor, sendfile static server, 30 Hz live matches
+  server_main.c    Standalone CLI server executable (`build/stronghold_server --data <dir> --public <dir>`)
   bindings/
     napi/addon.c   Zero-dependency Node.js N-API 8 bindings
     wasm/wasm_exports.c  48 freestanding browser local-replica WASM exports

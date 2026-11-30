@@ -761,7 +761,7 @@ const ShFlowField *sh_grid_flow_field_ro(const ShGrid *g, int32_t er, int32_t ec
                                          bool allow_diagonal, bool ignore_obstacles) {
     if (!g || !g->cache_fields || g->cache_count <= 0) return NULL;
     int32_t dest = sh_grid_in_bounds(er, ec) ? (er * SH_COLS + ec) : -1;
-    int32_t key = (dest + 1) * 4 + (allow_diagonal ? 2 : 0) + (ignore_obstacles ? 1 : 0);
+    int32_t key = (dest << 2) | (allow_diagonal ? 2 : 0) | (ignore_obstacles ? 1 : 0);
     for (int32_t i = 0; i < g->cache_count; i++) {
         if (g->cache_keys[i] == key && g->cache_fields[i].version == g->version) {
             return &g->cache_fields[i];

@@ -24,18 +24,23 @@ All simulation, match pool, bot, and wire translation units compile with `-ffp-c
 - **Full Official `Stronghold-Protocol` Golden Corpus Replay (`GOLDEN_FULL=1 GOLDEN_ALL_MATCHES=1`, live C23 `detmath` + `Grid` SPFA adapters)**:
   - **`291 / 291` scenarios across all 6 families (`fields=22`, `standins=10`, `diy=143`, `bonds=46`, `roster=49`, `matches=21`): `diffs = 0`**!
   - **450 real `Match` `m.public`/`m.private` frames** via C23 `js/adapters/stateTransport.js` → official `StateReceiver`: **`diffs = 0`** (**87.3%** wire savings).
-- **Full Pure-C23 Test Suite (14/14 suites PASSED, ASan+UBSan clean)**:
+- **Full Pure-C23 Test Suite (19/19 suites PASSED, ASan+UBSan+LSan clean)**:
   - `test_core` (sim, lazy CoW grid, `ShWaveTemplate`, route recycling, zero-malloc `sh_battle_reset`)
   - `test_hooks` (**9/9** — 47-event priority hook bus, `MAX_HOOK_DEPTH`, `(due, seq)` scheduler + `holdsBattle`, `reduction_group`, `loseHp`, `epResistance`, `APOPTOSIS`/`EROSION`/`NECROSIS`, `COLD→FREEZE`, `LEVITATE`, `applyStrongest`)
   - `test_mechanics` (**9/9** — exact `forceLevel`/`PUSH_TILES_EFFECT` displacement, 10-tile 90° fear fan & 5-step BFS, attract, `portalPickup`, all 6 stage tile terrains & destructible crates)
   - `test_skills` (**14/14** — `duration`/`ammo`/`charges`/`toggle`/`passive`/`instant`/`TAKE_DAMAGE`/`overdrive` skills + all 10 profession archetypes: boomerang, chain, medic modes, drone ramp, mystic, dollkeeper, musha/reaper, merchant, bard, fortress)
+  - `test_data` (direct zero-dep `data/*.json` loader: **13 stages + 156 prewarmed SPFA flow fields, 38 waves, 249 enemies, 282 chess, 23 bonds, 115 items, 40 bands, 10 bosses, 22 tokens, 249 garrisons** loaded in **14.5 ms**, **7.55 MB** shared immutable RAM)
+  - `test_content_core` (**15/15** — airflow/crate/turret/salt-cannon/mound stage devices, blackboard `genericKit`/`genericTalents`, zero-JS Plugin DSL VM with 8,000 budget & anti-reentrancy)
+  - `test_content_rules` (**11/11** — enemy/boss dispatcher, `reborn` prio 1000, revive chain `13 > 12 > 11 > 10`, fatal chain `20 > -99 > -100`, all 8 core + 22 addon bonds, items, garrisons, bands, choices)
+  - `test_kits` (**12/12** — all 22 official token archetypes incl. heal drone, Muelsyse clone copy, mines, Vigil wolf, Yan Guard + 28 native C23 operator kit archetypes & 282-chess zero-error resolution)
+  - `test_live_match` (**417/417** — complete 9-phase `ShLiveMatch` + 16 `g.*` JSON commands + native C AI bots + `ShStateDelta` + CRC-32 checkpoints; **100 full 5-round 4p bot matches in 0.185 s = 541 matches/s, 6.06 MiB RSS**)
   - `test_pool` (**312/312** — NUMA work-stealing pool + AVX2/FMA RL kernels `<1e-5` maxErr)
   - `test_lobby` (**11/11** — O(1) caps, room invariants, 40-trial brute-force DP matchmaking oracle, `ClusterDirectory`)
   - `test_net` (**12/12** — AVX2 WS mask, RFC 6455, UTF-8, `wsLanes` ring/merge/gap, `stateDelta` verified vs `shared/stateDelta.js` `StateReceiver`, `OP.FANOUT`)
   - `test_match_pool` (**114,590/114,590** — exact Mulberry32 `SharedPool`/`SharedItemPool`/`splitPoolGroup`, prep economy, CRC32 flat checkpoints)
   - `test_bot` (**96/96** — bitmask contact repair, 64-tick early prune, boss leak formula, 1T/4T rehearsal parity)
   - `test_wire` (**4,094/4,094** — `ShGameData` + wire-exact `b.snap`/`b.ev`/`b.damage`/`b.sync`/`b.ext` verified via `JSON.parse`)
-  - `test_server` (**214/214** — live TCP loopback `epoll` WS handshake, `sendfile` static serving, coop lobby/matchmaker E2E, zero fd leaks)
+  - `test_server` (**324/324** — live TCP loopback zero-Node E2E: WS handshake, `sendfile` static serving, coop lobby/matchmaker, AND full live match from `room.start` → `g.*` prep → 30 Hz `COMBAT` `b.snap`/`b.sync` → `m.result` → post-match lobby with official 13-stage/282-chess `data/*.json`, **0 fd leaks**)
 
 ### 2. Head-to-Head Speedups (JS vs Pure C23 `AVX2`, Pinned CPUs)
 | Workload | JS (`c6f76bcd4`) | Pure C23 | Speedup |
@@ -87,14 +92,22 @@ bash scripts/build.sh
 #   build/bench_{throughput,lobby,net,bot}
 ```
 
-### Run Standalone Pure-C23 Server
+### Run Standalone Zero-Node Pure-C23 Server
 ```bash
-./build/stronghold_server --port 3000 --public /path/to/Stronghold-Protocol/public --max-conns 16384
+./build/stronghold_server \
+  --port 3000 \
+  --data /path/to/Stronghold-Protocol/data \
+  --public /path/to/Stronghold-Protocol/public \
+  --max-conns 16384 \
+  --threads 16
 ```
 
 ### Run Full Verification & Benchmarks
 ```bash
-for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire test_hooks test_mechanics test_skills test_server; do
+export SP_DATA_DIR=/path/to/Stronghold-Protocol/data
+for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire \
+         test_hooks test_mechanics test_skills test_data test_content_core \
+         test_content_rules test_kits test_live_match test_server; do
   ./build/$t
 done
 SP_ROOT=/path/to/Stronghold-Protocol node test/parity/run_parity.mjs

@@ -1,0 +1,326 @@
+#ifndef STRONGHOLD_SH_LIVE_MATCH_H
+#define STRONGHOLD_SH_LIVE_MATCH_H
+
+/* =========================================================================
+ * sh_live_match.h — Pure C23 Zero-Node Live Match Runtime & Native AI Bot
+ *                   Turn Planner
+ *
+ * Drives a complete Stronghold Protocol match end-to-end with zero V8/Node:
+ *   INFO_CHECK -> BAND_DRAFT -> SP_DRAFT -> ROUND_START -> PREP -> COMBAT
+ *   -> SETTLE -> (next round / BOSS) -> RESULT -> ENDED
+ *
+ * Composes:
+ *   - ShMatchState   (shared pools, item pools, economy, shop/hand/bench/board,
+ *                     bonds, interest, CRC-32 checkpoints)
+ *   - ShBattle       (per-player deterministic combat + optional ShBattlePool)
+ *   - ShWireTracker  + ShEventRing + ShGameData (b.snap/b.sync/b.damage/b.ev/b.ext)
+ *   - ShBot          (native AI economy + sh_bot_refine_formation contact repair)
+ *   - ShStateDelta   (automatic m.public / m.private delta compression)
+ * ========================================================================= */
+
+#include "stronghold/sh_bot.h"
+#include "stronghold/sh_match.h"
+#include "stronghold/sh_net.h"
+#include "stronghold/sh_pool.h"
+#include "stronghold/sh_sim.h"
+#include "stronghold/sh_wire.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* =========================================================================
+ * Constants, Phases, Commands & Error Codes
+ * ========================================================================= */
+
+#define SH_EMIT_ALL                 (-1)
+
+#define SH_LIVE_CHECKPOINT_MAGIC    UINT32_C(0x53484C4D) /* "SHLM" */
+#define SH_LIVE_CHECKPOINT_VERSION  UINT32_C(1)
+
+typedef enum ShMatchPhase {
+    SH_PHASE_INFO_CHECK  = 0,
+    SH_PHASE_BAND_DRAFT  = 1,
+    SH_PHASE_SP_DRAFT    = 2,
+    SH_PHASE_ROUND_START = 3,
+    SH_PHASE_PREP        = 4,
+    SH_PHASE_COMBAT      = 5,
+    SH_PHASE_SETTLE      = 6,
+    SH_PHASE_RESULT      = 7,
+    SH_PHASE_ENDED       = 8
+} ShMatchPhase;
+
+typedef enum ShMatchCmdType {
+    SH_CMD_NONE         = 0,
+    SH_CMD_PICK_BAND    = 1,
+    SH_CMD_PICK_SP      = 2,
+    SH_CMD_PICK_CHOICE  = 3,
+    SH_CMD_SHOP_REFRESH = 4,
+    SH_CMD_SHOP_BUY     = 5,
+    SH_CMD_SHOP_LOCK    = 6,
+    SH_CMD_SELL         = 7,
+    SH_CMD_BUY_XP       = 8,
+    SH_CMD_PLACE_UNIT   = 9,
+    SH_CMD_MOVE_UNIT    = 10,
+    SH_CMD_RECALL_UNIT  = 11,
+    SH_CMD_EQUIP_ITEM   = 12,
+    SH_CMD_READY        = 13,
+    SH_CMD_SET_SPEED    = 14,
+    SH_CMD_WATCH        = 15,
+    SH_CMD_LEAVE        = 16
+} ShMatchCmdType;
+
+typedef enum ShLiveErr {
+    SH_LIVE_OK                =   0,
+    SH_LIVE_ERR_INVALID_ARG   =  -1,
+    SH_LIVE_ERR_INVALID_SEAT  =  -2,
+    SH_LIVE_ERR_ELIMINATED    =  -3,
+    SH_LIVE_ERR_BAD_SLOT      =  -4,
+    SH_LIVE_ERR_SOLD_OUT      =  -5,
+    SH_LIVE_ERR_NO_GOLD       =  -6,
+    SH_LIVE_ERR_HAND_FULL     =  -7,
+    SH_LIVE_ERR_MAX_LEVEL     =  -8,
+    SH_LIVE_ERR_BAD_TARGET    =  -9,
+    SH_LIVE_ERR_ILLEGAL_TILE  = -10,
+    SH_LIVE_ERR_DEPLOY_CAP    = -11,
+    SH_LIVE_ERR_BUF_TOO_SMALL = -12,
+    SH_LIVE_ERR_CORRUPT       = -13,
+    SH_LIVE_ERR_WRONG_PHASE   = -14,
+    SH_LIVE_ERR_BAD_CMD       = -15,
+    SH_LIVE_ERR_BAD_JSON      = -16,
+    SH_LIVE_ERR_EQUIP_FULL    = -17,
+    SH_LIVE_ERR_OOM           = -18
+} ShLiveErr;
+
+/* Returns canonical wire phase name ("INFO_CHECK", ..., "RESULT", "ENDED"). */
+SH_API const char *sh_phase_name(ShMatchPhase phase);
+
+/* =========================================================================
+ * Callbacks & Command Payload
+ * ========================================================================= */
+
+/* Wire frame output sink invoked by sh_live_match_tick.
+ * target_seat_or_all == SH_EMIT_ALL (-1) means broadcast to all seats;
+ * otherwise [0..num_players-1] is a targeted seat frame. */
+typedef void (*ShMatchEmitFn)(
+    void *ctx,
+    int32_t target_seat_or_all,
+    const char *msg_type,
+    const char *json_ptr,
+    size_t json_len);
+
+/* Optional custom enemy wave injector invoked before starting each battle. */
+typedef void (*ShLiveWaveFn)(
+    void *ctx,
+    int32_t round,
+    bool is_boss_round,
+    int32_t seat,
+    ShBattle *battle);
+
+typedef struct ShMatchCmd {
+    ShMatchCmdType type;
+    int32_t        seat;
+    int32_t        slot;       /* shop slot, band/sp/choice id, or watch target seat */
+    uint32_t       uid;        /* unit uid (or item uid for SH_CMD_EQUIP_ITEM) */
+    uint32_t       target_uid; /* target chess uid for SH_CMD_EQUIP_ITEM */
+    int32_t        r;          /* target board row (SH_BOARD_R0..SH_BOARD_R1) */
+    int32_t        c;          /* target board col (SH_BOARD_C0..SH_BOARD_C1) */
+    uint8_t        dir;        /* ShDir (0..3) */
+    int32_t        value;      /* speed (1/2/4), lock (-1 toggle, 0 off, 1 on), ready (0/1) */
+} ShMatchCmd;
+
+/* =========================================================================
+ * Per-Seat Runtime State & Match Configuration
+ * ========================================================================= */
+
+typedef struct ShLiveSeat {
+    int32_t        band_id;        /* -1 until picked */
+    int32_t        sp_id;          /* -1 until picked */
+    int32_t        choice_id;      /* -1 until picked */
+    int32_t        watch_seat;     /* seat currently spectated (defaults to own seat) */
+    bool           left;           /* true if player issued SH_CMD_LEAVE */
+    bool           battle_done;    /* current round battle completion flag */
+    bool           has_socket;     /* bound to an ShStateDelta socket_id */
+    uint32_t       socket_id;
+    int32_t        last_snap_tick;
+    int32_t        last_sync_tick;
+    int32_t        prev_killed;
+    int32_t        prev_leaked;
+    double         prev_boss_hp;
+    int32_t        total_kills;
+    int32_t        total_leaks;
+    double         total_boss_dmg;
+    int32_t        rounds_won;
+    int32_t        rounds_lost;
+    int32_t        bot_refine_moves; /* cumulative sh_bot_refine_formation accepted moves */
+    ShBattleResult last_result;
+} ShLiveSeat;
+
+typedef struct ShLiveMatchConfig {
+    uint32_t                     match_id;
+    uint32_t                     seed;
+    int32_t                      num_players;        /* 1..SH_MAX_PLAYER_CAPACITY */
+    const uint32_t              *player_ids;         /* optional [num_players] */
+    const uint8_t               *is_bot_flags;       /* optional [num_players] */
+    const ShMatchCatalog        *catalog;            /* required */
+    const ShSharedItemPool      *init_item_pool;     /* optional */
+    const uint8_t               *banned_chess_flags; /* optional */
+
+    /* Optional shared read-only combat resources (zero-copy across matches) */
+    const ShGameData            *gd;
+    const int32_t               *chess_def_ids;      /* optional [catalog->num_chess] */
+    const ShGrid                *shared_grid;        /* optional prewarmed ShGrid */
+    const ShWaveTemplate        *shared_wave;        /* optional default wave */
+    const ShWaveTemplate        *boss_wave;          /* optional boss round wave */
+    const ShWaveTemplate *const *round_waves;        /* optional [round_wave_count] */
+    int32_t                      round_wave_count;
+    ShLiveWaveFn                 wave_fn;            /* optional custom wave builder */
+    void                        *wave_ctx;
+
+    /* Optional concurrency & wire delta subsystems */
+    ShBattlePool                *battle_pool;        /* optional parallel ShBattlePool */
+    ShStateDelta                *state_delta;        /* optional ShStateDelta compressor */
+
+    /* Match rules & pacing */
+    int32_t                      max_rounds;         /* default 5 */
+    int32_t                      boss_round;         /* default max_rounds (0 = none) */
+    int32_t                      team_lp;            /* <= 0 uses catalog default_hp */
+    double                       shared_boss_hp;     /* <= 0 defaults to 12000 * num_players */
+    int32_t                      num_bands;          /* default 4 */
+    int32_t                      num_sps;            /* default 4 */
+    double                       snap_hz;            /* default 10.0 */
+    double                       battle_time_limit;  /* default 90.0s */
+    int32_t                      max_ticks_per_step; /* default 300 (<= 0 unlimited) */
+
+    /* Phase timers (ms, <= 0 uses sensible defaults) */
+    int64_t                      info_check_ms;      /* default 3000 */
+    int64_t                      band_draft_ms;      /* default 15000 */
+    int64_t                      sp_draft_ms;        /* default 15000 */
+    int64_t                      prep_ms;            /* default 45000 */
+    int64_t                      combat_timeout_ms;  /* default 180000 */
+    int64_t                      result_ms;          /* default 5000 */
+    int64_t                      start_ms;           /* initial timestamp */
+} ShLiveMatchConfig;
+
+typedef struct ShLiveMatch {
+    ShMatchState           match;
+    ShLiveMatchConfig      cfg;
+
+    ShMatchPhase           phase;
+    int32_t                round;
+    int32_t                max_rounds;
+    int32_t                boss_round;
+    int64_t                phase_started_ms;
+    int64_t                phase_deadline_ms;
+    int64_t                last_tick_ms;
+    double                 combat_accum_ms;
+    int32_t                combat_speed;       /* 1, 2, or 4 */
+    int32_t                team_lp;
+    int32_t                team_max_lp;
+    double                 shared_boss_hp;
+    double                 shared_boss_max_hp;
+    uint64_t               seq;
+    bool                   dirty_public;
+    uint32_t               dirty_private_mask;
+    bool                   victory;
+    bool                   result_emitted;
+    int32_t                rounds_passed;
+    uint32_t               match_seed;
+
+    ShLiveSeat             seats[SH_MAX_PLAYER_CAPACITY];
+    ShBattle              *battles[SH_MAX_PLAYER_CAPACITY];
+
+    ShWireTracker          wire;
+    ShEventRing            events;
+
+    const ShGameData      *gd;
+    int32_t                chess_def_ids[SH_MAX_CHESS_DEFS];
+    bool                   has_chess_def_ids;
+    const ShGrid          *shared_grid;
+    ShGrid                *owned_default_grid;
+    const ShWaveTemplate  *shared_wave;
+    const ShWaveTemplate  *boss_wave;
+    ShBattlePool          *battle_pool;
+    ShStateDelta          *state_delta;
+
+    /* Reusable scratch buffer for wire frame emission */
+    char                  *emit_buf;
+    size_t                 emit_buf_cap;
+} ShLiveMatch;
+
+/* =========================================================================
+ * Lifecycle API
+ * ========================================================================= */
+
+SH_API void          sh_live_match_config_default(ShLiveMatchConfig *cfg);
+SH_API ShLiveErr     sh_live_match_init(ShLiveMatch *lm, const ShLiveMatchConfig *cfg);
+SH_API void          sh_live_match_deinit(ShLiveMatch *lm);
+SH_API ShLiveMatch  *sh_live_match_create(const ShLiveMatchConfig *cfg);
+SH_API void          sh_live_match_destroy(ShLiveMatch *lm);
+
+/* Optional socket binding for ShStateDelta integration */
+SH_API void          sh_live_match_bind_socket(ShLiveMatch *lm, int32_t seat, uint32_t socket_id);
+SH_API void          sh_live_match_unbind_socket(ShLiveMatch *lm, int32_t seat);
+
+/* =========================================================================
+ * C2S Command Execution & Direct Raw JSON g.* Routing
+ * ========================================================================= */
+
+SH_API ShLiveErr     sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64_t now_ms);
+SH_API ShLiveErr     sh_live_match_parse_cmd_json(const char *json, size_t len, int32_t seat,
+                                                  ShMatchCmd *out_cmd);
+SH_API ShLiveErr     sh_live_match_handle_json(ShLiveMatch *lm, int32_t seat,
+                                               const char *json, size_t len, int64_t now_ms);
+
+/* =========================================================================
+ * Native Pure-C23 AI Bot Turn Planner
+ * ========================================================================= */
+
+/* Runs AI decisions for all alive non-ready bots in the current phase
+ * (BAND_DRAFT, SP_DRAFT, INFO_CHECK, PREP). During PREP, executes full
+ * economy + shop + star-up + equip + deploy + sh_bot_refine_formation + ready.
+ * Returns number of bots that acted. */
+SH_API int32_t       sh_live_match_run_bots(ShLiveMatch *lm, int64_t now_ms);
+
+/* =========================================================================
+ * Real-Time Match & Combat Stepper
+ * ========================================================================= */
+
+/* Advances phase timers, runs bots, steps active ShBattles (via ShBattlePool
+ * when attached), emits b.snap/b.sync/b.damage/b.ev/b.ext and dirty
+ * m.public/m.private/m.result frames via emit_fn. */
+SH_API void          sh_live_match_tick(ShLiveMatch *lm, int64_t now_ms,
+                                        ShMatchEmitFn emit_fn, void *emit_ctx);
+
+/* =========================================================================
+ * Direct Wire-Exact JSON Emitters (snprintf-style overflow safe)
+ * ========================================================================= */
+
+SH_API size_t        sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
+                                                    char *buf, size_t cap);
+SH_API size_t        sh_live_match_emit_private_json(const ShLiveMatch *lm, int32_t seat,
+                                                     char *buf, size_t cap);
+SH_API size_t        sh_live_match_emit_result_json(const ShLiveMatch *lm,
+                                                    char *buf, size_t cap);
+
+/* Interns current m.public or m.private directly into lm->state_delta (returns snap_id or 0). */
+SH_API uint64_t      sh_live_match_intern_public_delta(ShLiveMatch *lm, int64_t now_ms);
+SH_API uint64_t      sh_live_match_intern_private_delta(ShLiveMatch *lm, int32_t seat);
+
+/* =========================================================================
+ * Full Live-Match CRC-32 Checkpoint Save & Restore
+ * ========================================================================= */
+
+SH_API size_t        sh_live_match_checkpoint_size(const ShLiveMatch *lm);
+SH_API ShLiveErr     sh_live_match_checkpoint_save(const ShLiveMatch *lm,
+                                                   uint8_t *buf, size_t buf_cap,
+                                                   size_t *out_len);
+SH_API ShLiveErr     sh_live_match_checkpoint_load(ShLiveMatch *lm,
+                                                   const ShLiveMatchConfig *resources_cfg,
+                                                   const uint8_t *buf, size_t buf_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* STRONGHOLD_SH_LIVE_MATCH_H */

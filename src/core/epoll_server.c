@@ -1,12 +1,29 @@
 #define _GNU_SOURCE
 
 #include "stronghold/sh_server.h"
+#include "stronghold/sh_live_match.h"
+
+/* Isolate sh_data.h typedef/enum names that also exist in sh_match.h / sh_lobby.h */
+#define ShChessDef     ShDataChessDef
+#define ShBondDef      ShDataBondDef
+#define SH_DIFF_FUNNY  SH_DATA_DIFF_FUNNY
+#define SH_DIFF_NORMAL SH_DATA_DIFF_NORMAL
+#define SH_DIFF_HARD   SH_DATA_DIFF_HARD
+#define SH_DIFF_ABYSS  SH_DATA_DIFF_ABYSS
+#include "stronghold/sh_data.h"
+#undef ShChessDef
+#undef ShBondDef
+#undef SH_DIFF_FUNNY
+#undef SH_DIFF_NORMAL
+#undef SH_DIFF_HARD
+#undef SH_DIFF_ABYSS
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdatomic.h>
@@ -33,6 +50,7 @@
 #define SH_SRV_SLAB_CHUNK_BLOCKS  64u
 #define SH_SRV_BROADCAST_INIT_CAP (128u * 1024u)
 #define SH_SRV_JSON_TMP_CAP       (128u * 1024u)
+#define SH_SRV_MAX_ROUND_WAVES    8
 #define SH_SRV_WS_GUID            "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 #define SH_SRV_WS_GUID_LEN        36u
 
@@ -332,11 +350,19 @@ typedef struct ShConn {
     char            subprotocol[SH_SERVER_SUBPROTO_MAX];
 } ShConn;
 
+typedef struct ShRoomMatch {
+    ShLiveMatch *lm;
+    int32_t      seat_sessions[SH_MAX_PLAYER_CAPACITY];
+    int32_t      seat_count;
+    int32_t      room_idx;
+} ShRoomMatch;
+
 struct ShServer {
     ShServerConfig  cfg;
     int             listen_fd;
     int             epoll_fd;
     int             timer_fd;
+    int             match_timer_fd;
     int             wakeup_fd;
     uint16_t        bound_port;
     atomic_bool     stop_flag;
@@ -378,6 +404,28 @@ struct ShServer {
     ShStateDelta   *delta;
     uint32_t        presence_cursor;
     uint64_t        auto_pid_seq;
+
+    /* Shared immutable GameData, battle pool & live matches */
+    ShDataStore     *ds;
+    ShGameData      *gd;
+    ShMatchCatalog   catalog;
+    ShSharedItemPool init_item_pool;
+    bool             has_item_pool;
+    int32_t          chess_def_ids[SH_MAX_CHESS_DEFS];
+    bool             has_chess_def_ids;
+    ShGrid          *owned_default_grid;
+    const ShGrid    *default_grid;
+    int32_t          active_stage_idxs[SH_DATA_MAX_STAGES];
+    int32_t          active_stage_count;
+    ShWaveTemplate  *round_waves[SH_SRV_MAX_ROUND_WAVES];
+    int32_t          round_wave_count;
+    ShWaveTemplate  *boss_wave;
+    ShBattlePool    *battle_pool;
+
+    ShRoomMatch     *room_matches;
+    uint32_t         room_match_cap;
+    uint32_t         active_matches;
+    uint32_t         next_match_id;
 
     /* Telemetry counters */
     ShServerStats   stats;
@@ -832,6 +880,15 @@ static void conn_close(ShServer *srv, int32_t idx) {
         if (s) {
             int32_t ridx = s->room_idx;
             if (ridx >= 0) {
+                if ((uint32_t)ridx < srv->room_match_cap && srv->room_matches[ridx].lm) {
+                    ShRoomMatch *rm = &srv->room_matches[ridx];
+                    for (int32_t ms = 0; ms < rm->seat_count; ms++) {
+                        if (rm->seat_sessions[ms] == sidx) {
+                            sh_live_match_unbind_socket(rm->lm, ms);
+                            break;
+                        }
+                    }
+                }
                 (void)sh_lobby_set_connected(srv->lobby, sidx, false, now_ms);
                 broadcast_room_state(srv, ridx, now_ms);
             } else {
@@ -1114,6 +1171,672 @@ static void send_err_json(
     if (n > 0 && (size_t)n < sizeof(buf)) {
         (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)buf, (size_t)n, false);
     }
+}
+
+static void send_ok_json(
+    ShServer *srv, int32_t idx, uint32_t match_id, const ShFrameInspect *insp)
+{
+    char buf[256];
+    int n = 0;
+    if (match_id > 0u) {
+        if (insp && insp->has_rid && insp->rid_raw_len > 0u && insp->rid_raw_len < 64u) {
+            n = snprintf(buf, sizeof(buf),
+                         "{\"t\":\"ok\",\"matchId\":%u,\"rid\":%.*s}",
+                         match_id, (int)insp->rid_raw_len, (const char *)insp->rid_raw_ptr);
+        } else {
+            n = snprintf(buf, sizeof(buf), "{\"t\":\"ok\",\"matchId\":%u}", match_id);
+        }
+    } else {
+        if (insp && insp->has_rid && insp->rid_raw_len > 0u && insp->rid_raw_len < 64u) {
+            n = snprintf(buf, sizeof(buf),
+                         "{\"t\":\"ok\",\"rid\":%.*s}",
+                         (int)insp->rid_raw_len, (const char *)insp->rid_raw_ptr);
+        } else {
+            n = snprintf(buf, sizeof(buf), "{\"t\":\"ok\"}");
+        }
+    }
+    if (n > 0 && (size_t)n < sizeof(buf)) {
+        (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)buf, (size_t)n, false);
+    }
+}
+
+static const char *live_err_code(ShLiveErr err) {
+    switch (err) {
+        case SH_LIVE_OK:                return "OK";
+        case SH_LIVE_ERR_INVALID_ARG:   return "ERR.BAD_MSG";
+        case SH_LIVE_ERR_INVALID_SEAT:  return "ERR.BAD_TARGET";
+        case SH_LIVE_ERR_ELIMINATED:    return "ERR.ELIMINATED";
+        case SH_LIVE_ERR_BAD_SLOT:      return "ERR.BAD_SLOT";
+        case SH_LIVE_ERR_SOLD_OUT:      return "ERR.SOLD_OUT";
+        case SH_LIVE_ERR_NO_GOLD:       return "ERR.NO_GOLD";
+        case SH_LIVE_ERR_HAND_FULL:     return "ERR.HAND_FULL";
+        case SH_LIVE_ERR_MAX_LEVEL:     return "ERR.MAX_LEVEL";
+        case SH_LIVE_ERR_BAD_TARGET:    return "ERR.BAD_TARGET";
+        case SH_LIVE_ERR_ILLEGAL_TILE:  return "ERR.ILLEGAL_TILE";
+        case SH_LIVE_ERR_DEPLOY_CAP:    return "ERR.DEPLOY_CAP";
+        case SH_LIVE_ERR_WRONG_PHASE:   return "ERR.WRONG_PHASE";
+        case SH_LIVE_ERR_BAD_CMD:       return "ERR.BAD_MSG";
+        case SH_LIVE_ERR_BAD_JSON:      return "ERR.BAD_MSG";
+        case SH_LIVE_ERR_EQUIP_FULL:    return "ERR.EQUIP_FULL";
+        default:                        return "ERR.INTERNAL";
+    }
+}
+
+/* =========================================================================
+ * Part 5B: Shared Immutable GameData, Synthetic Fallback & Live Match Runtime
+ * ========================================================================= */
+
+static const char *const SH_SRV_SYNTH_STAGE_ROWS[SH_ROWS] = {
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXErrrrrrrSXXXXXXXXXX",
+    "XXrrrrrrrrSXXXXXXXXXX",
+    "XXrrrrrrrrSXXXXXXXXXX",
+    "XXrrrrrrrrSXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX",
+    "XXXXXXXXXXXXXXXXXXXXX"
+};
+
+static const int32_t SH_SRV_MELEE_RANGE[4] = { 0, 0, 0, 1 };
+static const int32_t SH_SRV_RANGED_RANGE[16] = {
+    0, 0, 0, 1, 0, 2, 0, 3, -1, 1, 1, 1, -1, 2, 1, 2
+};
+
+static ShWaveTemplate *srv_build_synth_wave(bool is_boss) {
+    ShSpawnEntry entries[16];
+    memset(entries, 0, sizeof(entries));
+    int32_t n = 0;
+
+    int32_t count = is_boss ? 2 : 4;
+    for (int32_t i = 0; i < count; i++) {
+        ShSpawnEntry *se = &entries[n++];
+        se->time = 0.4 + (double)i * 0.9;
+        se->player_idx = 0;
+        se->def_id = 2000 + (i % 2);
+        se->x = (double)SH_BOARD_C1;
+        se->y = (double)(SH_BOARD_R0 + (i % 4));
+        se->motion = SH_MOTION_GROUND;
+        se->is_boss = false;
+        se->precounted = true;
+        se->block_weight = 1;
+        se->lpr = 1;
+        se->base.max_hp = 450.0;
+        se->base.atk = 85.0;
+        se->base.def = 30.0;
+        se->base.res = 5.0;
+        se->base.aspd = 100.0;
+        se->base.bat = 1.6;
+        se->base.move_speed = 1.1;
+        se->base.melee_apply = true;
+        se->base.rank = SH_RANK_NORMAL;
+        se->profile.dmg_type = SH_DMG_PHYS;
+        se->profile.max_targets = 1;
+        se->profile.multi_hit = 1;
+        se->profile.dmg_mul = 1.0;
+        se->profile.splash_mul = 1.0;
+        se->profile.elem_id = -1;
+        se->route.allow_diagonal = true;
+        se->route.leg_count = 1;
+        se->route.legs[0].type = SH_LEG_MOVE;
+        se->route.legs[0].r = SH_BOARD_R0;
+        se->route.legs[0].c = SH_BOARD_C0;
+    }
+
+    if (is_boss) {
+        ShSpawnEntry *boss = &entries[n++];
+        boss->time = 1.2;
+        boss->player_idx = 0;
+        boss->def_id = 2999;
+        boss->x = (double)SH_BOARD_C1;
+        boss->y = (double)(SH_BOARD_R0 + 1);
+        boss->motion = SH_MOTION_GROUND;
+        boss->is_boss = true;
+        boss->precounted = true;
+        boss->block_weight = 2;
+        boss->lpr = 5;
+        boss->base.max_hp = 6000.0;
+        boss->base.atk = 180.0;
+        boss->base.def = 80.0;
+        boss->base.res = 10.0;
+        boss->base.aspd = 100.0;
+        boss->base.bat = 2.0;
+        boss->base.move_speed = 0.65;
+        boss->base.melee_apply = true;
+        boss->base.rank = SH_RANK_BOSS;
+        boss->profile.dmg_type = SH_DMG_PHYS;
+        boss->profile.max_targets = 1;
+        boss->profile.multi_hit = 1;
+        boss->profile.dmg_mul = 1.0;
+        boss->profile.splash_mul = 1.0;
+        boss->profile.elem_id = -1;
+        boss->route.allow_diagonal = true;
+        boss->route.leg_count = 1;
+        boss->route.legs[0].type = SH_LEG_MOVE;
+        boss->route.legs[0].r = SH_BOARD_R0;
+        boss->route.legs[0].c = SH_BOARD_C0;
+    }
+
+    return sh_wave_template_create(entries, n);
+}
+
+static bool srv_init_game_data(ShServer *srv) {
+    sh_match_catalog_default(&srv->catalog);
+    for (int32_t i = 0; i < SH_MAX_CHESS_DEFS; i++) {
+        srv->chess_def_ids[i] = -1;
+    }
+    srv->has_chess_def_ids = false;
+    srv->has_item_pool = false;
+    srv->active_stage_count = 0;
+    srv->round_wave_count = 0;
+    srv->boss_wave = NULL;
+    srv->default_grid = NULL;
+
+    if (srv->cfg.data_dir && srv->cfg.data_dir[0]) {
+        srv->ds = sh_data_load_dir(srv->cfg.data_dir);
+        if (!srv->ds) return false;
+        const ShDataStore *ds = srv->ds;
+
+        srv->gd = sh_gd_create(ds->chess_count > 64 ? ds->chess_count : 64);
+        if (!srv->gd) return false;
+
+        if (ds->config.refresh_price > 0)    srv->catalog.refresh_price = ds->config.refresh_price;
+        if (ds->config.default_start_lp > 0) srv->catalog.default_hp = ds->config.default_start_lp;
+        if (ds->config.deploy_cap > 0)       srv->catalog.default_deploy_cap = ds->config.deploy_cap;
+
+        /* Populate bonds */
+        int32_t nb = ds->bond_count;
+        if (nb > SH_MATCH_MAX_BONDS) nb = SH_MATCH_MAX_BONDS;
+        srv->catalog.num_bonds = nb;
+        for (int32_t b = 0; b < nb; b++) {
+            const ShDataBondDef *sb = &ds->bonds[b];
+            ShBondDef *db = &srv->catalog.bonds[b];
+            db->is_core = sb->is_core ? 1u : 0u;
+            int32_t w = sb->weight > 0 ? sb->weight : 1;
+            db->weight = (uint8_t)(w > 255 ? 255 : w);
+            db->count_mode = sb->counts_golden_only
+                                 ? SH_BOND_MODE_BOARD_ALL_ELITE
+                                 : (sb->counts_hand ? SH_BOND_MODE_BOARD_AND_DECK : SH_BOND_MODE_BOARD);
+            int32_t tc = sb->threshold_count;
+            if (tc > 4) tc = 4;
+            db->threshold_cnt = (uint8_t)tc;
+            for (int32_t t = 0; t < tc; t++) {
+                int32_t tv = sb->thresholds[t] > 0 ? sb->thresholds[t] : 2;
+                db->thresholds[t] = (uint8_t)(tv > 255 ? 255 : tv);
+            }
+        }
+
+        /* Register all chess definitions in ShGameData & shop-eligible base chess in ShMatchCatalog */
+        srv->catalog.num_chess = 0;
+        for (int32_t i = 0; i < ds->chess_count; i++) {
+            const ShDataChessDef *ch = &ds->chess[i];
+            ShUnitDefEntry ue;
+            memset(&ue, 0, sizeof(ue));
+            ue.def_id = i + 1;
+            snprintf(ue.id_str, sizeof(ue.id_str), "%s", ch->chess_id);
+            ue.base = ch->base;
+            ue.profile = ch->profile;
+            ue.skill = ch->skill;
+            int32_t rc = ch->rel_range_count;
+            if (rc > SH_MAX_RANGE_CELLS) rc = SH_MAX_RANGE_CELLS;
+            if (rc > 0) {
+                memcpy(ue.rel_range_rc, ch->rel_range_rc, (size_t)(rc * 2) * sizeof(int32_t));
+            }
+            ue.rel_range_count = rc;
+            int32_t tier = (ch->tier >= 1 && ch->tier <= SH_MAX_TIERS) ? ch->tier : 1;
+            ue.tier = (uint8_t)tier;
+            int32_t pc = ch->pool_copies > 0 ? ch->pool_copies : 12;
+            if (pc > 255) pc = 255;
+            ue.pool_copies = (uint8_t)pc;
+            ue.bond_count = 0;
+            for (int32_t b = 0; b < ch->bond_count && ue.bond_count < SH_UNIT_MAX_BONDS; b++) {
+                int32_t bidx = sh_data_find_bond(ds, ch->bond_ids[b]);
+                if (bidx >= 0 && bidx < srv->catalog.num_bonds) {
+                    ue.bond_ids[ue.bond_count++] = (uint8_t)bidx;
+                }
+            }
+
+            int32_t did = sh_gd_register_unit(srv->gd, &ue);
+            if (!ch->is_golden && !ch->is_diy && ch->visible && ch->pool_copies > 0 &&
+                srv->catalog.num_chess < SH_MAX_CHESS_DEFS) {
+                int32_t ci = srv->catalog.num_chess++;
+                ShChessDef *mc = &srv->catalog.chess[ci];
+                memset(mc, 0, sizeof(*mc));
+                mc->tier = ue.tier;
+                int32_t price = ch->price > 0 ? ch->price : tier;
+                if (price > 255) price = 255;
+                mc->price = (uint8_t)price;
+                mc->sell_price = (price > 1) ? (uint8_t)(price - 1) : 1u;
+                mc->elite_sell = (uint8_t)((price * 2 > 255) ? 255 : (price * 2));
+                mc->pool_copies = ue.pool_copies;
+                mc->merge_count = 3u;
+                mc->position = ch->position_ground ? 0u : 1u;
+                mc->bond_count = ue.bond_count;
+                for (uint8_t b = 0; b < ue.bond_count; b++) {
+                    mc->bonds[b] = ue.bond_ids[b];
+                }
+                srv->chess_def_ids[ci] = did;
+            }
+        }
+        srv->has_chess_def_ids = (srv->catalog.num_chess > 0);
+
+        /* Populate shared item pool if items are present */
+        if (ds->item_count > 0) {
+            int32_t ni = ds->item_count < SH_MAX_ITEM_DEFS ? ds->item_count : SH_MAX_ITEM_DEFS;
+            int32_t base_caps[SH_MAX_ITEM_DEFS];
+            uint8_t tiers[SH_MAX_ITEM_DEFS];
+            uint8_t is_gold[SH_MAX_ITEM_DEFS];
+            int16_t base_idx[SH_MAX_ITEM_DEFS];
+            int16_t give_bond[SH_MAX_ITEM_DEFS];
+            uint8_t shop_elig[SH_MAX_ITEM_DEFS];
+
+            for (int32_t i = 0; i < ni; i++) {
+                const ShItemDef *it = &ds->items[i];
+                int32_t t = (it->tier >= 1 && it->tier <= SH_MAX_TIERS) ? it->tier : 1;
+                tiers[i] = (uint8_t)t;
+                int32_t icap = ds->config.item_pool_copies_by_tier[t];
+                base_caps[i] = (icap > 0) ? icap : 6;
+                is_gold[i] = it->is_golden ? 1u : 0u;
+                int32_t bidx = it->base_id[0] ? sh_data_find_item(ds, it->base_id) : i;
+                base_idx[i] = (int16_t)((bidx >= 0 && bidx < ni) ? bidx : i);
+                int32_t gb = it->give_bond_id[0] ? sh_data_find_bond(ds, it->give_bond_id) : -1;
+                give_bond[i] = (int16_t)((gb >= 0 && gb < SH_MATCH_MAX_BONDS) ? gb : -1);
+                shop_elig[i] = (!it->hide_in_shop && !it->is_golden) ? 1u : 0u;
+                int32_t iprice = it->price > 0 ? it->price : 2;
+                srv->catalog.item_prices[i] = (uint8_t)(iprice > 255 ? 255 : iprice);
+            }
+            if (sh_item_pool_init(&srv->init_item_pool, ni, base_caps, tiers,
+                                  is_gold, base_idx, give_bond, shop_elig, 1.0)) {
+                srv->has_item_pool = true;
+            }
+        }
+
+        /* Collect prewarmed active stage grids */
+        for (int32_t i = 0; i < ds->stage_count && srv->active_stage_count < SH_DATA_MAX_STAGES; i++) {
+            if (ds->stages[i].active) {
+                srv->active_stage_idxs[srv->active_stage_count++] = i;
+            }
+        }
+        if (srv->active_stage_count == 0 && ds->stage_count > 0) {
+            srv->active_stage_idxs[srv->active_stage_count++] = 0;
+        }
+        if (srv->active_stage_count > 0) {
+            srv->default_grid = &ds->stages[srv->active_stage_idxs[0]].grid;
+        }
+
+        /* Precompile shared normal round waves and boss wave */
+        for (int32_t i = 0; i < ds->wave_count; i++) {
+            const ShWaveDef *wd = &ds->waves[i];
+            if (wd->spawn_count <= 0 || wd->route_count <= 0 || wd->solo) continue;
+            if (wd->kind == SH_BATTLE_NORMAL && srv->round_wave_count < SH_SRV_MAX_ROUND_WAVES) {
+                ShWaveTemplate *wt = sh_data_build_wave_template(ds, i, 0, 1.0, 1.0);
+                if (wt) srv->round_waves[srv->round_wave_count++] = wt;
+            } else if (wd->kind == SH_BATTLE_BOSS && !srv->boss_wave) {
+                srv->boss_wave = sh_data_build_wave_template(ds, i, 0, 1.0, 1.0);
+            }
+        }
+        return true;
+    }
+
+    /* Built-in synthetic default chess / stage / wave table (zero external files needed) */
+    srv->gd = sh_gd_create(32);
+    if (!srv->gd) return false;
+
+    srv->catalog.num_bonds = 4;
+    for (int32_t b = 0; b < 4; b++) {
+        ShBondDef *bd = &srv->catalog.bonds[b];
+        bd->is_core = (b < 2) ? 1u : 0u;
+        bd->weight = 1u;
+        bd->count_mode = SH_BOND_MODE_BOARD;
+        bd->threshold_cnt = 2u;
+        bd->thresholds[0] = 2u;
+        bd->thresholds[1] = 4u;
+    }
+
+    srv->catalog.num_chess = 12;
+    for (int32_t i = 0; i < 12; i++) {
+        int32_t tier = (i / 2) + 1;
+        bool ranged = (i % 2) == 1;
+        uint8_t price = (uint8_t)(tier == 1 ? 2 : tier);
+        uint8_t copies = (uint8_t)(tier <= 2 ? 18 : (tier <= 4 ? 14 : 10));
+
+        ShChessDef *mc = &srv->catalog.chess[i];
+        memset(mc, 0, sizeof(*mc));
+        mc->tier = (uint8_t)tier;
+        mc->price = price;
+        mc->sell_price = (price > 1u) ? (uint8_t)(price - 1u) : 1u;
+        mc->elite_sell = (uint8_t)(price * 2u);
+        mc->pool_copies = copies;
+        mc->merge_count = 3u;
+        mc->position = ranged ? 1u : 0u;
+        mc->bond_count = 2u;
+        mc->bonds[0] = (uint8_t)(i % 2);
+        mc->bonds[1] = (uint8_t)(2 + ((i / 2) % 2));
+
+        ShUnitDefEntry ue;
+        memset(&ue, 0, sizeof(ue));
+        ue.def_id = i + 1;
+        snprintf(ue.id_str, sizeof(ue.id_str), "synth_t%d_%s_%d", tier, ranged ? "rng" : "mel", i);
+        ue.base.max_hp = ranged ? (1300.0 + 260.0 * tier) : (2200.0 + 420.0 * tier);
+        ue.base.atk = ranged ? (360.0 + 95.0 * tier) : (300.0 + 80.0 * tier);
+        ue.base.def = ranged ? (90.0 + 20.0 * tier) : (250.0 + 60.0 * tier);
+        ue.base.res = ranged ? 15.0 : 5.0;
+        ue.base.aspd = 100.0;
+        ue.base.bat = ranged ? 1.1 : 1.0;
+        ue.base.block_cnt = ranged ? 1.0 : (tier >= 4 ? 3.0 : 2.0);
+        ue.base.sp_recovery = 1.0;
+        ue.base.cost = 10.0 + 2.0 * tier;
+        ue.base.respawn_time = 15.0;
+
+        ue.profile.dmg_type = ranged ? SH_DMG_ARTS : SH_DMG_PHYS;
+        ue.profile.ranged = ranged;
+        ue.profile.can_hit_fly = ranged;
+        ue.profile.max_targets = 1;
+        ue.profile.multi_hit = 1;
+        ue.profile.dmg_mul = 1.0;
+        ue.profile.splash_mul = 1.0;
+        ue.profile.elem_id = -1;
+
+        ue.skill.enabled = true;
+        ue.skill.auto_cast = true;
+        ue.skill.sp_type = 0;
+        ue.skill.sp_cost = 10.0;
+        ue.skill.init_sp = 5.0;
+        ue.skill.duration = 5.0;
+        ue.skill.atk_pct_bonus = 0.5;
+        ue.skill.dmg_type_override = -1;
+
+        if (ranged) {
+            memcpy(ue.rel_range_rc, SH_SRV_RANGED_RANGE, sizeof(SH_SRV_RANGED_RANGE));
+            ue.rel_range_count = 8;
+        } else {
+            memcpy(ue.rel_range_rc, SH_SRV_MELEE_RANGE, sizeof(SH_SRV_MELEE_RANGE));
+            ue.rel_range_count = 2;
+        }
+        ue.tier = mc->tier;
+        ue.pool_copies = mc->pool_copies;
+        ue.bond_count = mc->bond_count;
+        ue.bond_ids[0] = mc->bonds[0];
+        ue.bond_ids[1] = mc->bonds[1];
+
+        srv->chess_def_ids[i] = sh_gd_register_unit(srv->gd, &ue);
+    }
+    srv->has_chess_def_ids = true;
+
+    srv->owned_default_grid = (ShGrid *)malloc(sizeof(ShGrid));
+    if (!srv->owned_default_grid) return false;
+    ShRect rect = { 0, SH_ROWS - 1, 0, SH_COLS - 1 };
+    sh_grid_init(srv->owned_default_grid, rect);
+    sh_grid_load_default_rows(srv->owned_default_grid, SH_SRV_SYNTH_STAGE_ROWS, SH_ROWS);
+    sh_grid_prewarm(srv->owned_default_grid);
+    srv->default_grid = srv->owned_default_grid;
+
+    ShWaveTemplate *nw = srv_build_synth_wave(false);
+    if (nw) srv->round_waves[srv->round_wave_count++] = nw;
+    srv->boss_wave = srv_build_synth_wave(true);
+    return true;
+}
+
+static void srv_destroy_game_data(ShServer *srv) {
+    if (!srv) return;
+    for (int32_t i = 0; i < srv->round_wave_count; i++) {
+        if (srv->round_waves[i]) {
+            sh_wave_template_destroy(srv->round_waves[i]);
+            srv->round_waves[i] = NULL;
+        }
+    }
+    srv->round_wave_count = 0;
+    if (srv->boss_wave) {
+        sh_wave_template_destroy(srv->boss_wave);
+        srv->boss_wave = NULL;
+    }
+    if (srv->owned_default_grid) {
+        sh_grid_free(srv->owned_default_grid);
+        free(srv->owned_default_grid);
+        srv->owned_default_grid = NULL;
+    }
+    srv->default_grid = NULL;
+    if (srv->gd) {
+        sh_gd_destroy(srv->gd);
+        srv->gd = NULL;
+    }
+    if (srv->ds) {
+        sh_data_destroy(srv->ds);
+        srv->ds = NULL;
+    }
+}
+
+static bool room_match_ensure(ShServer *srv, int32_t room_idx) {
+    if (room_idx < 0) return false;
+    uint32_t u = (uint32_t)room_idx;
+    if (u < srv->room_match_cap) return true;
+    uint32_t ncap = srv->room_match_cap ? srv->room_match_cap : 64u;
+    while (ncap <= u) ncap *= 2u;
+    ShRoomMatch *narr = (ShRoomMatch *)realloc(srv->room_matches, (size_t)ncap * sizeof(ShRoomMatch));
+    if (!narr) return false;
+    memset(narr + srv->room_match_cap, 0, (size_t)(ncap - srv->room_match_cap) * sizeof(ShRoomMatch));
+    srv->room_matches = narr;
+    srv->room_match_cap = ncap;
+    return true;
+}
+
+static int32_t room_match_find_seat(const ShRoomMatch *rm, int32_t session_idx) {
+    if (!rm || !rm->lm || session_idx < 0) return -1;
+    for (int32_t s = 0; s < rm->seat_count; s++) {
+        if (rm->seat_sessions[s] == session_idx) return s;
+    }
+    return -1;
+}
+
+static void room_match_dispose(ShServer *srv, int32_t room_idx) {
+    if (!srv || room_idx < 0 || (uint32_t)room_idx >= srv->room_match_cap) return;
+    ShRoomMatch *rm = &srv->room_matches[room_idx];
+    if (rm->lm) {
+        sh_live_match_destroy(rm->lm);
+        rm->lm = NULL;
+        if (srv->active_matches > 0u) srv->active_matches--;
+    }
+    rm->seat_count = 0;
+}
+
+static void room_match_finish(ShServer *srv, int32_t room_idx, int64_t now_ms) {
+    room_match_dispose(srv, room_idx);
+    (void)sh_lobby_end_match(srv->lobby, room_idx, now_ms);
+    broadcast_room_state(srv, room_idx, now_ms);
+}
+
+static bool json_tmp_ensure(ShServer *srv, size_t need) {
+    if (srv->json_tmp_cap >= need) return true;
+    size_t ncap = srv->json_tmp_cap ? srv->json_tmp_cap : SH_SRV_JSON_TMP_CAP;
+    while (ncap < need) {
+        if (ncap > (SIZE_MAX / 2u)) return false;
+        ncap *= 2u;
+    }
+    char *nb = (char *)realloc(srv->json_tmp, ncap);
+    if (!nb) return false;
+    srv->json_tmp = nb;
+    srv->json_tmp_cap = ncap;
+    return true;
+}
+
+static void match_emit_cb_impl(
+    ShServer *srv, ShRoomMatch *rm, int32_t target_seat_or_all,
+    const char *msg_type, const char *json_ptr, size_t json_len)
+{
+    if (!srv || !rm || !rm->lm || !json_ptr || json_len == 0u) return;
+
+    bool droppable = (msg_type && strcmp(msg_type, "b.snap") == 0);
+    bool is_private = (msg_type && strcmp(msg_type, "m.private") == 0);
+
+    uint32_t targets[SH_LOBBY_MAX_SEATS + 64u];
+    uint32_t tcount = 0u;
+    const uint32_t tmax = (uint32_t)(sizeof(targets) / sizeof(targets[0]));
+
+    if (target_seat_or_all == SH_EMIT_ALL) {
+        for (int32_t s = 0; s < rm->seat_count && tcount < tmax; s++) {
+            int32_t sidx = rm->seat_sessions[s];
+            if (sidx < 0 || (uint32_t)sidx >= srv->session_map_cap) continue;
+            int32_t cidx = srv->session_to_conn[sidx];
+            if (cidx >= 0 && srv->conns[cidx].active && srv->conns[cidx].state == SH_CONN_WS) {
+                targets[tcount++] = srv->conns[cidx].conn_id;
+            }
+        }
+        const ShRoom *r = sh_lobby_get_room(srv->lobby, rm->room_idx);
+        if (r) {
+            uint32_t spec_cnt = 0u;
+            const ShSpectator *specs = sh_lobby_room_spectators(r, &spec_cnt);
+            for (uint32_t i = 0; i < spec_cnt && tcount < tmax; i++) {
+                int32_t sidx = specs[i].session_idx;
+                if (sidx >= 0 && (uint32_t)sidx < srv->session_map_cap) {
+                    int32_t cidx = srv->session_to_conn[sidx];
+                    if (cidx >= 0 && srv->conns[cidx].active && srv->conns[cidx].state == SH_CONN_WS) {
+                        targets[tcount++] = srv->conns[cidx].conn_id;
+                    }
+                }
+            }
+        }
+    } else if (target_seat_or_all >= 0 && target_seat_or_all < rm->seat_count) {
+        if (is_private) {
+            int32_t sidx = rm->seat_sessions[target_seat_or_all];
+            if (sidx >= 0 && (uint32_t)sidx < srv->session_map_cap) {
+                int32_t cidx = srv->session_to_conn[sidx];
+                if (cidx >= 0 && srv->conns[cidx].active && srv->conns[cidx].state == SH_CONN_WS) {
+                    targets[tcount++] = srv->conns[cidx].conn_id;
+                }
+            }
+        } else {
+            /* Battle frames (b.snap, b.sync, b.damage, b.ev): deliver to watching seats + spectators */
+            for (int32_t hs = 0; hs < rm->seat_count && tcount < tmax; hs++) {
+                if (rm->lm->seats[hs].watch_seat != target_seat_or_all) continue;
+                int32_t sidx = rm->seat_sessions[hs];
+                if (sidx < 0 || (uint32_t)sidx >= srv->session_map_cap) continue;
+                int32_t cidx = srv->session_to_conn[sidx];
+                if (cidx >= 0 && srv->conns[cidx].active && srv->conns[cidx].state == SH_CONN_WS) {
+                    targets[tcount++] = srv->conns[cidx].conn_id;
+                }
+            }
+            if (target_seat_or_all == 0) {
+                const ShRoom *r = sh_lobby_get_room(srv->lobby, rm->room_idx);
+                if (r) {
+                    uint32_t spec_cnt = 0u;
+                    const ShSpectator *specs = sh_lobby_room_spectators(r, &spec_cnt);
+                    for (uint32_t i = 0; i < spec_cnt && tcount < tmax; i++) {
+                        int32_t sidx = specs[i].session_idx;
+                        if (sidx >= 0 && (uint32_t)sidx < srv->session_map_cap) {
+                            int32_t cidx = srv->session_to_conn[sidx];
+                            if (cidx >= 0 && srv->conns[cidx].active && srv->conns[cidx].state == SH_CONN_WS) {
+                                targets[tcount++] = srv->conns[cidx].conn_id;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (tcount == 1u) {
+        (void)sh_server_send_text(srv, targets[0], json_ptr, json_len, droppable);
+    } else if (tcount > 1u) {
+        (void)sh_server_broadcast_text(srv, targets, tcount, json_ptr, json_len, droppable);
+    }
+}
+
+typedef struct ShMatchEmitCtx {
+    ShServer    *srv;
+    ShRoomMatch *rm;
+} ShMatchEmitCtx;
+
+static void match_emit_cb(
+    void *ctx, int32_t target_seat_or_all, const char *msg_type,
+    const char *json_ptr, size_t json_len)
+{
+    ShMatchEmitCtx *ec = (ShMatchEmitCtx *)ctx;
+    match_emit_cb_impl(ec->srv, ec->rm, target_seat_or_all, msg_type, json_ptr, json_len);
+}
+
+static void flush_match_dirty(ShServer *srv, ShRoomMatch *rm, int64_t now_ms) {
+    if (!srv || !rm || !rm->lm) return;
+    ShLiveMatch *lm = rm->lm;
+
+    if (lm->dirty_public) {
+        size_t len = sh_live_match_emit_public_json(lm, now_ms, srv->json_tmp, srv->json_tmp_cap);
+        if (len >= srv->json_tmp_cap && json_tmp_ensure(srv, len + 1u)) {
+            len = sh_live_match_emit_public_json(lm, now_ms, srv->json_tmp, srv->json_tmp_cap);
+        }
+        if (len > 0u && len < srv->json_tmp_cap) {
+            match_emit_cb_impl(srv, rm, SH_EMIT_ALL, "m.public", srv->json_tmp, len);
+        }
+        lm->dirty_public = false;
+    }
+
+    if (lm->dirty_private_mask != 0u) {
+        uint32_t mask = lm->dirty_private_mask;
+        lm->dirty_private_mask = 0u;
+        for (int32_t s = 0; s < lm->match.num_players; s++) {
+            if (!(mask & (UINT32_C(1) << (uint32_t)s))) continue;
+            if (rm->seat_sessions[s] < 0) continue; /* skip bots */
+            size_t len = sh_live_match_emit_private_json(lm, s, srv->json_tmp, srv->json_tmp_cap);
+            if (len >= srv->json_tmp_cap && json_tmp_ensure(srv, len + 1u)) {
+                len = sh_live_match_emit_private_json(lm, s, srv->json_tmp, srv->json_tmp_cap);
+            }
+            if (len > 0u && len < srv->json_tmp_cap) {
+                match_emit_cb_impl(srv, rm, s, "m.private", srv->json_tmp, len);
+            }
+        }
+    }
+
+    if (lm->phase == SH_PHASE_RESULT && !lm->result_emitted) {
+        size_t len = sh_live_match_emit_result_json(lm, srv->json_tmp, srv->json_tmp_cap);
+        if (len >= srv->json_tmp_cap && json_tmp_ensure(srv, len + 1u)) {
+            len = sh_live_match_emit_result_json(lm, srv->json_tmp, srv->json_tmp_cap);
+        }
+        if (len > 0u && len < srv->json_tmp_cap) {
+            match_emit_cb_impl(srv, rm, SH_EMIT_ALL, "m.result", srv->json_tmp, len);
+            lm->result_emitted = true;
+        }
+    }
+}
+
+static ShLiveErr dispatch_game_json(
+    ShLiveMatch *lm, int32_t seat, const ShFrameInspect *insp,
+    const uint8_t *payload, size_t payload_len, int64_t now_ms)
+{
+    /* Normalize shorthand aliases g.lock -> g.shopLock and g.xp -> g.buyXp */
+    const char *alias = NULL;
+    if (insp->type_len == 6u && memcmp(insp->type_ptr, "g.lock", 6u) == 0) {
+        alias = "g.shopLock";
+    } else if (insp->type_len == 4u && memcmp(insp->type_ptr, "g.xp", 4u) == 0) {
+        alias = "g.buyXp";
+    }
+    if (alias && insp->type_ptr >= payload &&
+        (size_t)(insp->type_ptr - payload) + insp->type_len <= payload_len) {
+        size_t prefix_len = (size_t)(insp->type_ptr - payload);
+        size_t suffix_off = prefix_len + insp->type_len;
+        size_t suffix_len = payload_len - suffix_off;
+        size_t alias_len = strlen(alias);
+        size_t new_len = prefix_len + alias_len + suffix_len;
+        char stack_buf[4096];
+        char *buf = (new_len < sizeof(stack_buf)) ? stack_buf : (char *)malloc(new_len + 1u);
+        if (!buf) return SH_LIVE_ERR_OOM;
+        memcpy(buf, payload, prefix_len);
+        memcpy(buf + prefix_len, alias, alias_len);
+        memcpy(buf + prefix_len + alias_len, payload + suffix_off, suffix_len);
+        buf[new_len] = '\0';
+        ShLiveErr err = sh_live_match_handle_json(lm, seat, buf, new_len, now_ms);
+        if (buf != stack_buf) free(buf);
+        return err;
+    }
+    return sh_live_match_handle_json(lm, seat, (const char *)payload, payload_len, now_ms);
 }
 
 /* Single-buffer broadcast of room.state to all connected humans + spectators in room_idx. */
@@ -1456,7 +2179,9 @@ static void handle_ws_text(
         if (n > 0 && (size_t)n < sizeof(resp)) {
             (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)resp, (size_t)n, false);
         }
-        if (!disposed && prev_room >= 0) {
+        if (disposed && prev_room >= 0) {
+            room_match_dispose(srv, prev_room);
+        } else if (!disposed && prev_room >= 0) {
             broadcast_room_state(srv, prev_room, now_ms);
         }
         return;
@@ -1587,6 +2312,174 @@ static void handle_ws_text(
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
+        }
+        return;
+    }
+
+    /* ---- room.start ---- */
+    if (type_eq(&insp, "room.start")) {
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (!s || s->room_idx < 0) {
+            send_err_json(srv, idx, "ERR.NOT_IN_ROOM", "not in a room", &insp);
+            return;
+        }
+        int32_t room_idx = s->room_idx;
+        const ShRoom *r = sh_lobby_get_room(srv->lobby, room_idx);
+        if (!r) {
+            send_err_json(srv, idx, "ERR.NOT_FOUND", "room not found", &insp);
+            return;
+        }
+        if (r->host_session_idx != c->session_idx) {
+            send_err_json(srv, idx, "ERR.NOT_HOST", "only host can start match", &insp);
+            return;
+        }
+        if (r->in_match ||
+            ((uint32_t)room_idx < srv->room_match_cap && srv->room_matches[room_idx].lm != NULL)) {
+            send_err_json(srv, idx, "ERR.ROOM_STARTED", "room already in match", &insp);
+            return;
+        }
+        if (!room_match_ensure(srv, room_idx)) {
+            send_err_json(srv, idx, "ERR.INTERNAL", "match table oom", &insp);
+            return;
+        }
+
+        uint32_t player_ids[SH_MAX_PLAYER_CAPACITY];
+        uint8_t is_bot_flags[SH_MAX_PLAYER_CAPACITY];
+        int32_t seat_sessions[SH_MAX_PLAYER_CAPACITY];
+        int32_t num_players = 0;
+
+        for (uint8_t i = 0; i < r->capacity && num_players < SH_MAX_PLAYER_CAPACITY; i++) {
+            const ShSeat *st = &r->seats[i];
+            if (!st->occupied || st->left) continue;
+            if (st->is_bot) {
+                is_bot_flags[num_players] = 1u;
+                seat_sessions[num_players] = -1;
+                player_ids[num_players] = 100000u + (uint32_t)num_players + 1u;
+            } else {
+                is_bot_flags[num_players] = 0u;
+                seat_sessions[num_players] = st->session_idx;
+                const ShSession *ms = sh_lobby_get_session(srv->lobby, st->session_idx);
+                player_ids[num_players] = (ms && ms->session_id > 0u)
+                                              ? ms->session_id
+                                              : (uint32_t)(num_players + 1);
+            }
+            num_players++;
+        }
+        if (num_players < 1) {
+            send_err_json(srv, idx, "ERR.BAD_MSG", "room has no active seats", &insp);
+            return;
+        }
+
+        ShLobbyErr lerr = sh_lobby_start_match(srv->lobby, room_idx, now_ms);
+        if (lerr != SH_LOBBY_OK) {
+            send_err_json(srv, idx, lobby_err_code(lerr), "room start failed", &insp);
+            return;
+        }
+
+        ShLiveMatchConfig lcfg;
+        sh_live_match_config_default(&lcfg);
+        lcfg.match_id = ++srv->next_match_id;
+        uint32_t seed = (uint32_t)((uint64_t)now_ms ^
+                                   ((uint64_t)lcfg.match_id * UINT64_C(2654435761)) ^
+                                   ((uint64_t)r->code_key * UINT64_C(2246822519)));
+        lcfg.seed = seed ? seed : 1u;
+        lcfg.num_players = num_players;
+        lcfg.player_ids = player_ids;
+        lcfg.is_bot_flags = is_bot_flags;
+        lcfg.catalog = &srv->catalog;
+        lcfg.init_item_pool = srv->has_item_pool ? &srv->init_item_pool : NULL;
+        lcfg.gd = srv->gd;
+        lcfg.chess_def_ids = srv->has_chess_def_ids ? srv->chess_def_ids : NULL;
+
+        if (srv->ds && srv->active_stage_count > 0) {
+            int32_t st_idx = srv->active_stage_idxs[lcfg.match_id % (uint32_t)srv->active_stage_count];
+            lcfg.shared_grid = &srv->ds->stages[st_idx].grid;
+        } else {
+            lcfg.shared_grid = srv->default_grid;
+        }
+        lcfg.shared_wave = (srv->round_wave_count > 0) ? srv->round_waves[0] : NULL;
+        lcfg.boss_wave = srv->boss_wave;
+        lcfg.round_waves = (srv->round_wave_count > 0)
+                               ? (const ShWaveTemplate *const *)srv->round_waves
+                               : NULL;
+        lcfg.round_wave_count = srv->round_wave_count;
+        lcfg.battle_pool = srv->battle_pool;
+        lcfg.state_delta = srv->delta;
+        lcfg.start_ms = now_ms;
+        if (srv->ds && srv->ds->band_count > 0) {
+            lcfg.num_bands = srv->ds->band_count;
+        }
+
+        int64_t opt_v = 0;
+        if (js_get_i64(payload, payload_len, "maxRounds", &opt_v) && opt_v >= 1 && opt_v <= 20) {
+            lcfg.max_rounds = (int32_t)opt_v;
+            lcfg.boss_round = (int32_t)opt_v;
+        }
+        if (js_get_i64(payload, payload_len, "bossRound", &opt_v) && opt_v >= 0 && opt_v <= lcfg.max_rounds) {
+            lcfg.boss_round = (int32_t)opt_v;
+        }
+        if (js_get_i64(payload, payload_len, "resultMs", &opt_v) && opt_v >= 50 && opt_v <= 60000) {
+            lcfg.result_ms = opt_v;
+        }
+
+        ShLiveMatch *lm = sh_live_match_create(&lcfg);
+        if (!lm) {
+            (void)sh_lobby_end_match(srv->lobby, room_idx, now_ms);
+            send_err_json(srv, idx, "ERR.INTERNAL", "live match init failed", &insp);
+            return;
+        }
+
+        ShRoomMatch *rm = &srv->room_matches[room_idx];
+        rm->lm = lm;
+        rm->seat_count = num_players;
+        rm->room_idx = room_idx;
+        for (int32_t ms = 0; ms < num_players; ms++) {
+            rm->seat_sessions[ms] = seat_sessions[ms];
+            int32_t sidx = seat_sessions[ms];
+            if (sidx >= 0 && (uint32_t)sidx < srv->session_map_cap) {
+                int32_t cidx = srv->session_to_conn[sidx];
+                if (cidx >= 0 && srv->conns[cidx].active) {
+                    sh_live_match_bind_socket(lm, ms, srv->conns[cidx].conn_id);
+                }
+            }
+        }
+        srv->active_matches++;
+
+        broadcast_room_state(srv, room_idx, now_ms);
+        send_ok_json(srv, idx, lcfg.match_id, &insp);
+        flush_match_dirty(srv, rm, now_ms);
+        return;
+    }
+
+    /* ---- Live match g.* commands ---- */
+    if (insp.type_len >= 2u && insp.type_ptr[0] == 'g' && insp.type_ptr[1] == '.') {
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (!s || s->room_idx < 0) {
+            send_err_json(srv, idx, "ERR.NOT_IN_ROOM", "not in a room", &insp);
+            return;
+        }
+        int32_t room_idx = s->room_idx;
+        if ((uint32_t)room_idx >= srv->room_match_cap || !srv->room_matches[room_idx].lm) {
+            send_err_json(srv, idx, "ERR.WRONG_PHASE", "no active match in room", &insp);
+            return;
+        }
+        ShRoomMatch *rm = &srv->room_matches[room_idx];
+        int32_t seat = room_match_find_seat(rm, c->session_idx);
+        if (seat < 0) {
+            send_err_json(srv, idx, "ERR.SPECTATOR", "spectators cannot send game commands", &insp);
+            return;
+        }
+
+        ShLiveErr gerr = dispatch_game_json(rm->lm, seat, &insp, payload, payload_len, now_ms);
+        if (gerr != SH_LIVE_OK) {
+            send_err_json(srv, idx, live_err_code(gerr), "game command rejected", &insp);
+            return;
+        }
+
+        send_ok_json(srv, idx, 0u, &insp);
+        flush_match_dirty(srv, rm, now_ms);
+        if (rm->lm && rm->lm->phase == SH_PHASE_ENDED) {
+            room_match_finish(srv, room_idx, now_ms);
         }
         return;
     }
@@ -2504,11 +3397,15 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
     if (copy_plen == 8u && memcmp(saved_path, "/healthz", 8u) == 0) {
         ShServerStats st;
         sh_server_get_stats(srv, &st);
-        char body[256];
+        char body[512];
         int n = snprintf(
             body, sizeof(body),
-            "{\"ok\":true,\"online\":%u,\"rooms\":%u,\"activeConns\":%u,\"uptimeMs\":%lld}",
-            st.online, st.rooms, st.active_conns, (long long)st.uptime_ms);
+            "{\"ok\":true,\"online\":%u,\"rooms\":%u,\"activeConns\":%u,"
+            "\"active_matches\":%u,\"data_loaded\":%s,\"stages\":%u,\"chess\":%u,"
+            "\"uptimeMs\":%lld}",
+            st.online, st.rooms, st.active_conns,
+            st.active_matches, st.data_loaded ? "true" : "false", st.stages, st.chess,
+            (long long)st.uptime_ms);
         send_http_response(srv, idx, 200, "OK", "application/json",
                            is_head ? NULL : body, (size_t)n, conn_close_hdr);
         return;
@@ -2518,10 +3415,11 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
     if (copy_plen == 8u && memcmp(saved_path, "/metrics", 8u) == 0) {
         ShServerStats st;
         sh_server_get_stats(srv, &st);
-        char body[1024];
+        char body[1536];
         int n = snprintf(
             body, sizeof(body),
             "{\"online\":%u,\"rooms\":%u,\"listedRooms\":%u,\"queueEntries\":%u,"
+            "\"active_matches\":%u,\"data_loaded\":%s,\"stages\":%u,\"chess\":%u,"
             "\"activeConns\":%u,\"wsConns\":%u,\"clusterConns\":%u,"
             "\"rx_frames\":%llu,\"tx_frames\":%llu,\"rx_bytes\":%llu,\"tx_bytes\":%llu,"
             "\"dropped_snaps\":%llu,\"rate_drops\":%llu,\"abuse_closes\":%llu,"
@@ -2529,6 +3427,7 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
             "\"http_requests\":%llu,\"static_files_served\":%llu,"
             "\"rss_kb\":%llu,\"uptime_ms\":%lld}",
             st.online, st.rooms, st.listed_rooms, st.queue_entries,
+            st.active_matches, st.data_loaded ? "true" : "false", st.stages, st.chess,
             st.active_conns, st.ws_conns, st.cluster_conns,
             (unsigned long long)st.rx_frames, (unsigned long long)st.tx_frames,
             (unsigned long long)st.rx_bytes, (unsigned long long)st.tx_bytes,
@@ -2712,7 +3611,9 @@ static void srv_on_timer_tick(ShServer *srv) {
     ShLobbyExpireEvent expired[64];
     uint32_t nexp = sh_lobby_sweep_expired(srv->lobby, now_ms, expired, 64u);
     for (uint32_t i = 0; i < nexp; i++) {
-        if (!expired[i].room_disposed && expired[i].room_idx >= 0) {
+        if (expired[i].room_disposed && expired[i].room_idx >= 0) {
+            room_match_dispose(srv, expired[i].room_idx);
+        } else if (!expired[i].room_disposed && expired[i].room_idx >= 0) {
             broadcast_room_state(srv, expired[i].room_idx, now_ms);
         }
     }
@@ -2749,6 +3650,26 @@ static void srv_on_timer_tick(ShServer *srv) {
     }
 }
 
+static void srv_on_match_tick(ShServer *srv) {
+    uint64_t expirations = 0;
+    while (read(srv->match_timer_fd, &expirations, sizeof(expirations)) > 0) {}
+
+    if (srv->active_matches == 0u || !srv->room_matches) return;
+
+    int64_t now_ms = srv_now_ms();
+    for (uint32_t ridx = 0u; ridx < srv->room_match_cap; ridx++) {
+        ShRoomMatch *rm = &srv->room_matches[ridx];
+        if (!rm->lm) continue;
+
+        ShMatchEmitCtx ectx = { .srv = srv, .rm = rm };
+        sh_live_match_tick(rm->lm, now_ms, match_emit_cb, &ectx);
+
+        if (rm->lm && rm->lm->phase == SH_PHASE_ENDED) {
+            room_match_finish(srv, (int32_t)ridx, now_ms);
+        }
+    }
+}
+
 /* =========================================================================
  * Part 9: Public ShServer API
  * ========================================================================= */
@@ -2763,6 +3684,7 @@ SH_API void sh_server_config_default(ShServerConfig *cfg) {
     cfg->hard_buffer_bytes = SH_SERVER_HARD_BUFFER_BYTES;
     cfg->heartbeat_slices = SH_SERVER_HEARTBEAT_SLICES;
     cfg->heartbeat_tick_ms = SH_SERVER_HEARTBEAT_TICK_MS;
+    cfg->match_tick_ms = SH_SERVER_MATCH_TICK_MS;
     cfg->reuse_port = true;
 }
 
@@ -2779,11 +3701,13 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
         if (srv->cfg.hard_buffer_bytes == 0u) srv->cfg.hard_buffer_bytes = SH_SERVER_HARD_BUFFER_BYTES;
         if (srv->cfg.heartbeat_slices == 0u)  srv->cfg.heartbeat_slices = SH_SERVER_HEARTBEAT_SLICES;
         if (srv->cfg.heartbeat_tick_ms == 0u) srv->cfg.heartbeat_tick_ms = SH_SERVER_HEARTBEAT_TICK_MS;
+        if (srv->cfg.match_tick_ms == 0u)     srv->cfg.match_tick_ms = SH_SERVER_MATCH_TICK_MS;
     }
 
     srv->listen_fd = -1;
     srv->epoll_fd = -1;
     srv->timer_fd = -1;
+    srv->match_timer_fd = -1;
     srv->wakeup_fd = -1;
     srv->started_mono_ms = srv_mono_ms();
     atomic_init(&srv->stop_flag, false);
@@ -2832,7 +3756,7 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
     slab_init(&srv->rx_slab, SH_SRV_RX_SLAB_BYTES);
     slab_init(&srv->tx_slab, SH_SRV_TX_SLAB_BYTES);
 
-    if (!fd_map_ensure(srv, 1024) || !session_map_ensure(srv, 256)) {
+    if (!fd_map_ensure(srv, 1024) || !session_map_ensure(srv, 256) || !room_match_ensure(srv, 64)) {
         sh_server_destroy(srv);
         return NULL;
     }
@@ -2848,10 +3772,23 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
         sh_lobby_set_caps(srv->lobby, &srv->cfg.lobby_caps);
     }
 
+    if (!srv_init_game_data(srv)) {
+        sh_server_destroy(srv);
+        return NULL;
+    }
+
+    int32_t pool_threads = (srv->cfg.worker_threads > 0u) ? (int32_t)srv->cfg.worker_threads : 1;
+    srv->battle_pool = sh_pool_create(pool_threads);
+    if (!srv->battle_pool) {
+        sh_server_destroy(srv);
+        return NULL;
+    }
+
     srv->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     srv->wakeup_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     srv->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    if (srv->epoll_fd < 0 || srv->wakeup_fd < 0 || srv->timer_fd < 0) {
+    srv->match_timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (srv->epoll_fd < 0 || srv->wakeup_fd < 0 || srv->timer_fd < 0 || srv->match_timer_fd < 0) {
         sh_server_destroy(srv);
         return NULL;
     }
@@ -2862,6 +3799,16 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
     its.it_interval.tv_nsec = (long)((srv->cfg.heartbeat_tick_ms % 1000u) * 1000000u);
     its.it_value = its.it_interval;
     if (timerfd_settime(srv->timer_fd, 0, &its, NULL) != 0) {
+        sh_server_destroy(srv);
+        return NULL;
+    }
+
+    struct itimerspec mits;
+    memset(&mits, 0, sizeof(mits));
+    mits.it_interval.tv_sec = (time_t)(srv->cfg.match_tick_ms / 1000u);
+    mits.it_interval.tv_nsec = (long)((srv->cfg.match_tick_ms % 1000u) * 1000000u);
+    mits.it_value = mits.it_interval;
+    if (timerfd_settime(srv->match_timer_fd, 0, &mits, NULL) != 0) {
         sh_server_destroy(srv);
         return NULL;
     }
@@ -2879,6 +3826,11 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
         sh_server_destroy(srv);
         return NULL;
     }
+    ev.data.fd = srv->match_timer_fd;
+    if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_ADD, srv->match_timer_fd, &ev) != 0) {
+        sh_server_destroy(srv);
+        return NULL;
+    }
 
     return srv;
 }
@@ -2892,10 +3844,30 @@ SH_API void sh_server_destroy(ShServer *srv) {
             }
         }
     }
-    if (srv->listen_fd >= 0) close(srv->listen_fd);
-    if (srv->timer_fd >= 0)  close(srv->timer_fd);
-    if (srv->wakeup_fd >= 0) close(srv->wakeup_fd);
-    if (srv->epoll_fd >= 0)  close(srv->epoll_fd);
+    if (srv->room_matches) {
+        for (uint32_t i = 0; i < srv->room_match_cap; i++) {
+            if (srv->room_matches[i].lm) {
+                sh_live_match_destroy(srv->room_matches[i].lm);
+                srv->room_matches[i].lm = NULL;
+            }
+        }
+        free(srv->room_matches);
+        srv->room_matches = NULL;
+        srv->room_match_cap = 0u;
+        srv->active_matches = 0u;
+    }
+
+    if (srv->listen_fd >= 0)      close(srv->listen_fd);
+    if (srv->timer_fd >= 0)       close(srv->timer_fd);
+    if (srv->match_timer_fd >= 0) close(srv->match_timer_fd);
+    if (srv->wakeup_fd >= 0)      close(srv->wakeup_fd);
+    if (srv->epoll_fd >= 0)       close(srv->epoll_fd);
+
+    if (srv->battle_pool) {
+        sh_pool_destroy(srv->battle_pool);
+        srv->battle_pool = NULL;
+    }
+    srv_destroy_game_data(srv);
 
     slab_destroy(&srv->rx_slab);
     slab_destroy(&srv->tx_slab);
@@ -3007,6 +3979,10 @@ SH_API int sh_server_step(ShServer *srv, int timeout_ms) {
             srv_on_timer_tick(srv);
             continue;
         }
+        if (fd == srv->match_timer_fd) {
+            srv_on_match_tick(srv);
+            continue;
+        }
         if (fd == srv->wakeup_fd) {
             uint64_t v = 0;
             while (read(srv->wakeup_fd, &v, sizeof(v)) > 0) {}
@@ -3057,6 +4033,14 @@ SH_API void sh_server_get_stats(const ShServer *srv, ShServerStats *out_stats) {
     out_stats->rooms = sh_lobby_room_count(srv->lobby);
     out_stats->listed_rooms = sh_lobby_listed_count(srv->lobby);
     out_stats->queue_entries = sh_mm_entry_count(srv->mm);
+    out_stats->active_matches = srv->active_matches;
+    out_stats->data_loaded = (srv->ds != NULL);
+    out_stats->stages = srv->ds
+                            ? (uint32_t)srv->ds->stage_count
+                            : (srv->owned_default_grid ? 1u : 0u);
+    out_stats->chess = srv->ds
+                           ? (uint32_t)srv->ds->chess_count
+                           : (uint32_t)srv->catalog.num_chess;
     out_stats->rss_kb = srv_read_rss_kb();
     out_stats->uptime_ms = srv_mono_ms() - srv->started_mono_ms;
 }

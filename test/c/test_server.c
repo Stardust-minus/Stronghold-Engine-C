@@ -807,14 +807,235 @@ static void test_64_client_1000_msg_throughput_and_fd_leaks(void) {
     ASSERT_EQ_INT(fds_after, fds_before, "zero file descriptor leaks after 64-client run & shutdown");
 }
 
+/* =========================================================================
+ * Test 5: Full Zero-Node Live WebSocket Match E2E (30 Hz Reactor + BattlePool)
+ * ========================================================================= */
+
+static bool ws_recv_matching(
+    TestWsClient *c, const char *needle1, const char *needle2,
+    char *out, size_t cap, int max_frames)
+{
+    for (int i = 0; i < max_frames; i++) {
+        uint8_t op = 0;
+        size_t len = 0;
+        if (!ws_recv_frame(c, &op, out, cap, &len)) return false;
+        if (op == SH_WS_OP_PING) {
+            (void)ws_send_frame(c, SH_WS_OP_PONG, out, len);
+            continue;
+        }
+        if (op != SH_WS_OP_TEXT) continue;
+        if (needle1 && strstr(out, needle1) == NULL) continue;
+        if (needle2 && strstr(out, needle2) == NULL) continue;
+        return true;
+    }
+    return false;
+}
+
+static void run_live_zero_node_match_e2e(const char *data_dir, const char *label) {
+    int fds_before = count_open_fds();
+    bool expect_data = (data_dir != NULL && data_dir[0] != '\0');
+
+    ShServerConfig cfg;
+    sh_server_config_default(&cfg);
+    cfg.port = 0;
+    cfg.bind_loopback = true;
+    cfg.data_dir = data_dir;
+    cfg.worker_threads = 2;
+    cfg.max_conns = 256;
+    cfg.match_tick_ms = 10;
+
+    ShServer *srv = sh_server_create(&cfg);
+    ASSERT_TRUE(srv != NULL, "live match server created");
+    if (!srv) return;
+    ASSERT_EQ_INT(sh_server_listen(srv), 0, "live match server listening");
+    uint16_t port = sh_server_port(srv);
+
+    pthread_t th;
+    ASSERT_EQ_INT(pthread_create(&th, NULL, server_thread_fn, srv), 0, "live match thread started");
+
+    /* 1. Verify /healthz & /metrics expose game data & active_matches before match */
+    char http_buf[4096];
+    ASSERT_TRUE(http_get(port, "/healthz", http_buf, sizeof(http_buf)), "GET /healthz pre-match");
+    ASSERT_STR_CONTAINS(http_buf, "\"active_matches\":0", "/healthz active_matches:0 pre-match");
+    ASSERT_STR_CONTAINS(http_buf, expect_data ? "\"data_loaded\":true" : "\"data_loaded\":false",
+                        "/healthz data_loaded matches config");
+    uint32_t st_cnt = 0, ch_cnt = 0;
+    ASSERT_TRUE(extract_json_u32_field(http_buf, "stages", &st_cnt) &&
+                (expect_data ? (st_cnt >= 13u) : (st_cnt == 1u)),
+                "/healthz stages count valid");
+    ASSERT_TRUE(extract_json_u32_field(http_buf, "chess", &ch_cnt) &&
+                (expect_data ? (ch_cnt >= 100u) : (ch_cnt == 12u)),
+                "/healthz chess count valid");
+
+    ASSERT_TRUE(http_get(port, "/metrics", http_buf, sizeof(http_buf)), "GET /metrics pre-match");
+    ASSERT_STR_CONTAINS(http_buf, "\"active_matches\":0", "/metrics active_matches:0");
+    ASSERT_STR_CONTAINS(http_buf, "\"stages\":", "/metrics has stages");
+    ASSERT_STR_CONTAINS(http_buf, "\"chess\":", "/metrics has chess");
+
+    /* 2. Connect real masked WS client -> hello -> room.create (coop) -> room.addBot */
+    TestWsClient c1;
+    char msg[65536];
+    ASSERT_TRUE(ws_connect(&c1, port, "/ws", NULL, "sp.plain", NULL, 0), "live match WS connected");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"hello\",\"playerId\":\"hero1\",\"name\":\"HeroOne\",\"rid\":100}"),
+                "send hello");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"hello.ok\"", "\"rid\":100", msg, sizeof(msg), 16),
+                "recv hello.ok");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.create\",\"mode\":\"coop\",\"difficulty\":\"normal\",\"capacity\":4}"),
+                "send room.create coop");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"inMatch\":false", msg, sizeof(msg), 16),
+                "recv room.state pre-start");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.addBot\",\"name\":\"AlphaBot\"}"), "send room.addBot");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"isBot\":true", msg, sizeof(msg), 16),
+                "recv room.state with bot");
+
+    /* 3. room.start -> assert room.state(inMatch:true), ok, initial m.public & m.private */
+    ASSERT_TRUE(ws_send_text(&c1,
+        "{\"t\":\"room.start\",\"maxRounds\":1,\"bossRound\":0,\"resultMs\":150,\"rid\":101}"),
+        "send room.start");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"inMatch\":true", msg, sizeof(msg), 16),
+                "recv room.state inMatch:true");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":101", msg, sizeof(msg), 16),
+                "recv room.start ok");
+    ASSERT_STR_CONTAINS(msg, "\"matchId\":", "room.start ok includes matchId");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.public\"", "\"phase\":\"INFO_CHECK\"", msg, sizeof(msg), 16),
+                "recv initial m.public INFO_CHECK");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.private\"", "\"seat\":0", msg, sizeof(msg), 16),
+                "recv initial m.private seat 0");
+
+    /* Verify /healthz shows active_matches: 1 while live match is running */
+    ASSERT_TRUE(http_get(port, "/healthz", http_buf, sizeof(http_buf)), "GET /healthz during match");
+    ASSERT_STR_CONTAINS(http_buf, "\"active_matches\":1", "/healthz active_matches:1 during match");
+
+    /* 4. Draft: g.pickBand -> live 30 Hz ticks -> SP_DRAFT -> g.pickSp -> PREP */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.pickBand\",\"band\":0,\"rid\":102}"), "send g.pickBand");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":102", msg, sizeof(msg), 32),
+                "recv g.pickBand ok");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.public\"", "\"phase\":\"SP_DRAFT\"", msg, sizeof(msg), 64),
+                "30 Hz tick advanced match to SP_DRAFT");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.pickSp\",\"sp\":0,\"rid\":103}"), "send g.pickSp");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":103", msg, sizeof(msg), 32),
+                "recv g.pickSp ok");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.public\"", "\"phase\":\"PREP\"", msg, sizeof(msg), 64),
+                "30 Hz tick advanced match to PREP");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.private\"", "\"shop\":[", msg, sizeof(msg), 32),
+                "recv PREP m.private with shop");
+
+    /* 5. Prep commands: g.lock -> g.buy -> g.place -> g.speed -> g.ready */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.lock\",\"slot\":1,\"locked\":true,\"rid\":104}"),
+                "send g.lock");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":104", msg, sizeof(msg), 32),
+                "recv g.lock ok");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.buy\",\"slot\":0,\"rid\":105}"), "send g.buy slot 0");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":105", msg, sizeof(msg), 32),
+                "recv g.buy ok");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.private\"", "\"hand\":[{\"uid\":", msg, sizeof(msg), 32),
+                "recv m.private with purchased unit in hand");
+
+    uint32_t unit_uid = 0;
+    const char *hand_p = strstr(msg, "\"hand\":[");
+    ASSERT_TRUE(hand_p != NULL && extract_json_u32_field(hand_p, "uid", &unit_uid) && unit_uid > 0u,
+                "extracted purchased unit uid from m.private");
+
+    char place_cmd[128];
+    snprintf(place_cmd, sizeof(place_cmd),
+             "{\"t\":\"g.place\",\"uid\":%u,\"r\":10,\"c\":4,\"dir\":1,\"rid\":106}", unit_uid);
+    ASSERT_TRUE(ws_send_text(&c1, place_cmd), "send g.place");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":106", msg, sizeof(msg), 32),
+                "recv g.place ok");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.private\"", "\"board\":[{\"uid\":", msg, sizeof(msg), 32),
+                "recv m.private with placed unit on board");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.speed\",\"speed\":4,\"rid\":107}"), "send g.speed 4x");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":107", msg, sizeof(msg), 32),
+                "recv g.speed ok");
+
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.ready\",\"rid\":108}"), "send g.ready");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":108", msg, sizeof(msg), 32),
+                "recv g.ready ok");
+
+    /* 6. Wait on live 30 Hz ticks during COMBAT -> collect b.snap, b.sync, m.result, room.state(inMatch:false) */
+    int snap_cnt = 0;
+    int sync_cnt = 0;
+    bool got_combat_phase = false;
+    bool got_result = false;
+    bool got_post_room_state = false;
+
+    int64_t deadline_us = mono_us() + 25000000LL; /* 25s safety budget */
+    while (mono_us() < deadline_us && !(got_result && got_post_room_state)) {
+        uint8_t op = 0;
+        size_t len = 0;
+        errno = 0;
+        if (!ws_recv_frame(&c1, &op, msg, sizeof(msg), &len)) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
+        if (op == SH_WS_OP_PING) {
+            (void)ws_send_frame(&c1, SH_WS_OP_PONG, msg, len);
+            continue;
+        }
+        if (op != SH_WS_OP_TEXT) continue;
+        if (strstr(msg, "\"t\":\"b.snap\"") != NULL) {
+            snap_cnt++;
+        } else if (strstr(msg, "\"t\":\"b.sync\"") != NULL) {
+            sync_cnt++;
+        } else if (strstr(msg, "\"t\":\"m.public\"") != NULL &&
+                   strstr(msg, "\"phase\":\"COMBAT\"") != NULL) {
+            got_combat_phase = true;
+        } else if (strstr(msg, "\"t\":\"m.result\"") != NULL) {
+            got_result = true;
+            if (deadline_us < mono_us() + 2000000LL) {
+                deadline_us = mono_us() + 2000000LL;
+            }
+        } else if (strstr(msg, "\"t\":\"room.state\"") != NULL &&
+                   strstr(msg, "\"inMatch\":false") != NULL) {
+            got_post_room_state = true;
+        }
+    }
+
+    printf("  [LIVE-E2E:%s] stages=%u chess=%u | combat=%s b.snap=%d b.sync=%d m.result=%s post_room=%s\n",
+           label, (unsigned)st_cnt, (unsigned)ch_cnt,
+           got_combat_phase ? "yes" : "no", snap_cnt, sync_cnt,
+           got_result ? "yes" : "no", got_post_room_state ? "yes" : "no");
+
+    ASSERT_TRUE(got_combat_phase, "received m.public phase COMBAT");
+    ASSERT_TRUE(snap_cnt > 0, "received live b.snap frames over TCP WebSocket during COMBAT");
+    ASSERT_TRUE(sync_cnt > 0, "received live b.sync frames over TCP WebSocket during COMBAT");
+    ASSERT_TRUE(got_result, "match completed cleanly and emitted m.result");
+    ASSERT_TRUE(got_post_room_state, "post-match room.state broadcast with inMatch:false");
+
+    /* 7. Verify /healthz shows active_matches back to 0 after match ended */
+    ASSERT_TRUE(http_get(port, "/healthz", http_buf, sizeof(http_buf)), "GET /healthz post-match");
+    ASSERT_STR_CONTAINS(http_buf, "\"active_matches\":0", "/healthz active_matches:0 post-match");
+
+    ws_close(&c1);
+
+    sh_server_stop(srv);
+    pthread_join(th, NULL);
+    sh_server_destroy(srv);
+
+    int fds_after = count_open_fds();
+    ASSERT_EQ_INT(fds_after, fds_before, "zero file descriptor leaks after live match E2E & shutdown");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
-    printf("Running sh_server pure-C23 epoll WebSocket + HTTP + Lobby E2E tests...\n");
+    printf("Running sh_server pure-C23 epoll WebSocket + HTTP + Lobby + LiveMatch E2E tests...\n");
     test_sha1_and_rfc6455_vector();
     test_http_and_static_server();
     test_ws_lobby_and_matchmaker_e2e();
     test_64_client_1000_msg_throughput_and_fd_leaks();
+    run_live_zero_node_match_e2e(NULL, "synthetic");
+
+    const char *sp_data_dir = getenv("SP_DATA_DIR");
+    if (sp_data_dir && sp_data_dir[0] != '\0') {
+        run_live_zero_node_match_e2e(sp_data_dir, "data-dir");
+    }
 
     printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

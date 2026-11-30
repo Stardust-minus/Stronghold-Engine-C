@@ -24,6 +24,7 @@ static void print_usage(const char *prog) {
             "  --port <port>        TCP listen port (default: %u)\n"
             "  --host <addr>        Bind address or 'any' / 'localhost' (default: any)\n"
             "  --public <dir>       Static web assets directory (optional)\n"
+            "  --data <dir>         GameData JSON directory (optional; built-in synthetic if omitted)\n"
             "  --max-conns <n>      Maximum concurrent sockets (default: %u)\n"
             "  --threads <n>        Worker pool threads hint (default: 1)\n"
             "  -h, --help           Show this help message\n",
@@ -61,6 +62,8 @@ int main(int argc, char **argv) {
             cfg.bind_host = argv[++i];
         } else if (strcmp(arg, "--public") == 0 && i + 1 < argc) {
             cfg.public_dir = argv[++i];
+        } else if (strcmp(arg, "--data") == 0 && i + 1 < argc) {
+            cfg.data_dir = argv[++i];
         } else if (strcmp(arg, "--max-conns") == 0 && i + 1 < argc) {
             uint32_t v = 0;
             if (!parse_u32_arg(argv[++i], &v) || v == 0u || v > 1000000u) {
@@ -105,11 +108,16 @@ int main(int argc, char **argv) {
     }
 
     g_server = srv;
+    ShServerStats init_st;
+    sh_server_get_stats(srv, &init_st);
     fprintf(stdout,
-            "stronghold_server listening on port %u (max_conns=%u, threads=%u%s%s)\n",
+            "stronghold_server listening on port %u (max_conns=%u, threads=%u, data_loaded=%s, stages=%u, chess=%u%s%s)\n",
             (unsigned)sh_server_port(srv),
             (unsigned)cfg.max_conns,
             (unsigned)cfg.worker_threads,
+            init_st.data_loaded ? "true" : "false",
+            (unsigned)init_st.stages,
+            (unsigned)init_st.chess,
             cfg.public_dir ? ", public=" : "",
             cfg.public_dir ? cfg.public_dir : "");
     fflush(stdout);

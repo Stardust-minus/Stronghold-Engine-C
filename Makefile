@@ -64,7 +64,15 @@ CORE_SRCS := \
 	src/core/net_stack.c \
 	src/core/match_pool.c \
 	src/core/bot_engine.c \
-	src/core/combat_wire.c
+	src/core/combat_wire.c \
+	src/core/data_loader.c \
+	src/core/content_core.c \
+	src/core/content_dsl.c \
+	src/core/content_enemies.c \
+	src/core/content_rules.c \
+	src/core/content_tokens.c \
+	src/core/content_kits.c \
+	src/core/live_match.c
 
 ifeq ($(UNAME_S),Linux)
   CORE_SRCS += src/core/epoll_server.c
@@ -100,7 +108,9 @@ ADDON  := $(BUILD_DIR)/stronghold_engine.node
 SERVER := $(BUILD_DIR)/stronghold_server
 CTESTS := $(BUILD_DIR)/test_core $(BUILD_DIR)/test_pool $(BUILD_DIR)/test_lobby \
           $(BUILD_DIR)/test_net $(BUILD_DIR)/test_match_pool $(BUILD_DIR)/test_bot \
-          $(BUILD_DIR)/test_wire $(BUILD_DIR)/test_hooks $(BUILD_DIR)/test_mechanics $(BUILD_DIR)/test_skills
+          $(BUILD_DIR)/test_wire $(BUILD_DIR)/test_hooks $(BUILD_DIR)/test_mechanics \
+          $(BUILD_DIR)/test_skills $(BUILD_DIR)/test_data $(BUILD_DIR)/test_content_core \
+          $(BUILD_DIR)/test_content_rules $(BUILD_DIR)/test_kits $(BUILD_DIR)/test_live_match
 ifeq ($(UNAME_S),Linux)
   CTESTS += $(BUILD_DIR)/test_server
 endif
