@@ -3,12 +3,14 @@
 #include "stronghold/sh_server.h"
 #include "stronghold/sh_deflate.h"
 #include "stronghold/sh_live_match.h"
+#include "stronghold/sh_match_rules.h"
 #include "stronghold/sh_cluster.h"
 #include "stronghold/sh_persist.h"
 
-/* Isolate sh_data.h typedef/enum names that also exist in sh_match.h / sh_lobby.h */
+/* Isolate sh_data.h typedef/enum names that also exist in sh_match.h / sh_lobby.h / sh_content.h */
 #define ShChessDef     ShDataChessDef
 #define ShBondDef      ShDataBondDef
+#define ShBbEntry      ShDataBbEntry
 #define SH_DIFF_FUNNY  SH_DATA_DIFF_FUNNY
 #define SH_DIFF_NORMAL SH_DATA_DIFF_NORMAL
 #define SH_DIFF_HARD   SH_DATA_DIFF_HARD
@@ -16,10 +18,13 @@
 #include "stronghold/sh_data.h"
 #undef ShChessDef
 #undef ShBondDef
+#undef ShBbEntry
 #undef SH_DIFF_FUNNY
 #undef SH_DIFF_NORMAL
 #undef SH_DIFF_HARD
 #undef SH_DIFF_ABYSS
+
+#include "stronghold/sh_kits_shared.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -443,10 +448,12 @@ struct ShServer {
     uint32_t        presence_cursor;
     uint64_t        auto_pid_seq;
 
-    /* Shared immutable GameData, battle pool & live matches */
-    ShDataStore     *ds;
-    ShGameData      *gd;
-    ShMatchCatalog   catalog;
+    /* Shared immutable GameData, rules catalog, 277-kit registry, battle pool & live matches */
+    ShDataStore         *ds;
+    ShGameData          *gd;
+    ShMatchRulesCatalog *rules_catalog;
+    ShOpKitRegistry     *opkit_registry;
+    ShMatchCatalog       catalog;
     ShSharedItemPool init_item_pool;
     bool             has_item_pool;
     int32_t          chess_def_ids[SH_MAX_CHESS_DEFS];
@@ -1461,6 +1468,18 @@ static bool srv_init_game_data(ShServer *srv) {
             /* Auto-derived <repo_dir>/data lacked full game tables; fall back to synthetic */
         }
     }
+
+    /* Initialize server-shared read-only 277-operator kit registry & full match rules catalog */
+    srv->opkit_registry = (ShOpKitRegistry *)calloc(1u, sizeof(ShOpKitRegistry));
+    if (srv->opkit_registry) {
+        sh_opkit_registry_init(srv->opkit_registry);
+        sh_opkits_register_all(srv->opkit_registry);
+    }
+    if (load_data_dir && srv->ds) {
+        srv->rules_catalog = sh_match_rules_catalog_load_dir(load_data_dir);
+    } else {
+        srv->rules_catalog = sh_match_rules_catalog_create_default();
+    }
     if (srv->ds) {
         const ShDataStore *ds = srv->ds;
 
@@ -1735,6 +1754,14 @@ static void srv_destroy_game_data(ShServer *srv) {
     if (srv->gd) {
         sh_gd_destroy(srv->gd);
         srv->gd = NULL;
+    }
+    if (srv->rules_catalog) {
+        sh_match_rules_catalog_destroy(srv->rules_catalog);
+        srv->rules_catalog = NULL;
+    }
+    if (srv->opkit_registry) {
+        free(srv->opkit_registry);
+        srv->opkit_registry = NULL;
     }
     if (srv->ds) {
         sh_data_destroy(srv->ds);
@@ -2903,6 +2930,11 @@ static void handle_ws_text(
         lcfg.round_wave_count = srv->round_wave_count;
         lcfg.battle_pool = srv->battle_pool;
         lcfg.state_delta = srv->delta;
+        lcfg.data_store = srv->ds;
+        lcfg.data_dir = (srv->cfg.data_dir && srv->cfg.data_dir[0]) ? srv->cfg.data_dir
+                      : (srv->has_data_root ? srv->data_root : NULL);
+        lcfg.rules_catalog = srv->rules_catalog;
+        lcfg.opkit_registry = srv->opkit_registry;
         lcfg.start_ms = now_ms;
         lcfg.difficulty = diff_to_str(r->difficulty);
         if (srv->ds) {
@@ -4273,6 +4305,11 @@ static void srv_handle_cluster_prepare(
     lcfg.round_wave_count = srv->round_wave_count;
     lcfg.battle_pool = srv->battle_pool;
     lcfg.state_delta = srv->delta;
+    lcfg.data_store = srv->ds;
+    lcfg.data_dir = (srv->cfg.data_dir && srv->cfg.data_dir[0]) ? srv->cfg.data_dir
+                  : (srv->has_data_root ? srv->data_root : NULL);
+    lcfg.rules_catalog = srv->rules_catalog;
+    lcfg.opkit_registry = srv->opkit_registry;
     lcfg.start_ms = now_ms;
     lcfg.difficulty = diff_to_str(r->difficulty);
     if (srv->ds) {

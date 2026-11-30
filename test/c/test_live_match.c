@@ -3,6 +3,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "stronghold/sh_live_match.h"
+#include "stronghold/sh_match_rules.h"
+#include "stronghold/sh_kits_shared.h"
 
 #include <assert.h>
 #include <math.h>
@@ -1201,14 +1203,17 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
     CHECK(strstr(buf, "\"turn\":\"doc_hero\"") != NULL);
     CHECK(strstr(buf, "\"picks\":{}") != NULL);
 
-    /* 3. Browser g.band with string bandId -> SP_DRAFT (must contain "sp":{...}) */
+    /* 3. Browser g.band with string bandId -> SP_DRAFT (must contain real official "sp":{...}, NOT placeholder sp_0..sp_3) */
     CHECK(send_json(lm, 0, "{\"t\":\"g.band\",\"bandId\":\"band_1\",\"rid\":12}", now + 20) == SH_LIVE_OK);
     CHECK(lm->phase == SH_PHASE_SP_DRAFT);
     CHECK(lm->seats[0].band_id == 1);
     len = sh_live_match_emit_public_json(lm, now + 20, buf, sizeof(buf));
     assert_has_all_keys(buf, len, PUBLIC_KEYS);
-    CHECK(strstr(buf, "\"sp\":{\"family\":\"standard\"") != NULL);
-    CHECK(strstr(buf, "\"cards\":[{\"idx\":0,\"id\":\"sp_0\"") != NULL);
+    CHECK(strstr(buf, "\"sp\":{") != NULL);
+    CHECK(strstr(buf, "\"sp\":{\"family\":\"standard\"") == NULL);
+    CHECK(strstr(buf, "\"id\":\"sp_0\"") == NULL);
+    CHECK(strstr(buf, "\"cards\":[{\"idx\":0,\"kind\":") != NULL);
+    CHECK(strstr(buf, "\"pickedBy\":") != NULL);
     CHECK(strstr(buf, "\"bandId\":\"band_1\"") != NULL);
 
     /* 4. SP_DRAFT -> ROUND_START -> PREP */
@@ -1227,7 +1232,11 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
 
     uint32_t uid = 0u;
     for (int32_t i = 0; i < SH_MATCH_HAND_SLOTS; i++) {
-        if (lm->match.players[0].hand[i].active) { uid = lm->match.players[0].hand[i].uid; break; }
+        if (lm->match.players[0].hand[i].active &&
+            lm->match.players[0].hand[i].kind == SH_PIECE_CHESS) {
+            uid = lm->match.players[0].hand[i].uid;
+            break;
+        }
     }
     CHECK(uid > 0u);
 
@@ -1296,6 +1305,240 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
     CHECK(sh_live_match_emit_result_json(lm, NULL, 0u) == len);
 
     sh_live_match_destroy(lm);
+}
+
+/* =========================================================================
+ * Test 7: Real Official SP_DRAFT, g.bandCmd, Consumables, Hidden Core &
+ *         Full 1:1 Combat Attachment (277 Op Kits + 322 Enemies + Systems)
+ * ========================================================================= */
+
+static void test_real_sp_draft_rules_and_full_combat_attachment(const TestFixture *f) {
+    /* Build a custom ShMatchRulesCatalog with an active g.bandCmd skill */
+    ShMatchRulesCatalog *rcat = sh_match_rules_catalog_create_default();
+    CHECK(rcat != NULL);
+    int32_t amiya_idx = sh_rules_find_band(rcat, "band_amiya");
+    CHECK(amiya_idx >= 0);
+    ShBandSkillDef *sk = &rcat->bands[amiya_idx].skills[0];
+    memset(sk, 0, sizeof(*sk));
+    snprintf(sk->effect_id, sizeof(sk->effect_id), "cmd_gain_gold_test");
+    sk->type = SH_BAND_SKILL_ACTIVE;
+    sk->avail_type = SH_BAND_AVAIL_ROUND_RESET;
+    sk->avail_count = 1;
+    sk->cost = 0;
+    sk->target_type = SH_BAND_TGT_NO_TARGET;
+    sk->buff_count = 1;
+    snprintf(sk->buffs[0].key, sizeof(sk->buffs[0].key), "skill_gain_gold_cd_by_gold");
+    snprintf(sk->buffs[0].bb[0].key, sizeof(sk->buffs[0].bb[0].key), "mingold");
+    sk->buffs[0].bb[0].val = 3.0;
+    snprintf(sk->buffs[0].bb[1].key, sizeof(sk->buffs[0].bb[1].key), "maxgold");
+    sk->buffs[0].bb[1].val = 3.0;
+    sk->buffs[0].bb_count = 2;
+    rcat->bands[amiya_idx].skill_count = 1;
+
+    /* Prepare a mini GameData with a real official registered operator (Exusiai chess_char_3_01_a) */
+    ShGameData *gd = sh_gd_create(16);
+    CHECK(gd != NULL);
+    int32_t cdef_ids[SH_MAX_CHESS_DEFS];
+    for (int32_t i = 0; i < SH_MAX_CHESS_DEFS; i++) cdef_ids[i] = -1;
+    static const int32_t rng_rc[16] = { 0,0, 0,1, 0,2, 0,3, -1,1, 1,1, -1,2, 1,2 };
+    for (int32_t i = 0; i < f->cat.num_chess; i++) {
+        const ShUnitDefEntry *src = sh_gd_get_unit(f->gd, f->chess_def_ids[i]);
+        CHECK(src != NULL);
+        ShUnitDefEntry e = *src;
+        if (i == 0) {
+            snprintf(e.id_str, sizeof(e.id_str), "chess_char_3_01_a");
+            memcpy(e.rel_range_rc, rng_rc, sizeof(rng_rc));
+            e.rel_range_count = 8;
+        }
+        cdef_ids[i] = sh_gd_register_unit(gd, &e);
+    }
+
+    static const char *const kItemIds[6] = {
+        "chess_item_1_03_e_a", /* 盟约之币: +1 gold on equip/consume */
+        "chess_item_1_04_e_a", /* 随身身份牌: +3 bond layers on equip/consume */
+        "chess_item_2_01_e_a",
+        "chess_item_2_02_e_a",
+        "chess_item_3_01_e_a",
+        "chess_item_3_02_e_a"
+    };
+    static const char *const kBondIds[4] = {
+        "lateranoShip", "yanShip", "victoriaShip", "kjeragShip"
+    };
+    static const char *const kBandIds[2] = { "band_amiya", "band_bldsk" };
+
+    ShLiveMatchConfig cfg;
+    sh_live_match_config_default(&cfg);
+    cfg.match_id = 701u;
+    cfg.seed = 9001u;
+    cfg.num_players = 1;
+    uint32_t pids[1] = { 8001u };
+    uint8_t bots[1] = { 0u };
+    cfg.player_ids = pids;
+    cfg.is_bot_flags = bots;
+    cfg.catalog = &f->cat;
+    cfg.init_item_pool = &f->item_pool;
+    cfg.gd = gd;
+    cfg.chess_def_ids = cdef_ids;
+    cfg.shared_grid = &f->grid;
+    cfg.rules_catalog = rcat;
+    cfg.item_id_strs = kItemIds;
+    cfg.bond_id_strs = kBondIds;
+    cfg.band_id_strs = kBandIds;
+    cfg.num_bands = 2;
+    cfg.mode_id = "mode_single_normal";
+    cfg.difficulty = "NORMAL";
+    cfg.max_rounds = 1;
+    cfg.boss_round = 1;
+    cfg.hidden_boss_id = "boss_8";
+    cfg.hidden_round = 2;
+    cfg.team_lp = 40;
+    cfg.shared_boss_hp = 500.0; /* easy boss clear to test Hidden Core unlock */
+    cfg.result_ms = 200;
+    cfg.start_ms = 1000;
+
+    ShLiveMatch *lm = sh_live_match_create(&cfg);
+    CHECK(lm != NULL);
+    CHECK(lm->rules_rt != NULL);
+    CHECK(lm->opkit_registry != NULL);
+    int32_t registered_kits = sh_opkit_count(lm->opkit_registry);
+    CHECK(registered_kits >= 270);
+    CHECK(sh_opkit_find(lm->opkit_registry, NULL, "chess_char_3_01_a") != NULL);
+
+    /* INFO_CHECK -> BAND_DRAFT -> pick official band_amiya -> SP_DRAFT */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.ready\"}", 1010) == SH_LIVE_OK);
+    CHECK(lm->phase == SH_PHASE_BAND_DRAFT);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.band\",\"bandId\":\"band_amiya\"}", 1020) == SH_LIVE_OK);
+    CHECK(lm->phase == SH_PHASE_SP_DRAFT);
+    CHECK(lm->rules_rt->sp.active);
+    CHECK(lm->rules_rt->sp.card_count >= 3);
+
+    /* Verify emitted m.public during SP_DRAFT has REAL official cards (NO sp_0..sp_3!) */
+    char pub[16384];
+    size_t plen = sh_live_match_emit_public_json(lm, 1025, pub, sizeof(pub));
+    CHECK(plen > 0u && plen < sizeof(pub));
+    CHECK(json_is_valid(pub, plen));
+    CHECK(strstr(pub, "\"id\":\"sp_0\"") == NULL);
+    CHECK(strstr(pub, "\"family\":\"standard\"") == NULL);
+    CHECK(strstr(pub, "\"cards\":[{\"idx\":0,\"kind\":") != NULL);
+    CHECK(strstr(pub, "\"pickedBy\":null") != NULL);
+
+    /* Pick SP card 0 via g.choice -> applies real card effect! */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.choice\",\"idx\":0}", 1030) == SH_LIVE_OK);
+    CHECK(lm->rules_rt->sp_cards_applied == 1);
+    CHECK(lm->phase == SH_PHASE_ROUND_START);
+
+    /* Advance ROUND_START -> PREP */
+    sh_live_match_tick(lm, 1040, NULL, NULL);
+    CHECK(lm->phase == SH_PHASE_PREP);
+
+    /* Test g.bandCmd active command -> gains +3 gold via sh_band_use_command! */
+    int32_t gold_before_cmd = lm->match.players[0].gold;
+    CHECK(send_json(lm, 0, "{\"t\":\"g.bandCmd\",\"effectId\":\"cmd_gain_gold_test\",\"rid\":71}", 1050) == SH_LIVE_OK);
+    CHECK(lm->match.players[0].gold == gold_before_cmd + 3);
+    CHECK(lm->last_ack[0] == 71u);
+
+    /* Buy chess 0 (chess_char_3_01_a, Exusiai) and place on board */
+    lm->match.players[0].gold = 30;
+    lm->match.players[0].shop[0].kind = SH_SLOT_CHESS;
+    lm->match.players[0].shop[0].chess_idx = 0;
+    lm->match.players[0].shop[0].price = 2;
+    lm->match.players[0].shop[0].bought = 0;
+    CHECK(send_json(lm, 0, "{\"t\":\"g.buy\",\"slot\":0}", 1060) == SH_LIVE_OK);
+    uint32_t exu_uid = 0u;
+    for (int32_t i = 0; i < SH_MATCH_HAND_SLOTS; i++) {
+        if (lm->match.players[0].hand[i].active &&
+            lm->match.players[0].hand[i].kind == SH_PIECE_CHESS &&
+            lm->match.players[0].hand[i].chess_idx == 0) {
+            exu_uid = lm->match.players[0].hand[i].uid;
+            break;
+        }
+    }
+    CHECK(exu_uid > 0u);
+    char cmd[192];
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"g.place\",\"uid\":%u,\"r\":10,\"c\":5,\"dir\":\"RIGHT\"}", exu_uid);
+    CHECK(send_json(lm, 0, cmd, 1065) == SH_LIVE_OK);
+
+    /* Equip consumable 盟约之币 (chess_item_1_03_e_a) -> +1 gold and consumed! */
+    int32_t islot = lm->match.players[0].shop_chess_slots;
+    lm->match.players[0].shop[islot].kind = SH_SLOT_ITEM;
+    lm->match.players[0].shop[islot].chess_idx = 0; /* chess_item_1_03_e_a */
+    lm->match.players[0].shop[islot].price = 1;
+    lm->match.players[0].shop[islot].bought = 0;
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"g.buy\",\"slot\":%d}", islot);
+    CHECK(send_json(lm, 0, cmd, 1070) == SH_LIVE_OK);
+    uint32_t coin_uid = 0u;
+    for (int32_t i = 0; i < SH_MATCH_HAND_SLOTS; i++) {
+        if (lm->match.players[0].hand[i].active &&
+            lm->match.players[0].hand[i].kind == SH_PIECE_ITEM &&
+            lm->match.players[0].hand[i].chess_idx == 0) {
+            coin_uid = lm->match.players[0].hand[i].uid;
+            break;
+        }
+    }
+    CHECK(coin_uid > 0u);
+    int32_t gold_pre_coin = lm->match.players[0].gold;
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"g.equip\",\"uid\":%u,\"targetUid\":%u}", coin_uid, exu_uid);
+    CHECK(send_json(lm, 0, cmd, 1075) == SH_LIVE_OK);
+    CHECK(lm->match.players[0].gold >= gold_pre_coin + 1);
+
+    /* Equip consumable 随身身份牌 (chess_item_1_04_e_a) -> +3 bond layers on lateranoShip! */
+    lm->match.players[0].shop[islot].kind = SH_SLOT_ITEM;
+    lm->match.players[0].shop[islot].chess_idx = 1; /* chess_item_1_04_e_a */
+    lm->match.players[0].shop[islot].price = 1;
+    lm->match.players[0].shop[islot].bought = 0;
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"g.buy\",\"slot\":%d}", islot);
+    CHECK(send_json(lm, 0, cmd, 1080) == SH_LIVE_OK);
+    uint32_t badge_uid = 0u;
+    for (int32_t i = 0; i < SH_MATCH_HAND_SLOTS; i++) {
+        if (lm->match.players[0].hand[i].active &&
+            lm->match.players[0].hand[i].kind == SH_PIECE_ITEM &&
+            lm->match.players[0].hand[i].chess_idx == 1) {
+            badge_uid = lm->match.players[0].hand[i].uid;
+            break;
+        }
+    }
+    CHECK(badge_uid > 0u);
+    int32_t lat_bi = sh_rules_find_bond(rcat, "lateranoShip");
+    CHECK(lat_bi >= 0);
+    int32_t lat_before = lm->rules_rt->seats[0].layers[lat_bi];
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"g.equip\",\"uid\":%u,\"targetUid\":%u}", badge_uid, exu_uid);
+    CHECK(send_json(lm, 0, cmd, 1085) == SH_LIVE_OK);
+    CHECK(lm->rules_rt->seats[0].layers[lat_bi] >= lat_before + 3);
+
+    /* Give enough active bond layers to satisfy sh_hidden_core_check_eligible (>350 solo NORMAL) */
+    lm->rules_rt->seats[0].bond_count_bonus[lat_bi] = 3;
+    lm->rules_rt->seats[0].layers[lat_bi] = 400;
+
+    /* Enter COMBAT -> verify 1:1 kit + enemy + combat systems attachment! */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.ready\"}", 1090) == SH_LIVE_OK);
+    CHECK(lm->phase == SH_PHASE_COMBAT);
+    CHECK(lm->last_attached_kits >= 1);
+    CHECK(lm->last_attached_enemies >= 1);
+    CHECK(lm->last_attached_systems >= 1);
+    CHECK(lm->battle_kits[0] != NULL && lm->battle_kits[0]->installed);
+    CHECK(lm->battle_enemies[0] != NULL);
+    CHECK(lm->battle_systems[0] != NULL);
+
+    /* Fast-forward Boss round 1 -> Hidden Core unlocks and extends match to round 2! */
+    lm->combat_speed = 4;
+    int64_t now = 1090;
+    for (int32_t iter = 0; iter < 1500 && lm->phase == SH_PHASE_COMBAT; iter++) {
+        now += 250;
+        sh_live_match_tick(lm, now, NULL, NULL);
+    }
+    /* Tick SETTLE -> should unlock Hidden Core and advance to Round 2! */
+    if (lm->phase == SH_PHASE_SETTLE) {
+        now += 100;
+        sh_live_match_tick(lm, now, NULL, NULL);
+    }
+    CHECK(lm->hidden_core_unlocked == true);
+    CHECK(lm->hidden_core_active == true);
+    CHECK(lm->round == 2);
+    CHECK(lm->max_rounds == 2);
+
+    sh_live_match_destroy(lm);
+    sh_gd_destroy(gd);
+    sh_match_rules_catalog_destroy(rcat);
 }
 
 /* =========================================================================
@@ -1410,6 +1653,9 @@ int main(void) {
 
     test_browser_wire_schema_contract(&f);
     printf("[OK] Test 6: Real-browser S2C wire schema contract (m.public/m.private/b.start/m.result)\n");
+
+    test_real_sp_draft_rules_and_full_combat_attachment(&f);
+    printf("[OK] Test 7: Real official SP_DRAFT, g.bandCmd, consumables, Hidden Core & 1:1 combat attachment\n");
 
     bench_100_4p_bot_matches(&f);
 

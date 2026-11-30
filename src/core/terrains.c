@@ -641,6 +641,7 @@ void sh_terrains_tick(ShBattle *b, double dt) {
 
 int32_t sh_crate_spawn(ShBattle *b, int32_t player_idx, int32_t r, int32_t c, double hp) {
     if (!b || !sh_grid_in_bounds(r, c)) return -1;
+    if (b->occ[r * SH_COLS + c] >= 0) return -1;
     ShGrid *g = sh_battle_grid_mut(b);
     if (!g) return -1;
 

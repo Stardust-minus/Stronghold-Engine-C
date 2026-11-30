@@ -284,6 +284,25 @@ bool sh_unit_apply_status_ex(ShBattle *b, ShUnit *u, ShStatusId status,
         }
     }
 
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_BEFORE_STATUS)) {
+        ShHookCtx bctx;
+        sh_hook_ctx_init(&bctx);
+        bctx.source_slot = source_slot;
+        bctx.target_slot = u->slot;
+        bctx.unit_slot = u->slot;
+        bctx.status = status;
+        bctx.duration = duration;
+        bctx.value = value;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_BEFORE_STATUS, &bctx);
+        if (bctx.cancel || bctx.prevented || !u->alive) return false;
+        if (isinf(bctx.duration) || (isfinite(bctx.duration) && bctx.duration > 0.0)) {
+            duration = bctx.duration;
+        } else if (isfinite(bctx.duration) && bctx.duration <= 0.0) {
+            return false;
+        }
+        value = bctx.value;
+    }
+
     if (status_is_resisted(status) && !resist_applied && isfinite(duration)) {
         double r = unit_resist_value(b, u);
         if (r > 0.0) duration *= (1.0 - r);
@@ -324,6 +343,8 @@ bool sh_unit_apply_status_ex(ShBattle *b, ShUnit *u, ShStatusId status,
         }
     }
 
+    bool entered = (sh_unit_find_buff(b, u, status_key_hash(status)) < 0);
+
     if (status == SH_STATUS_PALSY) {
         int32_t stacks = (!isnan(value) && value > 0.0) ? (int32_t)floor(value) : 1;
         if (stacks < 1) stacks = 1;
@@ -338,7 +359,20 @@ bool sh_unit_apply_status_ex(ShBattle *b, ShUnit *u, ShStatusId status,
         pb.refresh = SH_REFRESH_STACK;
         pb.status = (uint8_t)SH_STATUS_PALSY;
         pb.visible = true;
-        return sh_unit_add_buff(b, u, &pb);
+        bool pok = sh_unit_add_buff(b, u, &pb);
+        if (pok && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_STATUS_APPLIED)) {
+            ShHookCtx sctx;
+            sh_hook_ctx_init(&sctx);
+            sctx.source_slot = source_slot;
+            sctx.target_slot = u->slot;
+            sctx.unit_slot = u->slot;
+            sctx.status = SH_STATUS_PALSY;
+            sctx.duration = duration;
+            sctx.value = (double)stacks;
+            sctx.entered = entered;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_STATUS_APPLIED, &sctx);
+        }
+        return pok;
     }
 
     ShBuff bf;
@@ -485,6 +519,18 @@ bool sh_unit_apply_status_ex(ShBattle *b, ShUnit *u, ShStatusId status,
         u->unbalance_until = 0.0;
         double mh = u->atk_stand_until > u->pause_until ? u->atk_stand_until : u->pause_until;
         u->move_hold_until = mh;
+    }
+    if (ok && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_STATUS_APPLIED)) {
+        ShHookCtx sctx;
+        sh_hook_ctx_init(&sctx);
+        sctx.source_slot = source_slot;
+        sctx.target_slot = u->slot;
+        sctx.unit_slot = u->slot;
+        sctx.status = status;
+        sctx.duration = duration;
+        sctx.value = value;
+        sctx.entered = entered;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_STATUS_APPLIED, &sctx);
     }
     return ok;
 }

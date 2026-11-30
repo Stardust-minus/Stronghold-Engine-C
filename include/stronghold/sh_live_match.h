@@ -53,6 +53,17 @@ typedef enum ShMatchPhase {
     SH_PHASE_ENDED       = 8
 } ShMatchPhase;
 
+/* Forward declarations for full gameplay rules & 1:1 combat subsystems
+ * (keeps sh_live_match.h free of sh_data.h vs sh_match.h typedef collisions). */
+typedef struct ShDataStore         ShDataStore;
+typedef struct ShMatchRulesCatalog ShMatchRulesCatalog;
+typedef struct ShMatchRulesRuntime ShMatchRulesRuntime;
+typedef struct ShOpKitRegistry     ShOpKitRegistry;
+typedef struct ShKitRuntime        ShKitRuntime;
+typedef struct ShEnemyFullCtx      ShEnemyFullCtx;
+typedef struct ShCombatSystemsCtx  ShCombatSystemsCtx;
+typedef struct ShHookBus           ShHookBus;
+
 typedef enum ShMatchCmdType {
     SH_CMD_NONE         = 0,
     SH_CMD_PICK_BAND    = 1,
@@ -70,7 +81,8 @@ typedef enum ShMatchCmdType {
     SH_CMD_READY        = 13,
     SH_CMD_SET_SPEED    = 14,
     SH_CMD_WATCH        = 15,
-    SH_CMD_LEAVE        = 16
+    SH_CMD_LEAVE        = 16,
+    SH_CMD_BAND_CMD     = 17
 } ShMatchCmdType;
 
 typedef enum ShLiveErr {
@@ -131,6 +143,7 @@ typedef struct ShMatchCmd {
     uint8_t        dir;        /* ShDir (0..3) */
     int32_t        value;      /* speed (1/2/4), lock (-1 toggle, 0 off, 1 on), ready (0/1) */
     uint32_t       rid;        /* optional client request id for m.private.ack */
+    char           str_id[SH_LIVE_ID_MAX]; /* optional string bandId/effectId/choiceId/spId */
 } ShMatchCmd;
 
 /* =========================================================================
@@ -234,6 +247,12 @@ typedef struct ShLiveMatchConfig {
     const char *const           *band_id_strs;       /* optional [num_bands] string bandIds */
     const char *const           *bond_id_strs;       /* optional [catalog->num_bonds] string bondIds */
     const char *const           *item_id_strs;       /* optional [item_pool.num_items] string itemIds */
+
+    /* Optional full gameplay rules, data store & 277-operator kit registry */
+    const ShDataStore           *data_store;         /* optional full ShDataStore */
+    const char                  *data_dir;           /* optional data dir for SP_DRAFT/rules catalog */
+    const ShMatchRulesCatalog   *rules_catalog;      /* optional borrowed shared ShMatchRulesCatalog */
+    const ShOpKitRegistry       *opkit_registry;     /* optional borrowed shared ShOpKitRegistry */
 } ShLiveMatchConfig;
 
 typedef struct ShLiveMatch {
@@ -296,6 +315,25 @@ typedef struct ShLiveMatch {
     uint32_t               battle_seq;
     bool                   paused;
     bool                   b_start_pending;
+
+    /* Full gameplay rules runtime (SP_DRAFT, 40 Bands, 115 Items, 249 Garrisons, Unite, Hidden Core) */
+    const ShDataStore     *data_store;
+    const ShMatchRulesCatalog *rules_catalog;
+    ShMatchRulesCatalog   *owned_rules_catalog;
+    ShMatchRulesRuntime   *rules_rt;
+    const ShOpKitRegistry *opkit_registry;
+
+    /* Per-seat reusable 1:1 combat attachment runtimes (zero per-tick malloc) */
+    ShHookBus             *battle_buses[SH_MAX_PLAYER_CAPACITY];
+    ShKitRuntime          *battle_kits[SH_MAX_PLAYER_CAPACITY];
+    ShEnemyFullCtx        *battle_enemies[SH_MAX_PLAYER_CAPACITY];
+    ShCombatSystemsCtx    *battle_systems[SH_MAX_PLAYER_CAPACITY];
+    int32_t                last_attached_kits;
+    int32_t                last_attached_enemies;
+    int32_t                last_attached_systems;
+    bool                   hidden_core_unlocked;
+    bool                   hidden_core_active;
+    bool                   hidden_core_cleared;
 } ShLiveMatch;
 
 /* =========================================================================

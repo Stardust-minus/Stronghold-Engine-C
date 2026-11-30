@@ -215,6 +215,9 @@ bool sh_skill_rt_end(ShSkillRuntime *rt, ShBattle *b, ShUnit *u, ShSkillEndReaso
     /* If on_end re-activated the skill, the new activation owns the buffs */
     if (rt->active || rt->activations != prev_activations) return true;
 
+    if (b && u && u->ally_idx >= 0 && b->ally_ranges) {
+        b->ally_ranges[u->ally_idx].skill.active = false;
+    }
     skill_remove_buff(rt, b, u);
     return true;
 }
@@ -352,6 +355,9 @@ bool sh_skill_rt_cast(ShSkillRuntime *rt, ShBattle *b, ShUnit *u) {
         rt->pending_attack = rt->has_attack_override;
     }
 
+    if (b && u && u->ally_idx >= 0 && b->ally_ranges && rt->kind != SH_SK_PASSIVE) {
+        b->ally_ranges[u->ally_idx].skill.active = rt->active;
+    }
     skill_apply_buff(rt, b, u);
 
     if (rt->on_start) rt->on_start(rt, b, u, rt->user_data);
@@ -474,6 +480,10 @@ int32_t sh_skill_rt_trigger_keys(const ShSkillRuntime *rt, const ShBattle *b, Sh
     int32_t ext = 0;
     if (rt->trigger == SH_TRIG_ACTIVE_RANGE && !rt->no_range_extend) {
         ext = sh_unit_stats_fast(b, u)->base_range_extend;
+        if (!rt->has_range_override && rt->has_skill_buff &&
+            (rt->skill_buff.add_mask & (1u << SH_ADD_RANGE_EXTEND))) {
+            ext += (int32_t)rt->skill_buff.add_vals[SH_ADD_RANGE_EXTEND];
+        }
     }
     int32_t rel_tmp[SH_MAX_RANGE_CELLS * 2];
     int32_t cnt = 0;

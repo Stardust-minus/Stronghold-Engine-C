@@ -1,0 +1,93 @@
+# Hardened systemd unit for Stronghold-Engine-C (zero-Node.js native server)
+#
+# Install:
+#   sudo install -m 0755 build/stronghold_server /usr/local/bin/stronghold_server
+#   sudo install -m 0644 deploy/stronghold-c.service /etc/systemd/system/stronghold-c.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now stronghold-c.service
+#
+# Sample /etc/stronghold/stronghold-c.env (chmod 0640, root:stronghold):
+#   SH_HOST=127.0.0.1
+#   SH_PORT=3000
+#   SH_ROLE=standalone
+#   SH_MAX_CONNS=32768
+#   ARK_NODE_ID=node-1
+#   SP_REPO_DIR=/opt/stronghold/assets
+#   ARK_CLUSTER_SECRET=<64-hex-chars>
+#   ARK_IDENTITY_SECRET=<keyring-or-secret>
+#   ARK_RESULT_SECRET=<keyring-or-secret>
+#   ARK_ONLINE_LIMIT_FILE=/etc/stronghold/onlineLimit.json
+#   REDIS_URL=redis://127.0.0.1:6379
+#   ARK_PERSIST_DIR=/var/lib/stronghold
+
+[Unit]
+Description=Stronghold-Engine-C Native C23 Game & Cluster Server
+Documentation=file:///opt/stronghold/deploy/CUTOVER.md
+After=network-online.target redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stronghold
+Group=stronghold
+WorkingDirectory=/opt/stronghold
+
+# Default fallbacks (overridden by /etc/stronghold/stronghold-c.env)
+Environment=SH_HOST=127.0.0.1
+Environment=SH_PORT=3000
+Environment=SH_ROLE=standalone
+Environment=SH_MAX_CONNS=32768
+Environment=ARK_NODE_ID=node-1
+Environment=SP_REPO_DIR=/opt/stronghold/assets
+EnvironmentFile=-/etc/stronghold/stronghold-c.env
+
+ExecStart=/usr/local/bin/stronghold_server \
+    --host ${SH_HOST} \
+    --port ${SH_PORT} \
+    --role ${SH_ROLE} \
+    --node-id ${ARK_NODE_ID} \
+    --repo ${SP_REPO_DIR} \
+    --max-conns ${SH_MAX_CONNS}
+
+# Graceful shutdown & automatic recovery
+Restart=on-failure
+RestartSec=2s
+StartLimitIntervalSec=60
+StartLimitBurst=5
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# High-concurrency epoll socket & memory limits
+LimitNOFILE=1048576
+LimitNPROC=65536
+TasksMax=65536
+OOMScoreAdjust=-200
+
+# Defense-in-depth sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+ReadWritePaths=/var/lib/stronghold
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=stronghold-c
+
+[Install]
+WantedBy=multi-user.target

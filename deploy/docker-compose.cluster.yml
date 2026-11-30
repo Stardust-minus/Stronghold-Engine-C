@@ -1,0 +1,228 @@
+# Zero-Node.js Multi-Role Production Cluster (redis + coordinator + 2x game-node + ingress)
+#
+# Required environment variables (supply via .env or shell):
+#   SP_REPO_DIR          Host path to static/data assets (public/, data/, shared/, server/sim/)
+#   LIMIT_FILE           Host path to hot-reloadable onlineLimit.json (default: ./onlineLimit.json)
+#   ARK_CLUSTER_SECRET   Shared >=32-byte HMAC secret for cluster RPC, link auth & tickets
+#   ARK_IDENTITY_SECRET  Keyring/secret for signed id1.* identity cookies
+#   ARK_RESULT_SECRET    Keyring/secret for signed rc1.* match receipts
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.cluster.yml up -d --build
+
+x-stronghold-common: &stronghold-common
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+    args:
+      SH_ISA: "${SH_ISA:-sse41}"
+  image: stronghold-server:latest
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,noexec,nosuid
+  ulimits:
+    nofile:
+      soft: 1048576
+      hard: 1048576
+  networks:
+    - cluster_net
+
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1000"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - cluster_net
+
+  coordinator:
+    <<: *stronghold-common
+    environment:
+      PORT: "3001"
+      ARK_NODE_ID: "coordinator"
+      ARK_CLUSTER_SECRET: "${ARK_CLUSTER_SECRET:?ARK_CLUSTER_SECRET is required}"
+      ARK_IDENTITY_SECRET: "${ARK_IDENTITY_SECRET:?ARK_IDENTITY_SECRET is required}"
+      ARK_RESULT_SECRET: "${ARK_RESULT_SECRET:?ARK_RESULT_SECRET is required}"
+      ARK_ONLINE_LIMIT_FILE: "/etc/stronghold/onlineLimit.json"
+      REDIS_URL: "redis://redis:6379"
+      ARK_PERSIST_DIR: "/var/lib/stronghold"
+    command:
+      - "--host"
+      - "any"
+      - "--port"
+      - "3001"
+      - "--role"
+      - "coordinator"
+      - "--node-id"
+      - "coordinator"
+      - "--repo"
+      - "/srv/stronghold"
+      - "--limit-file"
+      - "/etc/stronghold/onlineLimit.json"
+      - "--redis-url"
+      - "redis://redis:6379"
+      - "--disk-persist"
+      - "/var/lib/stronghold"
+      - "--max-conns"
+      - "${SH_COORD_MAX_CONNS:-16384}"
+    volumes:
+      - "${SP_REPO_DIR:?SP_REPO_DIR is required}:/srv/stronghold:ro"
+      - "${LIMIT_FILE:-./onlineLimit.json}:/etc/stronghold/onlineLimit.json:ro"
+      - coord_persist:/var/lib/stronghold
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3001/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  game-node-1:
+    <<: *stronghold-common
+    environment:
+      PORT: "3002"
+      ARK_NODE_ID: "game-node-1"
+      ARK_CLUSTER_SECRET: "${ARK_CLUSTER_SECRET:?ARK_CLUSTER_SECRET is required}"
+      ARK_IDENTITY_SECRET: "${ARK_IDENTITY_SECRET:?ARK_IDENTITY_SECRET is required}"
+      ARK_RESULT_SECRET: "${ARK_RESULT_SECRET:?ARK_RESULT_SECRET is required}"
+      ARK_ONLINE_LIMIT_FILE: "/etc/stronghold/onlineLimit.json"
+      REDIS_URL: "redis://redis:6379"
+      ARK_PERSIST_DIR: "/var/lib/stronghold"
+    command:
+      - "--host"
+      - "any"
+      - "--port"
+      - "3002"
+      - "--role"
+      - "game-node"
+      - "--node-id"
+      - "game-node-1"
+      - "--repo"
+      - "/srv/stronghold"
+      - "--limit-file"
+      - "/etc/stronghold/onlineLimit.json"
+      - "--redis-url"
+      - "redis://redis:6379"
+      - "--disk-persist"
+      - "/var/lib/stronghold"
+      - "--max-conns"
+      - "${SH_GAME_MAX_CONNS:-16384}"
+    volumes:
+      - "${SP_REPO_DIR:?SP_REPO_DIR is required}:/srv/stronghold:ro"
+      - "${LIMIT_FILE:-./onlineLimit.json}:/etc/stronghold/onlineLimit.json:ro"
+      - gn1_persist:/var/lib/stronghold
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3002/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  game-node-2:
+    <<: *stronghold-common
+    environment:
+      PORT: "3003"
+      ARK_NODE_ID: "game-node-2"
+      ARK_CLUSTER_SECRET: "${ARK_CLUSTER_SECRET:?ARK_CLUSTER_SECRET is required}"
+      ARK_IDENTITY_SECRET: "${ARK_IDENTITY_SECRET:?ARK_IDENTITY_SECRET is required}"
+      ARK_RESULT_SECRET: "${ARK_RESULT_SECRET:?ARK_RESULT_SECRET is required}"
+      ARK_ONLINE_LIMIT_FILE: "/etc/stronghold/onlineLimit.json"
+      REDIS_URL: "redis://redis:6379"
+      ARK_PERSIST_DIR: "/var/lib/stronghold"
+    command:
+      - "--host"
+      - "any"
+      - "--port"
+      - "3003"
+      - "--role"
+      - "game-node"
+      - "--node-id"
+      - "game-node-2"
+      - "--repo"
+      - "/srv/stronghold"
+      - "--limit-file"
+      - "/etc/stronghold/onlineLimit.json"
+      - "--redis-url"
+      - "redis://redis:6379"
+      - "--disk-persist"
+      - "/var/lib/stronghold"
+      - "--max-conns"
+      - "${SH_GAME_MAX_CONNS:-16384}"
+    volumes:
+      - "${SP_REPO_DIR:?SP_REPO_DIR is required}:/srv/stronghold:ro"
+      - "${LIMIT_FILE:-./onlineLimit.json}:/etc/stronghold/onlineLimit.json:ro"
+      - gn2_persist:/var/lib/stronghold
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3003/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  ingress:
+    <<: *stronghold-common
+    ports:
+      - "${INGRESS_BIND:-127.0.0.1}:${INGRESS_PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      ARK_NODE_ID: "ingress-1"
+      ARK_CLUSTER_SECRET: "${ARK_CLUSTER_SECRET:?ARK_CLUSTER_SECRET is required}"
+      ARK_IDENTITY_SECRET: "${ARK_IDENTITY_SECRET:?ARK_IDENTITY_SECRET is required}"
+      ARK_RESULT_SECRET: "${ARK_RESULT_SECRET:?ARK_RESULT_SECRET is required}"
+      ARK_ONLINE_LIMIT_FILE: "/etc/stronghold/onlineLimit.json"
+      ARK_COORDINATOR_HOST: "coordinator"
+      ARK_COORDINATOR_PORT: "3001"
+      ARK_GAME_NODES: "game-node-1=game-node-1:3002,game-node-2=game-node-2:3003"
+    command:
+      - "--host"
+      - "any"
+      - "--port"
+      - "3000"
+      - "--role"
+      - "ingress"
+      - "--node-id"
+      - "ingress-1"
+      - "--repo"
+      - "/srv/stronghold"
+      - "--limit-file"
+      - "/etc/stronghold/onlineLimit.json"
+      - "--max-conns"
+      - "${SH_INGRESS_MAX_CONNS:-32768}"
+    volumes:
+      - "${SP_REPO_DIR:?SP_REPO_DIR is required}:/srv/stronghold:ro"
+      - "${LIMIT_FILE:-./onlineLimit.json}:/etc/stronghold/onlineLimit.json:ro"
+    depends_on:
+      coordinator:
+        condition: service_healthy
+      game-node-1:
+        condition: service_healthy
+      game-node-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  redis_data:
+  coord_persist:
+  gn1_persist:
+  gn2_persist:
+
+networks:
+  cluster_net:
+    driver: bridge

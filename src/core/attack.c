@@ -190,6 +190,14 @@ double sh_deal_damage(ShBattle *b, int32_t src_slot, int32_t dst_slot,
 
     if (!(dmg > 0.0)) return 0.0;
 
+    /* Hit-count HP clamping (SH_FLAG_HIT_COUNT / SH_FLAG_HIT_COUNT_ARTS) */
+    if (ts->flags & SH_FLAG_HIT_COUNT_ARTS) {
+        if (type != SH_DMG_ARTS && type != SH_DMG_TRUE) return 0.0;
+        dmg = 1.0;
+    } else if (ts->flags & SH_FLAG_HIT_COUNT) {
+        dmg = 1.0;
+    }
+
     if (dst->is_boss && b->cfg.has_shared_boss) {
         double before = b->shared_boss_hp;
         double dealt = dmg < before ? dmg : before;
@@ -358,6 +366,26 @@ static void add_burst_lock_buff(ShBattle *b, ShUnit *dst, ShStatusId burst_st, d
     sh_unit_add_buff(b, dst, &bf);
 }
 
+static void deal_burst_credit(ShBattle *b, int32_t credit_slot, int32_t dst_slot,
+                              double amount, ShDmgType type) {
+    bool was_alive = (dst_slot >= 0 && dst_slot < b->unit_count) ? b->units[dst_slot].alive : false;
+    double bd = sh_deal_damage(b, -1, dst_slot, amount, type, 1.0, 0, 0, 0, 0, true);
+    if (bd > 0.0 && credit_slot >= 0 && credit_slot < b->unit_count) {
+        ShUnit *cr = &b->units[credit_slot];
+        cr->stat_dmg += bd;
+        if (dst_slot >= 0 && dst_slot < b->unit_count) {
+            const ShUnit *dst = &b->units[dst_slot];
+            if (dst->is_boss && b->cfg.has_shared_boss &&
+                cr->player_idx >= 0 && cr->player_idx < b->player_count) {
+                b->players[cr->player_idx].boss_dmg += bd;
+            }
+            if (was_alive && !dst->alive && dst->side == SH_SIDE_ENEMY) {
+                cr->stat_kills++;
+            }
+        }
+    }
+}
+
 void sh_apply_element(ShBattle *b, int32_t src_slot, int32_t dst_slot, ShElemId elem, double amount) {
     if (!b || dst_slot < 0 || dst_slot >= b->unit_count) return;
     if ((int)elem < 0 || elem >= SH_ELEM_COUNT || !(amount > 0.0) || !isfinite(amount)) return;
@@ -401,7 +429,7 @@ void sh_apply_element(ShBattle *b, int32_t src_slot, int32_t dst_slot, ShElemId 
             add_burst_lock_buff(b, dst, SH_STATUS_BURN_BURST, 10.0, src_slot, 0u,
                                 (1u << SH_ADD_RES_FLAT), SH_ADD_RES_FLAT, -20.0,
                                 0u, 0, 0.0, 0.0, 0.0, 0.0, SH_DMG_PHYS, 0.0);
-            if (enemy_target) sh_deal_damage(b, -1, dst_slot, 7000.0, SH_DMG_ELEMENTAL, 1.0, 0, 0, 0, 0, true);
+            if (enemy_target) deal_burst_credit(b, src_slot, dst_slot, 7000.0, SH_DMG_ELEMENTAL);
             else sh_deal_damage(b, -1, dst_slot, 1200.0, SH_DMG_ARTS, 1.0, 0, 0, 0, 0, true);
             break;
         case SH_ELEM_NEURAL:
@@ -409,7 +437,7 @@ void sh_apply_element(ShBattle *b, int32_t src_slot, int32_t dst_slot, ShElemId 
                                 0u, 0, 0.0, 0u, 0, 0.0, 0.0, 0.0, 0.0, SH_DMG_PHYS, 0.0);
             if (enemy_target) {
                 sh_unit_apply_status_ex(b, dst, SH_STATUS_PALSY, INFINITY, 3.0, src_slot, false, false);
-                if (dst->alive) sh_deal_damage(b, -1, dst_slot, 6000.0, SH_DMG_ELEMENTAL, 1.0, 0, 0, 0, 0, true);
+                if (dst->alive) deal_burst_credit(b, src_slot, dst_slot, 6000.0, SH_DMG_ELEMENTAL);
             } else {
                 sh_unit_apply_status_ex(b, dst, SH_STATUS_STUN, 10.0, 0.0, src_slot, true, false);
                 if (dst->alive) sh_deal_damage(b, -1, dst_slot, 1000.0, SH_DMG_TRUE, 1.0, 0, 0, 0, 0, true);
@@ -448,7 +476,7 @@ void sh_apply_element(ShBattle *b, int32_t src_slot, int32_t dst_slot, ShElemId 
             ed.add_vals[SH_ADD_DEF_FLAT] = enemy_target ? -120.0 : -100.0;
             sh_unit_add_buff(b, dst, &ed);
 
-            if (enemy_target) sh_deal_damage(b, -1, dst_slot, 5000.0, SH_DMG_ELEMENTAL, 1.0, 0, 0, 0, 0, true);
+            if (enemy_target) deal_burst_credit(b, src_slot, dst_slot, 5000.0, SH_DMG_ELEMENTAL);
             else sh_deal_damage(b, -1, dst_slot, 800.0, SH_DMG_PHYS, 1.0, 0, 0, 0, 0, true);
             break;
         }
@@ -492,10 +520,14 @@ void sh_elem_burst_on_tick(ShBattle *b, int32_t unit_slot, ShBuff *bf) {
         }
     }
 
-    /* Burst DoT tick (sourceless) */
+    /* Burst DoT tick (sourceless damage, credited to original burst triggerer) */
     if (bf->elem_dps > 0.0 && u->alive) {
-        sh_deal_damage(b, -1, unit_slot, bf->elem_dps, (ShDmgType)bf->elem_dps_type,
-                       1.0, 0.0, 0.0, 0.0, 0.0, true);
+        if (u->side == SH_SIDE_ENEMY && bf->source_uid >= 0) {
+            deal_burst_credit(b, bf->source_uid, unit_slot, bf->elem_dps, (ShDmgType)bf->elem_dps_type);
+        } else {
+            sh_deal_damage(b, -1, unit_slot, bf->elem_dps, (ShDmgType)bf->elem_dps_type,
+                           1.0, 0.0, 0.0, 0.0, 0.0, true);
+        }
     }
 }
 

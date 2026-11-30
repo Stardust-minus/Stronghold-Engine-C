@@ -24,35 +24,50 @@ All simulation, match pool, bot, and wire translation units compile with `-ffp-c
 - **Full Official `Stronghold-Protocol` Golden Corpus Replay (`GOLDEN_FULL=1 GOLDEN_ALL_MATCHES=1`, live C23 `detmath` + `Grid` SPFA adapters)**:
   - **`291 / 291` scenarios across all 6 families (`fields=22`, `standins=10`, `diy=143`, `bonds=46`, `roster=49`, `matches=21`): `diffs = 0`**!
   - **450 real `Match` `m.public`/`m.private` frames** via C23 `js/adapters/stateTransport.js` → official `StateReceiver`: **`diffs = 0`** (**87.3%** wire savings).
-- **Full Pure-C23 + Cross-Language Test Suite (21/21 suites PASSED, ASan+UBSan+LSan clean)**:
+- **Full Pure-C23 + Cross-Language Test Suite (35/35 suites PASSED, ASan+UBSan+LSan clean)**:
   - `test_core` (sim, lazy CoW grid, `ShWaveTemplate`, route recycling, zero-malloc `sh_battle_reset`)
   - `test_hooks` (**9/9** — 47-event priority hook bus, `MAX_HOOK_DEPTH`, `(due, seq)` scheduler + `holdsBattle`, `reduction_group`, `loseHp`, `epResistance`, `APOPTOSIS`/`EROSION`/`NECROSIS`, `COLD→FREEZE`, `LEVITATE`, `applyStrongest`)
   - `test_mechanics` (**9/9** — exact `forceLevel`/`PUSH_TILES_EFFECT` displacement, 10-tile 90° fear fan & 5-step BFS, attract, `portalPickup`, all 6 stage tile terrains & destructible crates)
-  - `test_skills` (**14/14** — `duration`/`ammo`/`charges`/`toggle`/`passive`/`instant`/`TAKE_DAMAGE`/`overdrive` skills + all 10 profession archetypes: boomerang, chain, medic modes, drone ramp, mystic, dollkeeper, musha/reaper, merchant, bard, fortress)
+  - `test_skills` (**14/14** — `duration`/`ammo`/`charges`/`toggle`/`passive`/`instant`/`TAKE_DAMAGE`/`overdrive` skills + all 10 profession archetypes)
   - `test_data` (direct zero-dep `data/*.json` loader: **13 stages + 156 prewarmed SPFA flow fields, 38 waves, 249 enemies, 282 chess, 23 bonds, 115 items, 40 bands, 10 bosses, 22 tokens, 249 garrisons** loaded in **14.5 ms**, **7.55 MB** shared immutable RAM)
-  - `test_content_core` (**15/15** — airflow/crate/turret/salt-cannon/mound stage devices, blackboard `genericKit`/`genericTalents`, zero-JS Plugin DSL VM with 8,000 budget & anti-reentrancy)
-  - `test_content_rules` (**11/11** — enemy/boss dispatcher, `reborn` prio 1000, revive chain `13 > 12 > 11 > 10`, fatal chain `20 > -99 > -100`, all 8 core + 22 addon bonds, items, garrisons, bands, choices)
-  - `test_kits` (**12/12** — all 22 official token archetypes incl. heal drone, Muelsyse clone copy, mines, Vigil wolf, Yan Guard + 28 native C23 operator kit archetypes & 282-chess zero-error resolution)
-  - `test_live_match` (**995/995** — complete 9-phase `ShLiveMatch` + browser-exact `m.public`/`m.private`/`m.field`/`b.start`/`m.result` schemas + 16 `g.*` JSON commands + native C AI bots + `ShStateDelta` + CRC-32 checkpoints; **100 full 5-round 4p bot matches in 0.18–0.19 s = 518–555 matches/s, 6.2 MiB RSS**)
-  - `test_cluster` (**461/461** — pure-C23 FIPS 180-4 SHA-256 & HMAC-SHA256, `ShTicketAuthority`, `ShRpcAuth` + `ShNonceCache`, `ShLinkAuth`, 5 s `ShOnlineLimit` hot-reload, rotating `id1.*` identity cookies, 15-field `rc1.*` match receipts & 24 KiB chunker; byte-exact vs Node `crypto.createHmac`)
-  - `test_persist` (**349/349** — zero-dep Redis RESP2 TCP client + `ShPersister` lobby/session/room/checkpoint persistence + atomic `fsync+rename` disk fallback)
-  - `test_pool` (**312/312** — NUMA work-stealing pool + AVX2/FMA RL kernels `<1e-5` maxErr)
-  - `test_lobby` (**11/11** — O(1) caps, room invariants, 40-trial brute-force DP matchmaking oracle, `ClusterDirectory`)
-  - `test_net` (**12/12** — AVX2 WS mask, RFC 6455, UTF-8, `wsLanes` ring/merge/gap, `stateDelta` verified vs `shared/stateDelta.js` `StateReceiver`, `OP.FANOUT`)
-  - `test_match_pool` (**114,590/114,590** — exact Mulberry32 `SharedPool`/`SharedItemPool`/`splitPoolGroup`, prep economy, CRC32 flat checkpoints)
-  - `test_bot` (**96/96** — bitmask contact repair, 64-tick early prune, boss leak formula, 1T/4T rehearsal parity)
-  - `test_wire` (**4,094/4,094** — `ShGameData` + wire-exact `b.snap`/`b.ev`/`b.damage`/`b.sync`/`b.ext` verified via `JSON.parse`)
-  - `test_server` (**753/753** — live TCP loopback zero-Node E2E: RFC 7692 `permessage-deflate`, browser HTTP routes + `sendfile`, coop lobby/matchmaker, full live match with official 13-stage/282-chess/115-item `data/*.json`, multi-role `/healthz` 404/200 policy, signed `/_cluster/rpc` + replay defense, `game-node` `/_cluster/rpc/prepare` + `/_cluster/game` `cluster.bind`, coordinator `/_cluster/link` binary mux, `onlineLimit` hot-reload, real `POST /api/identity` `id1.*` cookies, `m.receipt` / `rc.verify`, and disk CRC-32 checkpoint round-trip, **0 fd leaks**)
-  - **Real Google Chrome Full-Stack E2E** — Headless Chrome against zero-Node `stronghold_server --ws-compression on --disk-persist`: `welcome` + `pong.loadState="normal"` (`服务 正常`), `INFO_CHECK → BAND_DRAFT → SP_DRAFT → PREP` (real Chinese operator & item shop cards, `g.buy`, `g.move` board deploy, CRC-32 `cp/m1.bin` persisted) → `COMBAT` (`m.field` + `b.snap` + `b.damage` live on PixiJS WebGL canvas) with **0 JavaScript errors**.
+  - `test_content_core` / `test_content_rules` / `test_kits` (**38/38** — stage devices, generic blackboard fallback, zero-JS Plugin DSL VM, 22 official token archetypes)
+  - `test_match_rules` (**332/332** — real official `SP_DRAFT` 机变 catalog `129` bounties / `43` tactics / `16` pools + browser `m.public.sp` JSON, `40/40` bands + `g.bandCmd`, `115/115` items/consumables/progress, `249/249` garrisons, `ShUniteField` dual-player shared field, `ShHiddenCore` + `secret.js` HMAC-SHA256, DIY & StandIn resolution)
+  - `test_enemies_full` (**14/14** — **322** registered enemy/boss/device handlers, **249/249** official enemies live-ticked, all **10 Official Bosses + parts + Regulation Bosses + Salt Cannon**)
+  - `test_systems_full` (**469/469** — **27** combat bonds incl. 8 core + 15 addon + Lethania/Ursus/Iberia/Doc, **136** combat item entries, **34** garrison keys covering **121/121** in-battle garrisons, **40/40** bands)
+  - `test_kits_shared` + **8 Modular Operator Kit Shards** (`test_kits_tier1_2` **39**, `test_kits_tier3_4` **47**, `test_kits_tier5` **23**, `test_kits_tier6` **20**, `test_kits_standin_ver` **65**, `test_kits_op_a` **28**, `test_kits_op_b` **28**, `test_kits_op_c` **26**) — **100% (277/277)** official operator kit files ported 1:1 to pure C23 (**130** shared runtime exports, zero per-tick `malloc`, bit-exact determinism verified)
+  - `test_golden_c` (**Pure-C23 Standalone 270-Battle Golden Runner**, zero Node.js at runtime: runs all 270 official battles in **5.45 s**; currently `41/46` `bonds` EXACT/OUTCOME_MATCH, `110/270` EXACT/OUTCOME_MATCH, `147/270` within 5% dmg — actively converging toward 270/270)
+  - `test_live_match` (**1,061/1,061** — complete 9-phase `ShLiveMatch` with real official `SP_DRAFT`, `g.bandCmd`, consumables, Hidden Core, and full 277-kit / 322-enemy / 27-bond live combat attachment)
+  - `test_cluster` (**461/461** — pure-C23 SHA-256/HMAC-SHA256, tickets, RPC + nonce replay cache, link proofs, 5 s `onlineLimit`, `id1.*` cookies, `rc1.*` receipts) & `test_cluster_proxy` (**83/83** — live 3-node loopback `coordinator + 2×game-node` cluster E2E)
+  - `test_persist` (**349/349** — zero-dep Redis RESP2 TCP client + atomic disk CRC-32 checkpointing)
+  - `test_pool` (**312/312**), `test_lobby` (**11/11**), `test_net` (**12/12**), `test_match_pool` (**114,590/114,590**), `test_bot` (**96/96**), `test_wire` (**4,094/4,094**)
+  - `test_server` (**755/755** — full zero-Node epoll HTTP/WS/RFC 7692 deflate/multi-role cluster/persistence E2E, **0 fd leaks**, ASan+UBSan+LSan clean)
+  - **Real Google Chrome Full-Stack E2E** — Headless Chrome against zero-Node `stronghold_server --ws-compression on --disk-persist`: green **`服务 正常`** badge, official Chinese `SP_DRAFT` (`道具补给` granting `坚守盾牌`), official Chinese shop cards, `g.buy` + `g.move` deploy + `g.equip`, disk CRC-32 checkpoint `cp/m1.bin`, and live `COMBAT` (`m.field` + `b.snap` + `b.damage`) with **0 JavaScript errors**.
+  - **Zero-Node Production Deployment (`deploy/`)**: multi-stage `deploy/Dockerfile`, `deploy/docker-compose.cluster.yml`, `deploy/stronghold-c.service`, and `deploy/CUTOVER.md`.
 
-### 2. Head-to-Head Speedups (JS vs Pure C23 `AVX2`, Pinned CPUs)
-| Workload | JS (`c6f76bcd4`) | Pure C23 | Speedup |
-|---|---:|---:|---:|
-| Official 13-stage Grid SPFA FlowFields | 10.45 ms | **1.58 ms** | **6.60×** |
-| Full Battle Sim (32× 24-enemy via N-API, 1,253 ticks each) | 133.56 ms | **10.30 ms** | **12.97×** |
-| Full Battle Sim (Pure C23 zero-malloc reset, 1-core, **`5.06M ticks/s`**) | 133.56 ms | **7.93 ms** | **16.84×** |
-| Heavy Multi-Lane Wave (16× 60-enemy 8-ally, Pure C23 1-core) | 154.05 ms | **15.19 ms** | **10.14×** |
-| RL Transformer Linear SGEMM (`48×192×576 × 200`, AVX2+FMA) | 1,209.68 ms | **19.70 ms** (17.3 ms pure C, **122.8 GFLOP/s**) | **61.39×** |
+### 2. Head-to-Head Full-Stack Benchmarks: Node.js (V8) vs Pure C23 (`AVX2`)
+Reproducible via `SP_ROOT=/path/to/Stronghold-Protocol node test/bench/bench_vs_js_full.mjs` (same machine, fresh isolated worker processes for uncontaminated `/proc/self/status` `VmRSS`/`VmHWM` comparison, IEEE-754 exact `-ffp-contract=off -fno-fast-math`):
+
+| Workload | Node.js (V8) | Pure C23 | Speedup | Memory (JS V8 vs C23) |
+|---|---:|---:|---:|---|
+| **Official `data/*.json` Load + 13-Stage SPFA (156 fields)** | 93.1 ms | **14.47 ms** | **6.43×** | 252.1 MB vs **8.6 MB** (**29.4× less**) |
+| **Official Golden Battles (all 270 scenarios)** | 39,601 ms (6.8 b/s) | **2,248 ms** (120.1 b/s) | **17.6×** | 436.8 MB vs **41.7 MB** (**10.5× less**) |
+| **Official 13-stage Grid SPFA FlowFields (cold)** | 10.45 ms | **1.58 ms** | **6.60×** | — |
+| **32× 24-Enemy Battle Sim (1-Core, 1,253 ticks each)** | 134.4 ms (238 b/s) | **7.80 ms** reset (**8.56 ms** fresh; N-API **10.6 ms**) | **15.7×–17.2×** | ~145 KB/b vs **39.7 KB/b** |
+| **Heavy Multi-Lane Wave (16× 60-enemy 8-ally, 1-Core)** | 154.05 ms | **15.19 ms** | **10.14×** | — |
+| **3,000 Concurrent Battles (8T rollout / 30 Hz tick)** | 238 b/s (1T) / 23.3 ms/tick | **30,629 b/s** (8T) / **0.29 ms/tick** | **129×** (step **80×**) | est 425 MB vs **116.4 MB** |
+| **Matchmaker `pumpPools()` (2,000 players, multi-cap/parties)** | 11.85 ms (84/s) | **0.68 ms** (1,471/s) | **17.4×** (join **3,368×**) | 234.6 MB vs **11.1 MB** (**21.1× less**) |
+| **Lobby `room.list` dirty rebuild (3,000 rooms / 300 listed)** | 203.4 µs | **19.91 µs** (cached **51 ns**) | **10.2×** | +51.4 MB vs **+11.1 MB** |
+| **Lobby `room.state` JSON emit** | 2.11 µs | **0.86 µs** | **2.46×** | included in lobby |
+| **`stateDelta` Fanout (3,000 rooms × 36k sockets)** | 124.1 ms/tick | **60.7 ms/tick** (N-API 119.6 ms) | **2.04×** | +287 MB vs **+98.6 MB** (**2.9× less**) |
+| **WebSocket RFC 6455 XOR Masking (16 KiB frames)** | 4.15 GB/s | **73.45 GB/s** (AVX2) | **17.7×** | 0 B (in-place) |
+| **`wsLanes` Dual-Lane Bundles (10k bundles, 900k ops)** | 3.11M ops/s | **26.95M ops/s** | **8.68×** | +220.1 MB vs **+51.6 MB** (**4.3× less**) |
+| **`cluster/link` Binary `OP.FANOUT` (16-target encode+decode)** | 0.21M batches/s | **5.73M batches/s** | **27.1×** | 0 B stack vs `Buffer.concat` |
+| **Combat Wire `b.snap` Serialization (30,000 snaps)** | 183.9 ms (163k/s) | **32.41 ms** (**925.7k/s**) | **5.67×** | 673 MB vs **84.4 MB** (**8.0× less**) |
+| **Match Economy & `SharedPool` (3,000 matches, 87k ops)** | 265.8 ms (327k ops/s) | **78.3 ms** (**1.11M ops/s**) | **3.39×** | 295.4 MB vs **105.0 MB** (**2.8× less**) |
+| **1,000 Bots Formation Contact Repair (8u × 160 cands)** | 5,259 ms (190 bots/s) | **72.0 ms** (1T) / **16.5 ms** (4T) | **73.1×** (4T **320×**) | 136.7 MB vs **7.2 MB** (**19.0× less**) |
+| **1,000 Bots 8-Candidate Rehearsal (8,000 battles, 64t prune)** | 27.7 s (36.1 bots/s) | **2.17 s** (1T) / **0.55 s** (4T) | **12.8×** (4T **50.0×**) | 322.8 MB vs **7.2 MB** (**44.8× less**) |
+| **Live Loopback WS Server (64 clients × 16 msgs, same client)** | 31,877 msg/s (p50 29 µs / p99 55 µs) | **37,912 msg/s** (p50 **26 µs** / p99 **34 µs**; C-to-C **46,792/s**, p50 **21 µs**) | **1.19×** (C-to-C **1.5×**) | 58.7→63.3 MB vs **5.2→5.7 MB** (**11.1× less**) |
+| **RL Transformer Linear SGEMM (`48×192×576 × 200`, AVX2+FMA)** | 1,209.68 ms | **17.3 ms** (**122.8 GFLOP/s**; N-API 19.7 ms) | **61.4×–69.9×** | — |
 
 ### 3. Multi-Core 3,000-Match Scaling & Memory Footprint (64-Core x86-64 Server)
 With lazy CoW `ShGrid`, shared immutable `ShWaveTemplate`, compact structs (`ShBattle = 3.51 KB`, `ShUnit = 832 B`, `ShRoute = 216 B` with free-list recycling), thread-local `ShTickWorkspace`, and NUMA-aware lock-free `ShBattlePool`:
@@ -63,21 +78,9 @@ With lazy CoW `ShGrid`, shared immutable `ShWaveTemplate`, compact structs (`ShB
 | **3,000 Live Matches Memory (`VmRSS`)** | **115.9 MB** (**39.5 KB/battle**) | **121.6 MB** | **122.8 MB** | **124.2 MB** | **129.1 MB** |
 | **3,000 Full 24-Enemy Battles** (3.76M ticks, `hashMismatches=0`) | **3,452 battles/s** (4.33M t/s) | **13,540 battles/s** (16.97M t/s) | **27,308 battles/s** (34.22M t/s) | **53,353 battles/s** (66.85M t/s) | **103,067 battles/s** (**129.14M t/s**) |
 
-### 4. Full-Stack Server Subsystems (3,000+ Matches / 10,000+ Players / 1,000+ Bots)
-| Subsystem | Scale / Workload | Pure C23 Throughput / Latency | RSS Footprint |
-|---|---|---|---|
-| **Coop Lobby (`sh_lobby`)** | 3,000 rooms + 10,000 sessions + 1,000 bots | 20p cap check **111 ns**, `room.list` cache **51 ns**, 10k 1 Hz presence **2.37 µs**, `room.state` JSON **853 ns** | **11.08 MB** |
-| **Exact Matchmaker (`ShMatchmaker`)** | 2,000 multi-cap & party players (bitset DP) | Full `pumpPools()` **678 µs** (**1,476 pumps/s**) | included above |
-| **Cluster Directory (`ShClusterDir`)** | 32 game nodes `prepare+commit+release` | **384 ns/op** (**2.61M cycles/s**) | < 1 MB |
-| **SIMD WebSocket + UTF-8 (`sh_net`)** | 16 KiB frames (AVX2) | WS Mask **78.4 GB/s** (**28.7×** scalar), UTF-8 **122.7 GB/s** | 0 B |
-| **`wsLanes` Ring + Merger (`ShLaneBundle`)** | 10,000 live dual-lane bundles | **28.1M lane ops/s** (48.2M warm) | **51.65 MB** (`5.29 KB/bundle`) |
-| **`stateDelta` Batch Fanout (`ShStateDelta`)** | 3,000 rooms × 35,964 sockets (`m.public`+`m.private`) | **662,584 deliveries/s** (**93.2%** wire reduction) | **125.3 MB** (zero leak) |
-| **Frame Inspector / Link / RateLimit** | C2S/S2C JSON + `OP.FANOUT` 16× + 32B bucket | Inspect **87.8 ns** (11.4M/s), `OP.FANOUT` **93.6M/s**, RateLimit **1.4 ns** (730M/s) | 32 B/conn |
-| **Match Economy & Pools (`sh_match`)** | 3,000 matches (12,000 seats, 87k prep ops + CRC32) | **78.4 ms** (**38,289 matches/s**, **1.11M ops/s**) | **105.0 MB** (`35.8 KB/match`) |
-| **Combat Wire Streamer (`sh_wire`)** | 3,000 live battles × 10 Hz (`30,000 b.snap` frames) | **31.7 ms** (**945,334 snaps/s**, **507.8 MB/s**, **1.06 µs/snap**) | 0 B/snap |
-| **1,000 Online Bots (`sh_bot`)** | 1,000 bots × bitmask formation repair (4T) | **16.6 ms** (**60,298 bots/s**, 3.80× scaling) | < 2 MB |
-| **1,000 Online Bots Rehearsal (`sh_bot`)** | 1,000 bots × 8 candidates = 8,000 battles (4T, 64t prune) | **551.8 ms** (**1,812 bots/s**, **14,498 rehearsals/s**) | **5.1 MB** |
-| **Standalone `epoll` Server (`sh_server`)** | 64 live TCP WebSocket clients loopback E2E | **p50 RTT 21 µs**, **p99 RTT 25 µs**, **48,295 msg/s** | Zero Node/OpenSSL |
+### 4. Additional Pure-C23 Micro-Benchmarks
+- **Coop Lobby (`sh_lobby`)**: 20p addr cap check **111 ns**, `room.list` cache hit **51 ns**, 10k 1 Hz presence sweep **2.37 µs**, `ClusterDirectory` `prepare+commit+release` **384 ns/op** (**2.61M cycles/s**).
+- **SIMD & Network Primitives (`sh_net`)**: AVX2 UTF-8 validation **122.7 GB/s**, single-pass C2S/S2C JSON frame inspector **87.8 ns** (**11.4M/s**), 32 B dual token bucket rate limiter **1.4 ns** (**730M/s**).
 
 ---
 

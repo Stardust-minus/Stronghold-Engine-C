@@ -369,7 +369,9 @@ static void test_enemy_explode_split_dot_times(void) {
     assert(er->slot_ab[eslot].dot_ticks >= 1);
     assert(b->units[aslot].hp < hp0);
 
-    /* Nth-attack counter: 3rd hit scales amount by 2.0 */
+    /* Nth-attack counter: reset counter after live ticks, then verify 3rd synthetic hit scales 2.0 */
+    er->slot_ab[eslot].times_cur = 0;
+    er->slot_ab[eslot].times_procs = 0;
     for (int k = 1; k <= 3; k++) {
         ShHookCtx hctx;
         sh_hook_ctx_init(&hctx);
@@ -541,15 +543,10 @@ static void test_revive_priority_order(void) {
     sh_content_equip_item(b, cr, u, &cocoon);
     sh_content_install_items(b, cr);
 
-    /* Kill 4 times and verify exact strict descending revive priority! */
+    /* Kill 4 times: sh_battle_kill_unit now emits SH_HOOK_DEATH automatically,
+     * firing the strict descending revive priority chain (13 > 12 > 11 > 10)! */
     for (int k = 0; k < 4; k++) {
         sh_battle_kill_unit(b, u, -1);
-        assert(b->units[u].alive == false);
-        ShHookCtx dctx;
-        sh_hook_ctx_init(&dctx);
-        dctx.unit_slot = u;
-        sh_hooks_emit(&bus, b, SH_HOOK_DEATH, &dctx);
-        assert(dctx.prevented == true);
         assert(b->units[u].alive == true);
     }
 
@@ -978,12 +975,8 @@ static void test_bands_and_choices(void) {
     assert(cr->choice_heal_procs == 1);
     assert(APPROX(sh_unit_stats(b, &b->units[u1])->atk, 1000.0, 1e-6)); /* Flawless removed */
 
-    /* Kill u3 -> Kalisha gives +20% ATK to u1 and u2 */
+    /* Kill u3 -> sh_battle_kill_unit emits SH_HOOK_DEATH automatically -> Kalisha +20% ATK */
     sh_battle_kill_unit(b, u3, -1);
-    ShHookCtx kctx;
-    sh_hook_ctx_init(&kctx);
-    kctx.unit_slot = u3;
-    sh_hooks_emit(&bus, b, SH_HOOK_DEATH, &kctx);
     assert(APPROX(sh_unit_stats(b, &b->units[u1])->atk, 1200.0, 1e-6));
     assert(APPROX(sh_unit_stats(b, &b->units[u2])->atk, 1450.0, 1e-6)); /* +25% Flawless + 20% Kalisha */
 

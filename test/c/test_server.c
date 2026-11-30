@@ -974,6 +974,9 @@ static void run_live_zero_node_match_e2e(const char *data_dir, const char *label
                 "recv g.pickBand ok");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.public\"", "\"phase\":\"SP_DRAFT\"", msg, sizeof(msg), 64),
                 "30 Hz tick advanced match to SP_DRAFT");
+    ASSERT_TRUE(strstr(msg, "\"sp\":{") != NULL && strstr(msg, "\"id\":\"sp_0\"") == NULL &&
+                strstr(msg, "\"family\":\"standard\"") == NULL && strstr(msg, "\"cards\":[{\"idx\":0") != NULL,
+                "SP_DRAFT emits real official cards instead of placeholder sp_0..sp_3");
 
     ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.pickSp\",\"sp\":0,\"rid\":103}"), "send g.pickSp");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":103", msg, sizeof(msg), 32),
@@ -996,13 +999,27 @@ static void run_live_zero_node_match_e2e(const char *data_dir, const char *label
     ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"g.buy\",\"slot\":0,\"rid\":105}"), "send g.buy slot 0");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":105", msg, sizeof(msg), 32),
                 "recv g.buy ok");
-    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.private\"", "\"hand\":[{\"uid\":", msg, sizeof(msg), 32),
-                "recv m.private with purchased unit in hand");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"m.private\"", "\"kind\":\"chess\"", msg, sizeof(msg), 32),
+                "recv m.private with purchased chess unit in hand");
 
     uint32_t unit_uid = 0;
     const char *hand_p = strstr(msg, "\"hand\":[");
-    ASSERT_TRUE(hand_p != NULL && extract_json_u32_field(hand_p, "uid", &unit_uid) && unit_uid > 0u,
-                "extracted purchased unit uid from m.private");
+    if (hand_p != NULL) {
+        const char *scan = hand_p;
+        const char *hand_end = strstr(hand_p, "],\"temp\":");
+        while (scan && (!hand_end || scan < hand_end)) {
+            const char *obj = strstr(scan, "{\"uid\":");
+            if (!obj || (hand_end && obj >= hand_end)) break;
+            const char *kind_p = strstr(obj, "\"kind\":\"chess\"");
+            const char *next_obj = strstr(obj + 7, "{\"uid\":");
+            if (kind_p && (!next_obj || kind_p < next_obj) && (!hand_end || kind_p < hand_end)) {
+                (void)extract_json_u32_field(obj, "uid", &unit_uid);
+                break;
+            }
+            scan = obj + 7;
+        }
+    }
+    ASSERT_TRUE(unit_uid > 0u, "extracted purchased chess unit uid from m.private hand");
 
     char place_cmd[128];
     snprintf(place_cmd, sizeof(place_cmd),

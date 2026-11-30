@@ -69,16 +69,31 @@ CORE_SRCS := \
 	src/core/content_core.c \
 	src/core/content_dsl.c \
 	src/core/content_enemies.c \
+	src/core/content_enemies_full.c \
 	src/core/content_rules.c \
+	src/core/content_systems_full.c \
 	src/core/content_tokens.c \
 	src/core/content_kits.c \
+	src/core/match_rules_ext.c \
 	src/core/live_match.c \
 	src/core/crypto_sha256.c \
 	src/core/cluster_ops.c \
 	src/core/persist_redis.c
 
+KIT_SRCS := \
+	src/core/kits/kits_shared.c \
+	src/core/kits/kits_tier1_2.c \
+	src/core/kits/kits_tier3_4.c \
+	src/core/kits/kits_tier5.c \
+	src/core/kits/kits_tier6.c \
+	src/core/kits/kits_standin_ver.c \
+	src/core/kits/kits_op_a.c \
+	src/core/kits/kits_op_b.c \
+	src/core/kits/kits_op_c.c \
+	src/core/kits/kits_all.c
+
 ifeq ($(UNAME_S),Linux)
-  CORE_SRCS += src/core/ws_deflate.c src/core/epoll_server.c
+  CORE_SRCS += src/core/ws_deflate.c src/core/epoll_server.c src/core/cluster_proxy.c
 endif
 
 WASM_CORE_SRCS := \
@@ -102,7 +117,8 @@ WASM_CORE_SRCS := \
 
 RL_SRCS := src/core/rl_kernels.c
 
-CORE_OBJS := $(patsubst src/core/%.c,$(BUILD_DIR)/core_%.o,$(CORE_SRCS))
+CORE_OBJS := $(patsubst src/core/%.c,$(BUILD_DIR)/core_%.o,$(CORE_SRCS)) \
+             $(patsubst src/core/kits/%.c,$(BUILD_DIR)/core_%.o,$(KIT_SRCS))
 RL_OBJS   := $(patsubst src/core/%.c,$(BUILD_DIR)/rl_%.o,$(RL_SRCS))
 
 LIB_A  := $(BUILD_DIR)/libstronghold.a
@@ -114,9 +130,15 @@ CTESTS := $(BUILD_DIR)/test_core $(BUILD_DIR)/test_pool $(BUILD_DIR)/test_lobby 
           $(BUILD_DIR)/test_wire $(BUILD_DIR)/test_hooks $(BUILD_DIR)/test_mechanics \
           $(BUILD_DIR)/test_skills $(BUILD_DIR)/test_data $(BUILD_DIR)/test_content_core \
           $(BUILD_DIR)/test_content_rules $(BUILD_DIR)/test_kits $(BUILD_DIR)/test_live_match \
-          $(BUILD_DIR)/test_cluster $(BUILD_DIR)/test_persist
+          $(BUILD_DIR)/test_cluster $(BUILD_DIR)/test_persist $(BUILD_DIR)/test_match_rules \
+          $(BUILD_DIR)/test_enemies_full $(BUILD_DIR)/test_systems_full \
+          $(BUILD_DIR)/test_kits_shared $(BUILD_DIR)/test_kits_tier1_2 \
+          $(BUILD_DIR)/test_kits_tier3_4 $(BUILD_DIR)/test_kits_tier5 \
+          $(BUILD_DIR)/test_kits_tier6 $(BUILD_DIR)/test_kits_standin_ver \
+          $(BUILD_DIR)/test_kits_op_a $(BUILD_DIR)/test_kits_op_b \
+          $(BUILD_DIR)/test_kits_op_c $(BUILD_DIR)/test_golden_c
 ifeq ($(UNAME_S),Linux)
-  CTESTS += $(BUILD_DIR)/test_server
+  CTESTS += $(BUILD_DIR)/test_server $(BUILD_DIR)/test_cluster_proxy
 endif
 CBENCHS := $(BUILD_DIR)/bench_throughput $(BUILD_DIR)/bench_lobby $(BUILD_DIR)/bench_net $(BUILD_DIR)/bench_bot
 WASM   := $(BUILD_DIR)/stronghold_engine.wasm
@@ -138,6 +160,9 @@ $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
 $(BUILD_DIR)/core_%.o: src/core/%.c include/stronghold/*.h | $(BUILD_DIR)
+	$(CC) $(DET_FLAGS) -pthread -c $< -o $@
+
+$(BUILD_DIR)/core_%.o: src/core/kits/%.c include/stronghold/*.h | $(BUILD_DIR)
 	$(CC) $(DET_FLAGS) -pthread -c $< -o $@
 
 $(BUILD_DIR)/rl_%.o: src/core/%.c include/stronghold/*.h | $(BUILD_DIR)

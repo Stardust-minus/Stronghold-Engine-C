@@ -101,7 +101,7 @@ void sh_battle_attach_shared_grid(ShBattle *b, const ShGrid *shared_tpl) {
 }
 
 static inline void route_pt_xy(const ShRoute *rt, int32_t idx, double *ox, double *oy) {
-    if (idx == rt->pt_count - 1) {
+    if (idx < 0 || idx >= rt->pt_count - 1) {
         *ox = rt->end_x;
         *oy = rt->end_y;
     } else {
@@ -828,6 +828,40 @@ static void deploy_unit(ShBattle *b, ShUnit *u, bool initial) {
         b->block_gen++;
     }
     sh_unit_refresh_range(b, u);
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_DEPLOY)) {
+        ShHookCtx dctx;
+        sh_hook_ctx_init(&dctx);
+        dctx.unit_slot = u->slot;
+        dctx.target_slot = u->slot;
+        dctx.initial = initial;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_DEPLOY, &dctx);
+    }
+}
+
+static void stealth_switch_on_unblock(ShBattle *b, ShUnit *e) {
+    if (!b || !e || !e->alive || !b->buff_pool || e->buff_count <= 0) return;
+    double max_rest = -1.0;
+    uint32_t target_key = 0u;
+    for (int32_t i = 0; i < e->buff_count; i++) {
+        const ShBuff *bf = &b->buff_pool[e->buff_ids[i]];
+        if (bf->flags & SH_FLAG_STEALTH) {
+            double r = (bf->stealth_restore >= 0.0) ? bf->stealth_restore : SH_STEALTH_RESTORE;
+            if (r > max_rest) { max_rest = r; target_key = bf->key_hash; }
+        }
+    }
+    if (max_rest > 0.0) {
+        ShBuff so;
+        memset(&so, 0, sizeof(so));
+        so.key_hash = sh_key_hash("stealth:off");
+        so.source_uid = e->slot;
+        so.duration = max_rest;
+        so.stacks = 1;
+        so.max_stacks = 1;
+        so.refresh = SH_REFRESH_EXTEND;
+        so.flags = SH_FLAG_STEALTH_OFF;
+        so.stealth_target_key = target_key;
+        sh_unit_add_buff(b, e, &so);
+    }
 }
 
 static void battle_unblock_enemy(ShBattle *b, ShUnit *e) {
@@ -848,6 +882,7 @@ static void battle_unblock_enemy(ShBattle *b, ShUnit *e) {
         }
     }
     e->blocked_by = -1;
+    stealth_switch_on_unblock(b, e);
 }
 
 static void battle_release_all_blocked(ShBattle *b, ShUnit *u) {
@@ -861,6 +896,7 @@ static void battle_release_all_blocked(ShBattle *b, ShUnit *u) {
             int32_t eslot = blk[--u->blocking_count];
             if (eslot >= 0 && eslot < b->unit_count && b->units[eslot].blocked_by == u->slot) {
                 b->units[eslot].blocked_by = -1;
+                stealth_switch_on_unblock(b, &b->units[eslot]);
             }
         }
     } else {
@@ -873,6 +909,18 @@ void sh_battle_kill_unit(ShBattle *b, int32_t unit_slot, int32_t killer_slot) {
     if (!b || unit_slot < 0 || unit_slot >= b->unit_count) return;
     ShUnit *u = &b->units[unit_slot];
     if (!u->alive) return;
+
+    u->hp = 0.0;
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_KILL)) {
+        ShHookCtx kctx;
+        sh_hook_ctx_init(&kctx);
+        kctx.source_slot = killer_slot;
+        kctx.credit_slot = killer_slot;
+        kctx.target_slot = unit_slot;
+        kctx.unit_slot = unit_slot;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_KILL, &kctx);
+        if (kctx.prevented || u->hp > 0.0) return;
+    }
 
     u->alive = false;
     u->deployed = false;
@@ -924,6 +972,15 @@ void sh_battle_kill_unit(ShBattle *b, int32_t unit_slot, int32_t killer_slot) {
             u->removed = true;
         }
     }
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_DEATH)) {
+        ShHookCtx dctx;
+        sh_hook_ctx_init(&dctx);
+        dctx.unit_slot = unit_slot;
+        dctx.target_slot = unit_slot;
+        dctx.source_slot = killer_slot;
+        dctx.credit_slot = killer_slot;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_DEATH, &dctx);
+    }
 }
 
 static void record_leak(ShBattle *b, ShUnit *e) {
@@ -936,13 +993,20 @@ static void record_leak(ShBattle *b, ShUnit *e) {
     e->moving = false;
     b->enemies_dirty = true;
     mark_enemy_index_dirty(b);
-    if (!e->no_leak && !e->counted) {
+    if (e->in_total && !e->no_leak && !e->counted) {
         e->counted = true;
         b->leaked_count++;
         if (e->player_idx >= 0 && e->player_idx < b->player_count) {
             b->players[e->player_idx].leaked++;
             b->players[e->player_idx].leak_lpr += e->lpr;
         }
+    }
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_ENEMY_LEAK)) {
+        ShHookCtx lctx;
+        sh_hook_ctx_init(&lctx);
+        lctx.unit_slot = e->slot;
+        lctx.target_slot = e->slot;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_ENEMY_LEAK, &lctx);
     }
 }
 
@@ -1027,6 +1091,11 @@ void sh_battle_start(ShBattle *b) {
     for (int32_t i = 0; i < sn; i++) b->units[summons[i]].aggro_seq = ++b->deploy_seq;
     refresh_clamp_bounds(b);
     rebuild_block_zone(b);
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_BATTLE_START)) {
+        ShHookCtx sctx;
+        sh_hook_ctx_init(&sctx);
+        sh_hooks_emit(b->hooks, b, SH_HOOK_BATTLE_START, &sctx);
+    }
 }
 
 static void build_spawn_schedule(ShBattle *b) {
@@ -1147,6 +1216,13 @@ static void process_spawns(ShBattle *b) {
         e->hp = (e->is_boss && b->cfg.has_shared_boss) ? b->shared_boss_hp : s->max_hp;
         b->enemy_slots[b->enemy_count++] = (int16_t)slot;
         mark_enemy_index_dirty(b);
+        if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_ENEMY_SPAWN)) {
+            ShHookCtx ectx;
+            sh_hook_ctx_init(&ectx);
+            ectx.unit_slot = slot;
+            ectx.target_slot = slot;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_ENEMY_SPAWN, &ectx);
+        }
     }
 }
 
@@ -1337,6 +1413,14 @@ static bool check_block(ShBattle *b, ShUnit *e) {
         u->block_used = (int16_t)(u->block_used + w);
         if (u->block_used >= sh_unit_stats_fast(b, u)->block_cnt) b->block_zone_dirty = true;
         e->moving = false;
+        if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_BLOCKED)) {
+            ShHookCtx bctx;
+            sh_hook_ctx_init(&bctx);
+            bctx.unit_slot = e->slot;
+            bctx.target_slot = e->slot;
+            bctx.source_slot = best_slot;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_BLOCKED, &bctx);
+        }
         return true;
     }
 
@@ -1366,6 +1450,14 @@ static bool check_block(ShBattle *b, ShUnit *e) {
     u->block_used = (int16_t)(u->block_used + w);
     if (u->block_used >= sh_unit_stats_fast(b, u)->block_cnt) b->block_zone_dirty = true;
     e->moving = false;
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_BLOCKED)) {
+        ShHookCtx bctx;
+        sh_hook_ctx_init(&bctx);
+        bctx.unit_slot = e->slot;
+        bctx.target_slot = e->slot;
+        bctx.source_slot = best_slot;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_BLOCKED, &bctx);
+    }
     return true;
 }
 
@@ -1743,7 +1835,7 @@ static inline bool can_target_enemy(const ShBattle *b, ShUnit *attacker, ShUnit 
     const ShUnitStats *es = sh_unit_stats_fast(b, e);
     if (es->flags & SH_FLAG_UNTARGETABLE) return false;
     if ((es->flags & SH_FLAG_SLEEP) && !prof->hit_sleep) return false;
-    if ((es->flags & SH_FLAG_STEALTH) && !(es->flags & SH_FLAG_REVEAL) && e->blocked_by < 0) return false;
+    if ((es->flags & SH_FLAG_STEALTH) && !(es->flags & (SH_FLAG_REVEAL | SH_FLAG_STEALTH_OFF)) && e->blocked_by < 0) return false;
     bool fly = sh_unit_is_flying_fast(b, e);
     if (fly && !prof->can_hit_fly) return false;
     if (prof->ground_only && fly) return false;
@@ -1805,17 +1897,155 @@ static void spawn_projectile(ShBattle *b, int32_t src_slot, int32_t dst_slot, do
     p->elem_amount = elem_amount;
 }
 
+static double resolve_damage_hooked(ShBattle *b, int32_t src_slot, int32_t dst_slot,
+                                    double amount, ShDmgType type, double mul,
+                                    double def_ign_flat, double def_ign_pct,
+                                    double res_ign_flat, double res_ign_pct) {
+    if (!b->hooks) {
+        return sh_deal_damage(b, src_slot, dst_slot, amount, type, mul,
+                              def_ign_flat, def_ign_pct, res_ign_flat, res_ign_pct, false);
+    }
+    if (dst_slot < 0 || dst_slot >= b->unit_count) return 0.0;
+    ShUnit *dst = &b->units[dst_slot];
+    if (!dst->alive || !dst->deployed || dst->hidden) return 0.0;
+
+    ShHookCtx hc;
+    sh_hook_ctx_init(&hc);
+    hc.source_slot = src_slot;
+    hc.target_slot = dst_slot;
+    hc.credit_slot = src_slot;
+    hc.unit_slot = dst_slot;
+    hc.amount = amount;
+    hc.mul = mul;
+    hc.dmg_type = type;
+    hc.def_ign_flat = def_ign_flat;
+    hc.def_ign_pct = def_ign_pct;
+    hc.res_ign_flat = res_ign_flat;
+    hc.res_ign_pct = res_ign_pct;
+
+    if (sh_hooks_has(b->hooks, SH_HOOK_DAMAGE_CALCULATE)) {
+        sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGE_CALCULATE, &hc);
+        if (!dst->alive || hc.cancel || hc.prevented) return 0.0;
+    }
+    if (sh_hooks_has(b->hooks, SH_HOOK_HIT)) {
+        sh_hooks_emit(b->hooks, b, SH_HOOK_HIT, &hc);
+        if (!dst->alive || hc.cancel || hc.prevented) return 0.0;
+    }
+    if (sh_hooks_has(b->hooks, SH_HOOK_HP_DAMAGE)) {
+        sh_hooks_emit(b->hooks, b, SH_HOOK_HP_DAMAGE, &hc);
+        if (!dst->alive || hc.cancel || hc.prevented) return 0.0;
+    }
+
+    if (sh_hooks_has(b->hooks, SH_HOOK_FATAL) && dst->alive && dst->hp > 0.0) {
+        const ShUnitStats *ts = sh_unit_stats_fast(b, dst);
+        const ShUnitStats *ss = (src_slot >= 0 && src_slot < b->unit_count) ? sh_unit_stats_fast(b, &b->units[src_slot]) : NULL;
+        double est = sh_mitigate(hc.amount, hc.dmg_type, ts->def, ts->res,
+                                 hc.def_ign_flat + (ss ? ss->def_ignore_flat : 0.0),
+                                 hc.def_ign_pct + (ss ? ss->def_ignore_pct : 0.0),
+                                 hc.res_ign_flat + (ss ? ss->res_ignore_flat : 0.0),
+                                 hc.res_ign_pct + (ss ? ss->res_ignore_pct : 0.0), 0.0);
+        double m = isfinite(hc.mul) ? hc.mul : 1.0;
+        if (ss) m *= ss->dmg_dealt_mul;
+        est *= m * (hc.dmg_type == SH_DMG_ELEMENTAL ? 1.0 : ts->dmg_taken_mul);
+        double eff_hp = (dst->is_boss && b->cfg.has_shared_boss) ? b->shared_boss_hp : dst->hp;
+        if (est >= eff_hp && !(ts->flags & SH_FLAG_INVULNERABLE)) {
+            ShHookCtx fc;
+            sh_hook_ctx_init(&fc);
+            fc.unit_slot = dst_slot;
+            fc.target_slot = dst_slot;
+            fc.source_slot = src_slot;
+            fc.amount = est;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_FATAL, &fc);
+            if (fc.prevented) {
+                double dealt = eff_hp > 1.0 ? (eff_hp - 1.0) : 0.0;
+                if (dst->is_boss && b->cfg.has_shared_boss) {
+                    b->shared_boss_hp = 1.0;
+                    dst->hp = 1.0;
+                } else if (dst->hp > 1.0) {
+                    dst->hp = 1.0;
+                }
+                if (dealt > 0.0 && sh_hooks_has(b->hooks, SH_HOOK_DAMAGED)) {
+                    ShHookCtx dc = hc;
+                    dc.amount = dealt;
+                    sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGED, &dc);
+                }
+                return dealt;
+            }
+        }
+    }
+
+    double dealt = sh_deal_damage(b, src_slot, dst_slot, hc.amount, hc.dmg_type, hc.mul,
+                                  hc.def_ign_flat, hc.def_ign_pct, hc.res_ign_flat, hc.res_ign_pct, false);
+    if (dealt > 0.0 && sh_hooks_has(b->hooks, SH_HOOK_DAMAGED)) {
+        ShHookCtx dc;
+        sh_hook_ctx_init(&dc);
+        dc.source_slot = src_slot;
+        dc.target_slot = dst_slot;
+        dc.credit_slot = hc.credit_slot;
+        dc.unit_slot = dst_slot;
+        dc.amount = dealt;
+        dc.dmg_type = hc.dmg_type;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGED, &dc);
+    }
+    return dealt;
+}
+
 static void resolve_hit(ShBattle *b, int32_t src_slot, int32_t dst_slot, double hx, double hy,
                         ShDmgType type, double amount, double mul,
                         double def_ign_flat, double def_ign_pct,
                         double res_ign_flat, double res_ign_pct,
                         double splash_radius, double splash_mul,
                         int32_t elem_id, double elem_amount) {
-    if (type == SH_DMG_HEAL) { sh_heal_unit(b, src_slot, dst_slot, amount * mul, false); return; }
+    if (type == SH_DMG_HEAL) {
+        double hamt = amount * mul;
+        if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_HEAL)) {
+            ShHookCtx hc;
+            sh_hook_ctx_init(&hc);
+            hc.source_slot = src_slot;
+            hc.target_slot = dst_slot;
+            hc.unit_slot = dst_slot;
+            hc.amount = hamt;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_HEAL, &hc);
+            if (hc.cancel || hc.prevented) return;
+            hamt = hc.amount;
+        }
+        sh_heal_unit(b, src_slot, dst_slot, hamt, false);
+        return;
+    }
     if (dst_slot >= 0 && dst_slot < b->unit_count) {
-        sh_deal_damage(b, src_slot, dst_slot, amount, type, mul,
-                       def_ign_flat, def_ign_pct, res_ign_flat, res_ign_pct, false);
-        if (elem_id >= 0 && elem_amount > 0.0) sh_apply_element(b, src_slot, dst_slot, (ShElemId)elem_id, elem_amount);
+        resolve_damage_hooked(b, src_slot, dst_slot, amount, type, mul,
+                              def_ign_flat, def_ign_pct, res_ign_flat, res_ign_pct);
+        if (elem_id >= 0 && elem_amount > 0.0) {
+            double eamt = elem_amount;
+            bool ok_elem = true;
+            if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_ELEMENT_HIT)) {
+                ShHookCtx ec;
+                sh_hook_ctx_init(&ec);
+                ec.source_slot = src_slot;
+                ec.target_slot = dst_slot;
+                ec.unit_slot = dst_slot;
+                ec.elem_id = (ShElemId)elem_id;
+                ec.amount = eamt;
+                sh_hooks_emit(b->hooks, b, SH_HOOK_ELEMENT_HIT, &ec);
+                if (ec.cancel || ec.prevented) ok_elem = false;
+                eamt = ec.amount;
+            }
+            if (ok_elem && eamt > 0.0) {
+                ShUnit *dtgt = &b->units[dst_slot];
+                bool had_lock = (dtgt->alive && (sh_unit_stats_fast(b, dtgt)->flags & SH_FLAG_BURST_LOCK) != 0u);
+                sh_apply_element(b, src_slot, dst_slot, (ShElemId)elem_id, eamt);
+                if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_ELEMENT_BURST) &&
+                    !had_lock && dtgt->alive && (sh_unit_stats_fast(b, dtgt)->flags & SH_FLAG_BURST_LOCK) != 0u) {
+                    ShHookCtx bc;
+                    sh_hook_ctx_init(&bc);
+                    bc.source_slot = src_slot;
+                    bc.target_slot = dst_slot;
+                    bc.unit_slot = dst_slot;
+                    bc.elem_id = (ShElemId)elem_id;
+                    sh_hooks_emit(b->hooks, b, SH_HOOK_ELEMENT_BURST, &bc);
+                }
+            }
+        }
     }
     if (splash_radius > 0.0) {
         ShUnit *src = (src_slot >= 0 && src_slot < b->unit_count) ? &b->units[src_slot] : NULL;
@@ -1826,8 +2056,8 @@ static void resolve_hit(ShBattle *b, int32_t src_slot, int32_t dst_slot, double 
                 ShUnit *e = &b->units[eslot];
                 if (!e->alive || !e->deployed || e->hidden) continue;
                 if (sh_hypot_fast(e->x - hx, e->y - hy) <= splash_radius + 1e-9) {
-                    sh_deal_damage(b, src_slot, eslot, amount, type, mul * splash_mul,
-                                   def_ign_flat, def_ign_pct, res_ign_flat, res_ign_pct, false);
+                    resolve_damage_hooked(b, src_slot, eslot, amount, type, mul * splash_mul,
+                                          def_ign_flat, def_ign_pct, res_ign_flat, res_ign_pct);
                 }
             }
         }
@@ -1875,25 +2105,46 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
         if (b->time + 1e-9 >= e->swing_strike_at) {
             e->swing_active = false;
             winding = false;
-            double dmg_amt = es->atk * es->atk_scale_mul * ep->dmg_mul;
-            ShDmgType dt_type = (ShDmgType)ep->dmg_type;
-            for (int32_t i = 0; i < e->swing_target_count; i++) {
-                int32_t aslot = e->swing_targets[i];
-                if (aslot < 0 || aslot >= b->unit_count) continue;
-                ShUnit *a = &b->units[aslot];
-                if (!a->alive || !a->deployed) continue;
-                if (e->swing_ranged && ep->projectile_speed > 0.0) {
-                    spawn_projectile(b, e->slot, aslot, ep->projectile_speed, dt_type, dmg_amt, 1.0,
-                                     ep->def_ignore_flat, ep->def_ignore_pct,
-                                     ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
-                } else {
-                    resolve_hit(b, e->slot, aslot, a->x, a->y, dt_type, dmg_amt, 1.0,
-                                ep->def_ignore_flat, ep->def_ignore_pct,
-                                ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
+            bool atk_cancelled = false;
+            if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_BEFORE_ATTACK)) {
+                ShHookCtx bac;
+                sh_hook_ctx_init(&bac);
+                bac.source_slot = e->slot;
+                bac.unit_slot = e->slot;
+                bac.target_slot = e->swing_target_count > 0 ? e->swing_targets[0] : -1;
+                sh_hooks_emit(b->hooks, b, SH_HOOK_BEFORE_ATTACK, &bac);
+                if (bac.cancel || bac.prevented || !e->alive) atk_cancelled = true;
+            }
+            if (!atk_cancelled) {
+                es = sh_unit_stats_fast(b, e);
+                double dmg_amt = es->atk * es->atk_scale_mul * ep->dmg_mul;
+                ShDmgType dt_type = (ShDmgType)ep->dmg_type;
+                for (int32_t i = 0; i < e->swing_target_count; i++) {
+                    int32_t aslot = e->swing_targets[i];
+                    if (aslot < 0 || aslot >= b->unit_count) continue;
+                    ShUnit *a = &b->units[aslot];
+                    if (!a->alive || !a->deployed) continue;
+                    if (e->swing_ranged && ep->projectile_speed > 0.0) {
+                        spawn_projectile(b, e->slot, aslot, ep->projectile_speed, dt_type, dmg_amt, 1.0,
+                                         ep->def_ignore_flat, ep->def_ignore_pct,
+                                         ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
+                    } else {
+                        resolve_hit(b, e->slot, aslot, a->x, a->y, dt_type, dmg_amt, 1.0,
+                                    ep->def_ignore_flat, ep->def_ignore_pct,
+                                    ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
+                    }
+                }
+                e->last_attack_at = b->time;
+                e->stat_attacks++;
+                if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_ATTACK)) {
+                    ShHookCtx ac;
+                    sh_hook_ctx_init(&ac);
+                    ac.source_slot = e->slot;
+                    ac.unit_slot = e->slot;
+                    ac.target_slot = e->swing_target_count > 0 ? e->swing_targets[0] : -1;
+                    sh_hooks_emit(b->hooks, b, SH_HOOK_ATTACK, &ac);
                 }
             }
-            e->last_attack_at = b->time;
-            e->stat_attacks++;
         }
     } else if (!unbalanced && (e->blocked_by >= 0 || e->is_ranged_enemy) &&
                e->atk_cd <= 0.0 && es->atk > 0.0 && ep && !ep->no_attack && !(eflags & SH_FLAG_DISARM)) {
@@ -1923,6 +2174,14 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
                     if (ranged_enemy && !ep->no_stop_move) {
                         e->atk_stand_until = b->time + SH_ATTACK_PAUSE;
                         if (e->atk_stand_until > e->move_hold_until) e->move_hold_until = e->atk_stand_until;
+                    }
+                    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_PALSY_TRIGGER)) {
+                        ShHookCtx pc;
+                        sh_hook_ctx_init(&pc);
+                        pc.unit_slot = e->slot;
+                        pc.target_slot = e->slot;
+                        pc.source_slot = e->slot;
+                        sh_hooks_emit(b->hooks, b, SH_HOOK_PALSY_TRIGGER, &pc);
                     }
                 } else {
                     if (cn > 1) {
@@ -1958,22 +2217,42 @@ static void update_enemy(ShBattle *b, ShUnit *e, double dt) {
                         for (int32_t i = 0; i < max_t; i++) e->swing_targets[i] = (int16_t)cands[i];
                         winding = true;
                     } else {
-                        double dmg_amt = es->atk * es->atk_scale_mul * ep->dmg_mul;
-                        ShDmgType dt_type = (ShDmgType)ep->dmg_type;
-                        for (int32_t i = 0; i < max_t; i++) {
-                            ShUnit *a = &b->units[cands[i]];
-                            if (ranged_enemy && ep->projectile_speed > 0.0) {
-                                spawn_projectile(b, e->slot, a->slot, ep->projectile_speed, dt_type, dmg_amt, 1.0,
-                                                 ep->def_ignore_flat, ep->def_ignore_pct,
-                                                 ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
-                            } else {
-                                resolve_hit(b, e->slot, a->slot, a->x, a->y, dt_type, dmg_amt, 1.0,
-                                            ep->def_ignore_flat, ep->def_ignore_pct,
-                                            ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
+                        bool atk_cancelled = false;
+                        if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_BEFORE_ATTACK)) {
+                            ShHookCtx bac;
+                            sh_hook_ctx_init(&bac);
+                            bac.source_slot = e->slot;
+                            bac.unit_slot = e->slot;
+                            bac.target_slot = max_t > 0 ? cands[0] : -1;
+                            sh_hooks_emit(b->hooks, b, SH_HOOK_BEFORE_ATTACK, &bac);
+                            if (bac.cancel || bac.prevented || !e->alive) atk_cancelled = true;
+                        }
+                        if (!atk_cancelled) {
+                            double dmg_amt = es->atk * es->atk_scale_mul * ep->dmg_mul;
+                            ShDmgType dt_type = (ShDmgType)ep->dmg_type;
+                            for (int32_t i = 0; i < max_t; i++) {
+                                ShUnit *a = &b->units[cands[i]];
+                                if (ranged_enemy && ep->projectile_speed > 0.0) {
+                                    spawn_projectile(b, e->slot, a->slot, ep->projectile_speed, dt_type, dmg_amt, 1.0,
+                                                     ep->def_ignore_flat, ep->def_ignore_pct,
+                                                     ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
+                                } else {
+                                    resolve_hit(b, e->slot, a->slot, a->x, a->y, dt_type, dmg_amt, 1.0,
+                                                ep->def_ignore_flat, ep->def_ignore_pct,
+                                                ep->res_ignore_flat, ep->res_ignore_pct, 0.0, 1.0, -1, 0.0);
+                                }
+                            }
+                            e->last_attack_at = b->time;
+                            e->stat_attacks++;
+                            if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_ATTACK)) {
+                                ShHookCtx ac;
+                                sh_hook_ctx_init(&ac);
+                                ac.source_slot = e->slot;
+                                ac.unit_slot = e->slot;
+                                ac.target_slot = max_t > 0 ? cands[0] : -1;
+                                sh_hooks_emit(b->hooks, b, SH_HOOK_ATTACK, &ac);
                             }
                         }
-                        e->last_attack_at = b->time;
-                        e->stat_attacks++;
                     }
                 }
             }
@@ -2299,7 +2578,8 @@ static void note_attack_commit(ShBattle *b, ShTickWorkspace *ws, double dt) {
         if (us->flags & (SH_FLAG_STUN | SH_FLAG_DISARM)) continue;
         ShAttackProfile prof_buf;
         const ShAttackProfile *prof = effective_profile_ptr(b, u, &prof_buf);
-        if (prof->no_attack || prof->is_heal || prof->dmg_type == SH_DMG_HEAL || prof->all_in_range || prof->range_aoe) continue;
+        bool sk_active = (u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].skill.active);
+        if (prof->no_attack || (prof->no_attack_unless_skill && !sk_active) || prof->is_heal || prof->dmg_type == SH_DMG_HEAL || prof->all_in_range || prof->range_aoe) continue;
         int32_t tn = acquire_targets(b, ws, u, prof, ws->scratch_targets, SH_MAX_BLOCKING);
         u->commit_target_count = (int16_t)tn;
         if (tn > 0 && u->ally_idx >= 0 && b->ally_ranges) {
@@ -2330,7 +2610,7 @@ static void update_ally(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, double dt) 
 
     ShAttackProfile prof_buf;
     const ShAttackProfile *prof = effective_profile_ptr(b, u, &prof_buf);
-    bool sk_active = (u->has_skill && u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].skill.active);
+    bool sk_active = (u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].skill.active);
     if (prof->no_attack || (prof->no_attack_unless_skill && !sk_active) || (us->flags & SH_FLAG_DISARM)) return;
 
     int32_t *targets = ws->scratch_targets;
@@ -2354,6 +2634,35 @@ static void update_ally(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, double dt) 
         if (prof->no_attack || !u->alive) return;
         tn = acquire_targets(b, ws, u, prof, targets, SH_MAX_ENEMIES);
         if (tn == 0) return;
+    }
+
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_BEFORE_ATTACK)) {
+        bool sk_was_active = (u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].skill.active);
+        ShHookCtx bac;
+        sh_hook_ctx_init(&bac);
+        bac.source_slot = u->slot;
+        bac.unit_slot = u->slot;
+        bac.target_slot = targets[0];
+        sh_hooks_emit(b->hooks, b, SH_HOOK_BEFORE_ATTACK, &bac);
+        if (bac.cancel || bac.prevented || !u->alive) {
+            double iv_c = sh_unit_stats_fast(b, u)->interval;
+            if (iv_c > u->atk_cd) u->atk_cd = iv_c;
+            return;
+        }
+        us = sh_unit_stats_fast(b, u);
+        if (u->ally_idx >= 0 && b->ally_ranges) {
+            ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+            if (ar->cached_range_extend != us->range_extend || ar->cached_base_extend != us->base_range_extend) {
+                sh_unit_refresh_range(b, u);
+            }
+        }
+        prof = effective_profile_ptr(b, u, &prof_buf);
+        if (prof->no_attack || (us->flags & SH_FLAG_DISARM) || !u->alive) return;
+        bool sk_now_active = (u->ally_idx >= 0 && b->ally_ranges && b->ally_ranges[u->ally_idx].skill.active);
+        if (sk_now_active && !sk_was_active) {
+            tn = acquire_targets(b, ws, u, prof, targets, SH_MAX_ENEMIES);
+            if (tn == 0) return;
+        }
     }
 
     double amt = us->atk * us->atk_scale_mul * prof->dmg_mul;
@@ -2381,6 +2690,14 @@ static void update_ally(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, double dt) 
 
     u->last_attack_at = b->time;
     u->stat_attacks++;
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_ATTACK)) {
+        ShHookCtx ac;
+        sh_hook_ctx_init(&ac);
+        ac.source_slot = u->slot;
+        ac.unit_slot = u->slot;
+        ac.target_slot = targets[0];
+        sh_hooks_emit(b->hooks, b, SH_HOOK_ATTACK, &ac);
+    }
     if (u->has_skill && u->ally_idx >= 0 && b->ally_ranges) {
         ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
         if (sk->enabled && sk->sp_type == 1 && !sk->active && !(us->flags & SH_FLAG_NO_SP)) {

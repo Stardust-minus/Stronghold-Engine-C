@@ -82,9 +82,22 @@ CORE_SRCS=(
   src/core/content_core.c
   src/core/content_dsl.c
   src/core/content_enemies.c
+  src/core/content_enemies_full.c
   src/core/content_rules.c
+  src/core/content_systems_full.c
   src/core/content_tokens.c
   src/core/content_kits.c
+  src/core/kits/kits_shared.c
+  src/core/kits/kits_tier1_2.c
+  src/core/kits/kits_tier3_4.c
+  src/core/kits/kits_tier5.c
+  src/core/kits/kits_tier6.c
+  src/core/kits/kits_standin_ver.c
+  src/core/kits/kits_op_a.c
+  src/core/kits/kits_op_b.c
+  src/core/kits/kits_op_c.c
+  src/core/kits/kits_all.c
+  src/core/match_rules_ext.c
   src/core/live_match.c
   src/core/crypto_sha256.c
   src/core/cluster_ops.c
@@ -93,20 +106,31 @@ CORE_SRCS=(
 
 OS_NAME="$(uname -s)"
 if [[ "$OS_NAME" == "Linux" ]]; then
-  CORE_SRCS+=(src/core/ws_deflate.c src/core/epoll_server.c)
+  CORE_SRCS+=(src/core/ws_deflate.c src/core/epoll_server.c src/core/cluster_proxy.c)
 fi
 
+JOBS="$(nproc 2>/dev/null || echo 4)"
 CORE_OBJS=()
+PIDS=()
 for src in "${CORE_SRCS[@]}"; do
   base="$(basename "$src" .c)"
   obj="$BUILD_DIR/core_${base}.o"
-  "$CC" "${DET_FLAGS[@]}" -pthread -c "$src" -o "$obj"
   CORE_OBJS+=("$obj")
+  "$CC" "${DET_FLAGS[@]}" -pthread -c "$src" -o "$obj" &
+  PIDS+=($!)
+  if (( ${#PIDS[@]} >= JOBS )); then
+    wait "${PIDS[0]}"
+    PIDS=("${PIDS[@]:1}")
+  fi
+done
+RL_OBJ="$BUILD_DIR/rl_rl_kernels.o"
+"$CC" "${RL_SIMD_FLAGS[@]}" -c src/core/rl_kernels.c -o "$RL_OBJ" &
+PIDS+=($!)
+for pid in "${PIDS[@]}"; do
+  wait "$pid"
 done
 
-RL_OBJ="$BUILD_DIR/rl_rl_kernels.o"
-"$CC" "${RL_SIMD_FLAGS[@]}" -c src/core/rl_kernels.c -o "$RL_OBJ"
-
+rm -f "$BUILD_DIR/libstronghold.a"
 "$AR" rcs "$BUILD_DIR/libstronghold.a" "${CORE_OBJS[@]}" "$RL_OBJ"
 "$CC" -O3 "$LTO_FLAG" -pthread -fno-semantic-interposition -Wl,-Bsymbolic -shared -o "$BUILD_DIR/libstronghold.so" "${CORE_OBJS[@]}" "$RL_OBJ" -lm -ldl
 
@@ -124,17 +148,38 @@ if [[ "$OS_NAME" == "Linux" ]]; then
   "$CC" "${DET_FLAGS[@]}" -pthread src/server_main.c "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/stronghold_server"
 fi
 
-# Build pure-C unit tests
-for t in test_core test_pool test_lobby test_net test_match_pool test_bot test_wire test_hooks test_mechanics test_skills test_data test_content_core test_content_rules test_kits test_live_match test_cluster test_persist; do
-  "$CC" "${DET_FLAGS[@]}" -pthread "test/c/${t}.c" "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/${t}"
-done
+# Build pure-C unit tests in parallel
+TESTS=(
+  test_core test_pool test_lobby test_net test_match_pool test_bot test_wire
+  test_hooks test_mechanics test_skills test_data test_content_core
+  test_content_rules test_kits test_live_match test_cluster test_persist
+  test_match_rules test_enemies_full test_systems_full test_kits_shared
+  test_kits_tier1_2 test_kits_tier3_4 test_kits_tier5 test_kits_tier6
+  test_kits_standin_ver test_kits_op_a test_kits_op_b test_kits_op_c
+  test_golden_c
+)
 if [[ "$OS_NAME" == "Linux" ]]; then
-  "$CC" "${DET_FLAGS[@]}" -pthread test/c/test_server.c "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/test_server"
+  TESTS+=(test_server test_cluster_proxy)
 fi
-
-# Build pure-C benchmarks
+PIDS=()
+for t in "${TESTS[@]}"; do
+  "$CC" "${DET_FLAGS[@]}" -pthread "test/c/${t}.c" "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/${t}" &
+  PIDS+=($!)
+  if (( ${#PIDS[@]} >= JOBS )); then
+    wait "${PIDS[0]}"
+    PIDS=("${PIDS[@]:1}")
+  fi
+done
 for b in bench_throughput bench_lobby bench_net bench_bot; do
-  "$CC" "${DET_FLAGS[@]}" -pthread "test/bench/${b}.c" "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/${b}"
+  "$CC" "${DET_FLAGS[@]}" -pthread "test/bench/${b}.c" "$BUILD_DIR/libstronghold.a" -lm -ldl -o "$BUILD_DIR/${b}" &
+  PIDS+=($!)
+  if (( ${#PIDS[@]} >= JOBS )); then
+    wait "${PIDS[0]}"
+    PIDS=("${PIDS[@]:1}")
+  fi
+done
+for pid in "${PIDS[@]}"; do
+  wait "$pid"
 done
 
-echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, stronghold_server, 18 C tests, 4 C benches (arch=$ARCH, isa=$SH_ISA, std=$CSTD)"
+echo "[build] Built libstronghold.a, libstronghold.so, stronghold_engine.node, stronghold_server, ${#TESTS[@]} C tests, 4 C benches (arch=$ARCH, isa=$SH_ISA, std=$CSTD)"
