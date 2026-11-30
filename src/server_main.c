@@ -158,6 +158,15 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cfg.worker_threads = v;
+        } else if (strcmp(arg, "--max-spectators") == 0 && i + 1 < argc) {
+            uint32_t v = 0;
+            if (parse_u32_arg(argv[++i], &v) && v >= 1u && v <= SH_LOBBY_SPECTATORS_CAP) {
+                cfg.has_lobby_caps = true;
+                cfg.lobby_caps.max_spectators = (uint8_t)v;
+            } else {
+                fprintf(stderr, "Warning: --max-spectators ignored (expected integer 1..%u; keeping default %u)\n",
+                        (unsigned)SH_LOBBY_SPECTATORS_CAP, (unsigned)SH_LOBBY_DEFAULT_MAX_SPECTATORS);
+            }
         } else {
             fprintf(stderr, "Unknown or incomplete option: %s\n", arg);
             print_usage(argv[0]);
@@ -197,6 +206,19 @@ int main(int argc, char **argv) {
     if (!cfg.build_tag) {
         const char *env = getenv("SP_CLIENT_BUILD");
         if (env && env[0]) cfg.build_tag = env;
+    }
+    if (!cfg.has_lobby_caps || cfg.lobby_caps.max_spectators == 0u) {
+        const char *env = getenv("SP_MAX_SPECTATORS");
+        if (env && env[0]) {
+            uint32_t v = 0;
+            if (parse_u32_arg(env, &v) && v >= 1u && v <= SH_LOBBY_SPECTATORS_CAP) {
+                cfg.has_lobby_caps = true;
+                cfg.lobby_caps.max_spectators = (uint8_t)v;
+            } else {
+                fprintf(stderr, "Warning: SP_MAX_SPECTATORS=%s ignored (expected integer 1..%u; keeping default %u)\n",
+                        env, (unsigned)SH_LOBBY_SPECTATORS_CAP, (unsigned)SH_LOBBY_DEFAULT_MAX_SPECTATORS);
+            }
+        }
     }
 
     signal(SIGPIPE, SIG_IGN);

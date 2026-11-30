@@ -1214,7 +1214,12 @@ static void test_regulation_bosses_and_enemies(void) {
             ShEnemyExtState *ox = sh_enemies_full_get_ext(ctx, b, s);
             if (ox && ox->kind == SH_EK_REGBOSS_TAIL && b->units[s].alive) { tail = s; break; }
         }
+        /* v0.4.1: 矩兽 comes alone (no auto-spawned 后兽); spawn Tail explicitly to test its Form2 trigger */
+        assert(tail < 0);
+        tail = spawn_enemy_key(b, ctx, "enemy_2123_dyjsww", 6.0, 10.0, 150000.0, 900.0, 500.0, 30.0,
+                               0.0, SH_MOTION_GROUND, SH_RANK_BOSS, true, 1, 2.5);
         assert(tail >= 0);
+        step_seconds(b, 0.2);
         sh_battle_kill_unit(b, beast, ally);
         step_seconds(b, 0.3);
         assert(b->units[tail].alive);

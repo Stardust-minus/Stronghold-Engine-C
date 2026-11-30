@@ -410,7 +410,7 @@ static void rt_on_battle_start(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
 }
 
 static void rt_sync_prof_buffs(ShKitRuntime *rt, ShBattle *b, int32_t slot) {
-    if (!rt || !b || !valid_slot(b, slot)) return;
+    if (!rt || !b || slot < 0 || slot >= SH_MAX_UNITS || !valid_slot(b, slot)) return;
     ShUnit *u = &b->units[slot];
     if (!u->alive || !u->deployed) return;
     ShOpKitState *st = &rt->states[slot];

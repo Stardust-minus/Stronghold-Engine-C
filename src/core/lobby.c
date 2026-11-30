@@ -1191,6 +1191,12 @@ SH_API int32_t sh_lobby_register_session(ShLobby *lobby, const char *player_id, 
     sh_strlcpy_safe(s->name, sizeof(s->name), (name && name[0]) ? name : player_id);
     s->connected = 1u;
     s->owner = owner ? 1u : 0u;
+    s->card.bg_x = -1;
+    s->card.bg_y = -1;
+    s->card.bg_zoom = -1;
+    s->card.art_x = -1;
+    s->card.art_y = -1;
+    s->card.art_zoom = -1;
     s->active = 1u;
 
     if (!pidmap_put(&lobby->pid_map, lobby->sessions, s->player_id, idx)) {
@@ -1481,6 +1487,7 @@ static void room_put_human_seat(ShRoom *r, int8_t seat_idx, int32_t sidx, const 
     st->connected = s->connected;
     st->left = 0u;
     st->owner = s->owner;
+    st->card = s->card;
     r->filled_count++;
     r->active_human_count++;
 }
@@ -2184,6 +2191,13 @@ SH_API ShLobbyErr sh_lobby_end_match(ShLobby *lobby, int32_t room_idx, int64_t n
     return SH_LOBBY_OK;
 }
 
+SH_API uint32_t sh_lobby_max_spectators(const ShLobby *lobby) {
+    if (!lobby) return 0u;
+    uint32_t ms = (uint32_t)lobby->caps.max_spectators;
+    if (ms >= 1u && ms <= SH_LOBBY_SPECTATORS_CAP) return ms;
+    return 0u; /* 0 = unlimited default (matches fork MAX_SPECTATORS = 0); 1..8 enforces cap */
+}
+
 SH_API ShLobbyErr sh_lobby_spectate(ShLobby *lobby, int32_t session_idx, uint32_t code_key) {
     if (!lobby_valid_session(lobby, session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
     int32_t ridx = sh_lobby_find_room_by_key(lobby, code_key);
@@ -2196,6 +2210,10 @@ SH_API ShLobbyErr sh_lobby_spectate(ShLobby *lobby, int32_t session_idx, uint32_
         return SH_LOBBY_OK;
     }
     if (r->mode == SH_ROOM_SOLO) return SH_LOBBY_ERR_ROOM_FULL;
+    {
+        uint32_t max_spec = sh_lobby_max_spectators(lobby);
+        if (max_spec > 0u && r->spectator_count >= max_spec) return SH_LOBBY_ERR_ROOM_FULL;
+    }
     if (s->room_idx >= 0 && lobby_valid_room(lobby, s->room_idx)) {
         if (lobby->rooms[s->room_idx].in_match) return SH_LOBBY_ERR_ROOM_STARTED;
         if (lobby->rooms[s->room_idx].queued) return SH_LOBBY_ERR_QUEUED;
@@ -2230,6 +2248,10 @@ SH_API ShLobbyErr sh_lobby_become_spectator(ShLobby *lobby, int32_t session_idx)
     if (r->in_match) return SH_LOBBY_ERR_ROOM_STARTED;
     if (r->queued) return SH_LOBBY_ERR_QUEUED;
     if (r->mode == SH_ROOM_SOLO) return SH_LOBBY_ERR_ROOM_FULL;
+    {
+        uint32_t max_spec = sh_lobby_max_spectators(lobby);
+        if (max_spec > 0u && r->spectator_count >= max_spec) return SH_LOBBY_ERR_ROOM_FULL;
+    }
     if (s->seat_idx < 0 || s->seat_idx >= r->capacity) return SH_LOBBY_ERR_NOT_IN_ROOM;
 
     /* At least one other CONNECTED active human must stay seated */
@@ -2599,6 +2621,71 @@ SH_API ShLobbyErr sh_lobby_set_content_ready(ShLobby *lobby, int32_t session_idx
     return SH_LOBBY_OK;
 }
 
+SH_API ShLobbyErr sh_lobby_set_supports_capacity(ShLobby *lobby, int32_t session_idx, bool supported) {
+    if (!lobby_valid_session(lobby, session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
+    lobby->sessions[session_idx].supports_capacity = supported ? 1u : 0u;
+    return SH_LOBBY_OK;
+}
+
+static bool sh_card_equal(const ShCard *a, const ShCard *b) {
+    if (a->has_card != b->has_card) return false;
+    if (!a->has_card) return true;
+    return strcmp(a->char_id, b->char_id) == 0 &&
+           strcmp(a->avatar, b->avatar) == 0 &&
+           strcmp(a->bg, b->bg) == 0 &&
+           strcmp(a->look, b->look) == 0 &&
+           strcmp(a->avatar_look, b->avatar_look) == 0 &&
+           a->bg_x == b->bg_x &&
+           a->bg_y == b->bg_y &&
+           a->bg_zoom == b->bg_zoom &&
+           a->art_x == b->art_x &&
+           a->art_y == b->art_y &&
+           a->art_zoom == b->art_zoom &&
+           a->trophies == b->trophies;
+}
+
+SH_API ShLobbyErr sh_lobby_set_card(ShLobby *lobby, int32_t session_idx, const ShCard *card,
+                                    int64_t now_ms, bool *out_broadcast) {
+    if (out_broadcast) *out_broadcast = false;
+    if (!lobby_valid_session(lobby, session_idx) || !card) return SH_LOBBY_ERR_NOT_FOUND;
+    ShSession *s = &lobby->sessions[session_idx];
+    if (!sh_card_equal(&s->card, card)) {
+        /* Token bucket: 6 changes per 10,000 ms (600 units, refill 600/10000 = 0.06/ms) */
+        const uint32_t max_tok = 600u;
+        if (s->card_bucket_ms == 0) {
+            s->card_bucket_ms = now_ms;
+            s->card_bucket_tokens_x100 = max_tok;
+        } else if (now_ms > s->card_bucket_ms) {
+            int64_t dt = now_ms - s->card_bucket_ms;
+            uint64_t add = (uint64_t)dt * 6u / 100u; /* 600 / 10000 = 6 / 100 */
+            if (add > 0u) {
+                uint64_t nt = (uint64_t)s->card_bucket_tokens_x100 + add;
+                s->card_bucket_tokens_x100 = (nt > max_tok) ? max_tok : (uint32_t)nt;
+                s->card_bucket_ms = now_ms;
+            }
+        }
+        if (s->card_bucket_tokens_x100 < 100u) {
+            return SH_LOBBY_ERR_RATE;
+        }
+        s->card_bucket_tokens_x100 -= 100u;
+        s->card = *card;
+    }
+    if (s->room_idx >= 0 && !s->is_spectator && lobby_valid_room(lobby, s->room_idx)) {
+        ShRoom *r = &lobby->rooms[s->room_idx];
+        if (s->seat_idx >= 0 && s->seat_idx < r->capacity) {
+            ShSeat *st = &r->seats[s->seat_idx];
+            if (st->occupied && !st->is_bot && st->session_idx == session_idx) {
+                if (!sh_card_equal(&st->card, &s->card)) {
+                    st->card = s->card;
+                    r->dirty_gen++;
+                    if (out_broadcast) *out_broadcast = true;
+                }
+            }
+        }
+    }
+    return SH_LOBBY_OK;
+}
+
 static bool sh_version_supported(const char *version) {
     return version && strcmp(version, SH_LOBBY_DEFAULT_VERSION) == 0;
 }
@@ -2937,8 +3024,54 @@ SH_API int32_t sh_lobby_emit_room_state_json(const ShLobby *lobby, int32_t room_
             jb_lit(&jb, ",\"band\":");
             if (st->band_id[0]) jb_str(&jb, st->band_id);
             else jb_lit(&jb, "null");
-        } else if (st->owner) {
-            jb_lit(&jb, ",\"owner\":true");
+        } else {
+            if (st->card.has_card) {
+                const ShCard *cd = &st->card;
+                bool first_cf = true;
+                jb_lit(&jb, ",\"card\":{");
+                if (cd->char_id[0]) {
+                    jb_lit(&jb, "\"charId\":"); jb_str(&jb, cd->char_id);
+                    first_cf = false;
+                }
+                if (cd->avatar[0]) {
+                    if (!first_cf) jb_char(&jb, ',');
+                    jb_lit(&jb, "\"avatar\":"); jb_str(&jb, cd->avatar);
+                    first_cf = false;
+                }
+                if (cd->char_id[0] && cd->look[0]) {
+                    if (!first_cf) jb_char(&jb, ',');
+                    jb_lit(&jb, "\"look\":"); jb_str(&jb, cd->look);
+                    first_cf = false;
+                }
+                if (cd->avatar[0] && cd->avatar_look[0]) {
+                    if (!first_cf) jb_char(&jb, ',');
+                    jb_lit(&jb, "\"avatarLook\":"); jb_str(&jb, cd->avatar_look);
+                    first_cf = false;
+                }
+                if (cd->bg[0]) {
+                    if (!first_cf) jb_char(&jb, ',');
+                    jb_lit(&jb, "\"bg\":"); jb_str(&jb, cd->bg);
+                    first_cf = false;
+                    if (cd->bg_y >= 0) { jb_lit(&jb, ",\"bgY\":"); jb_i64(&jb, cd->bg_y); }
+                    if (cd->bg_x >= 0) { jb_lit(&jb, ",\"bgX\":"); jb_i64(&jb, cd->bg_x); }
+                    if (cd->bg_zoom >= 100) { jb_lit(&jb, ",\"bgZoom\":"); jb_i64(&jb, cd->bg_zoom); }
+                }
+                if (cd->char_id[0] && cd->art_x >= 0 && cd->art_y >= 0 && cd->art_zoom >= 100) {
+                    if (!first_cf) jb_char(&jb, ',');
+                    jb_lit(&jb, "\"artX\":"); jb_i64(&jb, cd->art_x);
+                    jb_lit(&jb, ",\"artY\":"); jb_i64(&jb, cd->art_y);
+                    jb_lit(&jb, ",\"artZoom\":"); jb_i64(&jb, cd->art_zoom);
+                    first_cf = false;
+                }
+                if (cd->trophies > 0u) {
+                    if (!first_cf) jb_char(&jb, ',');
+                    jb_lit(&jb, "\"trophies\":"); jb_u64(&jb, cd->trophies);
+                }
+                jb_char(&jb, '}');
+            }
+            if (st->owner) {
+                jb_lit(&jb, ",\"owner\":true");
+            }
         }
         jb_char(&jb, '}');
     }
@@ -2957,6 +3090,13 @@ SH_API int32_t sh_lobby_emit_room_state_json(const ShLobby *lobby, int32_t room_
         jb_char(&jb, '}');
     }
     jb_char(&jb, ']');
+    {
+        uint32_t max_spec = sh_lobby_max_spectators(lobby);
+        if (max_spec > 0u) {
+            jb_lit(&jb, ",\"maxSpectators\":");
+            jb_u64(&jb, max_spec);
+        }
+    }
 
     if (r->version_vote_active) {
         int64_t rem = (r->version_vote_expires_ms > now_ms) ? (r->version_vote_expires_ms - now_ms) : 0;

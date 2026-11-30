@@ -83,6 +83,7 @@ async function setupPage(browser, ctx = null) {
     window.__emotes = [];
     window.__spSeen = null;
     window.__rewardOfferSeen = null;
+    window.__maxEffects = 0;
     window.__bossFieldSeen = false;
     window.__activeWs = null;
     const Orig = window.WebSocket;
@@ -103,6 +104,7 @@ async function setupPage(browser, ctx = null) {
           if (o.t === 'm.private') {
             window.__lastPriv = o;
             if (o.shop?.rewardOffer) window.__rewardOfferSeen = o.shop.rewardOffer;
+            if ((o.effects?.length || 0) > window.__maxEffects) window.__maxEffects = o.effects.length;
           }
           if (o.t === 'm.unitStats') window.__lastUnitStats = o;
           if (o.t === 'm.result') window.__lastResult = o;
@@ -152,6 +154,8 @@ function getDeployTiles(stageId) {
 let browser;
 try {
   await waitHealth();
+  const hz = await (await fetch(`http://127.0.0.1:${PORT}/healthz`)).json();
+  check(hz.ok === true && hz.app === '0.4.1', `/healthz reports ok=true app=0.4.1 (got ${hz.app})`);
   browser = await puppeteer.launch({
     executablePath: CHROME_PATH,
     headless: true,
@@ -199,23 +203,33 @@ try {
   check(Array.isArray(priv0?.prepMapChars) && priv0.prepMapChars.length === 0,
     `prepMapChars empty for band_amiya (matches official teamMedicGranted=false, count=${priv0?.prepMapChars?.length})`);
 
-  // Test g.emote -> m.emote broadcast
-  await sendWs(page, { t: 'g.emote', id: 'autochess_battle_noproblem', rid: 101 });
-  await new Promise(r => setTimeout(r, 300));
+  // Test g.emote -> m.emote broadcast (via real net.request validateC2S!)
+  const emoteAck = await page.evaluate(() =>
+    globalThis.__SP__.net.request('g.emote', { id: 'autochess_battle_noproblem' }).then(r => r.t));
+  await page.waitForFunction(() => (window.__emotes || []).length >= 1, { timeout: 5000 }).catch(() => {});
   const emotes = await page.evaluate(() => window.__emotes);
-  check(emotes.length >= 1 && emotes[0].id === 'autochess_battle_noproblem',
-    `g.emote broadcast m.emote (count=${emotes.length}, id=${emotes[0]?.id})`);
+  check(emoteAck === 'ok' && emotes.length >= 1 && emotes[0].id === 'autochess_battle_noproblem',
+    `g.emote broadcast m.emote (ack=${emoteAck}, count=${emotes.length}, id=${emotes[0]?.id})`);
 
-  // Test g.bondPlan -> reflected in m.public.players[0].bondPlan
-  await sendWs(page, { t: 'g.bondPlan', bondId: 'rhodes', rid: 102 });
-  await new Promise(r => setTimeout(r, 300));
+  // Test g.bondPlan -> reflected in m.public.players[0].bondPlan (via real net.request)
+  await page.evaluate(() => globalThis.__SP__.net.request('g.bondPlan', { bondId: 'rhodes' }));
+  await page.waitForFunction(() => window.__lastPub?.players?.[0]?.bondPlan === 'rhodes', { timeout: 5000 }).catch(() => {});
   const bpPub = await page.evaluate(() => window.__lastPub?.players?.[0]?.bondPlan);
   check(bpPub === 'rhodes', `g.bondPlan reflected in m.public (bondPlan=${bpPub})`);
 
-  // Buy a chess piece from shop, deploy to a legal stage tile, check bonds & boardOps & unitStats
+  // Buy an affordable chess piece from shop, deploy to a legal stage tile, check bonds & boardOps & unitStats
   const pubStage = await page.evaluate(() => window.__lastPub?.stageId);
   const tiles = getDeployTiles(pubStage);
-  const chessSlot = (priv0?.shop?.slots || []).findIndex(s => s && s.kind === 'chess' && !s.sold);
+  let curPriv = await page.evaluate(() => window.__lastPriv);
+  let chessSlot = (curPriv?.shop?.slots || []).findIndex(
+    s => s && s.kind === 'chess' && !s.sold && (s.price ?? 0) <= (curPriv?.funds ?? 0));
+  if (chessSlot < 0) {
+    await sendWs(page, { t: 'g.refresh', rid: 1029 });
+    await new Promise(r => setTimeout(r, 350));
+    curPriv = await page.evaluate(() => window.__lastPriv);
+    chessSlot = (curPriv?.shop?.slots || []).findIndex(
+      s => s && s.kind === 'chess' && !s.sold && (s.price ?? 0) <= (curPriv?.funds ?? 0));
+  }
   await sendWs(page, { t: 'g.buy', slot: chessSlot, rid: 103 });
   await new Promise(r => setTimeout(r, 350));
   const afterBuy = await page.evaluate(() => window.__lastPriv);
@@ -278,6 +292,9 @@ try {
       if (eqItem) {
         check(eqItem.id === boughtItem.id && eqItem.uid >= 1000000,
           `Equipped item ${eqItem.id} (non-colliding uid=${eqItem.uid}) onto unit ${boughtUnit.uid}`);
+        const boWithEq = (afterEquip?.boardOps || []).find(o => Array.isArray(o?.eq) && o.eq.length >= 1);
+        check(!!boWithEq && (boWithEq.eq[0] === 0 || boWithEq.eq[0] === 1),
+          `v0.4.1 boardOps[].eq populated after equip (eq=${JSON.stringify(boWithEq?.eq)})`);
       } else {
         check(!handStillHasItem && (layersAfter > layersBefore || afterEquip.funds >= afterItemBuy.funds),
           `Consumed-on-equip item ${boughtItem.id} applied cleanly (layers ${layersBefore}->${layersAfter})`);
@@ -421,8 +438,8 @@ try {
       // Upgrade shop once we have tested/merged or reached Round 3+ with enough funds!
       if (priv && priv.shop?.level === 1 && priv.shop?.upgradePrice > 0 && priv.funds >= priv.shop.upgradePrice &&
           (mergedGolden || round >= 3)) {
-        await sendWs(page, { t: 'g.levelUp', rid: ridSeq++ });
-        await new Promise(r => setTimeout(r, 300));
+        await page.evaluate(() => globalThis.__SP__.net.request('g.levelUp', {}));
+        await page.waitForFunction(() => (window.__lastPriv?.shop?.level ?? 1) >= 2, { timeout: 5000 }).catch(() => {});
         const afterUpg = await page.evaluate(() => window.__lastPriv);
         check(afterUpg?.shop?.level === 2, `Shop g.levelUp upgraded level 1 -> ${afterUpg?.shop?.level}`);
       }
@@ -447,12 +464,12 @@ try {
   check(rewardClaimed, `Received & claimed promotion rewardOffer from 3-of-a-kind merge`);
 
   // Check SP_DRAFT effect appeared in m.private.effects (or hand if item)
-  const privAfterSp = await page.evaluate(() => window.__lastPriv);
+  const maxEff = await page.evaluate(() => window.__maxEffects || 0);
   const spSeen = await page.evaluate(() => window.__spSeen);
   const spCard0Kind = spSeen?.cards?.[0]?.kind;
   if (spCard0Kind === 'tactic' || spCard0Kind === 'bounty') {
-    check((privAfterSp?.effects?.length || 0) >= 2,
-      `SP_DRAFT ${spCard0Kind} visible in m.private.effects (count=${privAfterSp?.effects?.length})`);
+    check(maxEff >= 2,
+      `SP_DRAFT ${spCard0Kind} visible in m.private.effects (peakCount=${maxEff})`);
   }
 
   check(pe.length === 0, `Suite 1 ZERO uncaught pageerrors (got ${pe.length}: ${pe[0] || ''})`);
@@ -590,22 +607,25 @@ try {
     await sendWs(mmTabs[i].page, { t: 'queue.join', difficulty: 'NORMAL', difficulties: ['NORMAL'], capacity: 4, rid: 900 + i });
   }
   let allOffered = false;
+  let allStringIds = false;
   for (let w = 0; w < 20; w++) {
     await new Promise(r => setTimeout(r, 250));
     const states = await Promise.all(mmTabs.map(t => t.page.evaluate(() => window.__lastQueueState)));
-    if (states.every(s => s?.state === 'offered')) { allOffered = true; break; }
+    if (states.every(s => s?.state === 'offered')) {
+      allOffered = true;
+      allStringIds = states.every(s => typeof s.offerId === 'string' && typeof s.ticketId === 'string');
+      break;
+    }
   }
-  check(allOffered, `All 4 Chrome tabs received queue.state=offered`);
+  check(allOffered && allStringIds, `All 4 Chrome tabs received queue.state=offered with string ticketId/offerId`);
 
   if (allOffered) {
-    // Click Accept button in Chrome UI (or send queue.accept with offerId/ticketId)
-    for (let i = 0; i < 4; i++) {
-      const clicked = await clickText(mmTabs[i].page, /接受|确认匹配|同意/, 150);
-      if (!clicked) {
-        const qs = await mmTabs[i].page.evaluate(() => window.__lastQueueState);
-        await sendWs(mmTabs[i].page, { t: 'queue.accept', offerId: qs.offerId, ticketId: qs.ticketId, rid: 950 + i });
-      }
-    }
+    // Use real net.request('queue.accept', ...) (runs client validateC2S!)
+    const acceptResults = await Promise.all(mmTabs.map(t => t.page.evaluate(() => {
+      const q = globalThis.__SP__?.store?.get()?.queue;
+      return globalThis.__SP__.net.request('queue.accept', { offerId: q.offerId, ticketId: q.ticketId }).then(r => r.t);
+    })));
+    check(acceptResults.every(r => r === 'ok'), `All 4 Chrome tabs accepted via net.request validateC2S (${JSON.stringify(acceptResults)})`);
     let allInRoom = false;
     let code0 = null;
     for (let w = 0; w < 20; w++) {
@@ -623,6 +643,77 @@ try {
   check(mmPageErrs === 0, `4-tab Matchmaking ZERO uncaught pageerrors (got ${mmPageErrs})`);
 
   for (const t of mmTabs) { await t.page.close(); await t.ctx.close(); }
+
+  // =========================================================================
+  // SUITE 4: 2-TAB COOP v0.4.1 DEEP (room.card, freeDraft, band_amedic prepMapChars, g.peek)
+  // =========================================================================
+  console.log('\n=== DEEP CHROME E2E 4: 2-TAB COOP (room.card, freeDraft, band_amedic, g.peek) ===');
+  const ctxC1 = await browser.createBrowserContext();
+  const ctxC2 = await browser.createBrowserContext();
+  const c1 = await setupPage(browser, ctxC1);
+  const c2 = await setupPage(browser, ctxC2);
+  await Promise.all([
+    c1.page.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: 'networkidle2', timeout: 25000 }),
+    c2.page.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: 'networkidle2', timeout: 25000 }),
+  ]);
+  await new Promise(r => setTimeout(r, 600));
+  await clickText(c1.page, /关闭公告/, 150);
+  await clickText(c2.page, /关闭公告/, 150);
+
+  // Set display card via net.request('room.card') and verify seats[].card broadcast in room.state
+  const cardRes = await c1.page.evaluate(() =>
+    globalThis.__SP__.net.request('room.card', { charId: 'char_002_amiya', trophies: 7 }).then(r => r.t));
+  check(cardRes === 'ok', `room.card accepted via net.request (${cardRes})`);
+  await c1.page.evaluate(() => globalThis.__SP__.net.request('room.create', { mode: 'coop', difficulty: 'NORMAL' }));
+  await new Promise(r => setTimeout(r, 350));
+  const coopRoom = await c1.page.evaluate(() => window.__lastRoom);
+  check(!!coopRoom?.code && coopRoom.seats?.[0]?.card?.charId === 'char_002_amiya' && coopRoom.seats?.[0]?.card?.trophies === 7,
+    `room.state echoes seats[0].card (charId=${coopRoom?.seats?.[0]?.card?.charId}, trophies=${coopRoom?.seats?.[0]?.card?.trophies})`);
+
+  // Tab2 joins, readies, Host starts match -> INFO_CHECK -> both ready -> Free BAND_DRAFT!
+  await c2.page.evaluate((code) => globalThis.__SP__.net.request('room.join', { code }), coopRoom.code);
+  await c2.page.evaluate(() => globalThis.__SP__.net.request('room.ready', { ready: true }));
+  await c1.page.evaluate(() => globalThis.__SP__.net.request('room.start', {}));
+  await new Promise(r => setTimeout(r, 400));
+  await Promise.all([
+    c1.page.evaluate(() => globalThis.__SP__.net.request('g.infoReady', {})),
+    c2.page.evaluate(() => globalThis.__SP__.net.request('g.infoReady', {})),
+  ]);
+  await new Promise(r => setTimeout(r, 450));
+  const draftState = await c1.page.evaluate(() => window.__lastPub?.draft);
+  check(draftState?.free === true && draftState?.turn === null,
+    `2-human coop entered free BAND_DRAFT (free=${draftState?.free}, turn=${draftState?.turn})`);
+
+  // Tab1 holds band_amedic, Tab2 holds band_amiya -> both lock -> PREP Round 1!
+  await c1.page.evaluate(() => globalThis.__SP__.net.request('g.bandHold', { bandId: 'band_amedic' }));
+  await c2.page.evaluate(() => globalThis.__SP__.net.request('g.bandHold', { bandId: 'band_amiya' }));
+  await new Promise(r => setTimeout(r, 250));
+  const holdsSnap = await c1.page.evaluate(() => window.__lastPub?.draft?.holds);
+  check(holdsSnap && Object.keys(holdsSnap).length === 2,
+    `Both humans' tentative holds visible in draft.holds (${JSON.stringify(holdsSnap)})`);
+
+  await c1.page.evaluate(() => globalThis.__SP__.net.request('g.bandLock', {}));
+  await c2.page.evaluate(() => globalThis.__SP__.net.request('g.bandLock', {}));
+  let coopPrep = false;
+  for (let w = 0; w < 20; w++) {
+    await new Promise(r => setTimeout(r, 250));
+    const ph = await c1.page.evaluate(() => window.__lastPub?.phase);
+    if (ph === 'PREP') { coopPrep = true; break; }
+  }
+  check(coopPrep, `2-human coop transitioned to PREP immediately after both locked`);
+
+  // Verify band_amedic grants prepMapChars (char_605_cmedic)
+  const p1Coop = await c1.page.evaluate(() => window.__lastPriv);
+  check(Array.isArray(p1Coop?.prepMapChars) && p1Coop.prepMapChars.some(c => c?.defId === 'char_605_cmedic'),
+    `band_amedic grants prepMapChars char_605_cmedic (count=${p1Coop?.prepMapChars?.length}, defId=${p1Coop?.prepMapChars?.[0]?.defId})`);
+
+  // Verify g.peek returns m.peek with seq & ops object
+  const peekOk = await c2.page.evaluate(() => globalThis.__SP__.net.request('g.peek', {}).then(r => r.t));
+  check(peekOk === 'ok', `Coop g.peek accepted cleanly (${peekOk})`);
+  const c4Errs = c1.pe.length + c2.pe.length;
+  check(c4Errs === 0, `Suite 4 2-tab coop ZERO uncaught pageerrors (got ${c4Errs})`);
+  await c1.page.close(); await ctxC1.close();
+  await c2.page.close(); await ctxC2.close();
 
   console.log(`\n========================================`);
   console.log(`DEEP CHROME E2E SUMMARY: ${passed} passed, ${failures.length} failed`);

@@ -418,6 +418,7 @@ struct ShServer {
     int             fd_map_cap;
     int32_t        *session_to_conn;
     char          (*session_tokens)[36];
+    uint8_t        *session_kicked;
     uint32_t        session_map_cap;
 
     /* Zero-malloc-per-packet buffer slabs */
@@ -542,12 +543,20 @@ static bool session_map_ensure(ShServer *srv, int32_t sidx) {
         srv->session_to_conn = nmap;
         return false;
     }
+    uint8_t *nkick = (uint8_t *)realloc(srv->session_kicked, (size_t)ncap * sizeof(uint8_t));
+    if (!nkick) {
+        srv->session_to_conn = nmap;
+        srv->session_tokens = ntok;
+        return false;
+    }
     for (uint32_t i = srv->session_map_cap; i < ncap; i++) {
         nmap[i] = -1;
         ntok[i][0] = '\0';
+        nkick[i] = 0u;
     }
     srv->session_to_conn = nmap;
     srv->session_tokens = ntok;
+    srv->session_kicked = nkick;
     srv->session_map_cap = ncap;
     return true;
 }
@@ -1978,8 +1987,8 @@ static void srv_emit_match_receipts(ShServer *srv, ShRoomMatch *rm, int64_t now_
                            (const uint8_t *)sub_in, (size_t)sn, mac);
             if (sh_b64url_encode(mac, 16u, rc.sub, sizeof(rc.sub)) != 22u) continue;
         }
-        snprintf(rc.mode, sizeof(rc.mode), "%s", mode_str);
-        snprintf(rc.diff, sizeof(rc.diff), "%s", diff_str);
+        snprintf(rc.mode, sizeof(rc.mode), "%.7s", mode_str);
+        snprintf(rc.diff, sizeof(rc.diff), "%.15s", diff_str);
         snprintf(rc.ver, sizeof(rc.ver), "%s", "strongholdc1");
         rc.w = lm->victory ? 1u : 0u;
         rc.rp = (uint8_t)rp_val;
@@ -2198,6 +2207,23 @@ static void flush_match_dirty(ShServer *srv, ShRoomMatch *rm, int64_t now_ms) {
         }
     }
 
+    if (lm->pending_emote_seat >= 0 && lm->pending_emote_id[0] != '\0') {
+        int32_t es = lm->pending_emote_seat;
+        char eid[SH_LIVE_ID_MAX];
+        snprintf(eid, sizeof(eid), "%s", lm->pending_emote_id);
+        lm->pending_emote_seat = -1;
+        lm->pending_emote_id[0] = '\0';
+        if (es < lm->match.num_players) {
+            char ebuf[256];
+            int en = snprintf(ebuf, sizeof(ebuf),
+                              "{\"t\":\"m.emote\",\"playerId\":\"%s\",\"id\":\"%s\",\"at\":%lld}",
+                              lm->player_ids[es], eid, (long long)now_ms);
+            if (en > 0 && (size_t)en < sizeof(ebuf)) {
+                match_emit_cb_impl(srv, rm, SH_EMIT_ALL, "m.emote", ebuf, (size_t)en);
+            }
+        }
+    }
+
     if (lm->phase == SH_PHASE_RESULT && !lm->result_emitted) {
         size_t len = sh_live_match_emit_result_json(lm, srv->json_tmp, srv->json_tmp_cap);
         if (len >= srv->json_tmp_cap && json_tmp_ensure(srv, len + 1u)) {
@@ -2312,7 +2338,32 @@ static bool type_eq(const ShFrameInspect *insp, const char *lit) {
     return insp->type_len == n && memcmp(insp->type_ptr, lit, n) == 0;
 }
 
-static void notify_mm_offer(ShServer *srv, int32_t offer_idx) {
+static bool js_get_id_u32(const uint8_t *buf, size_t len, const char *key, uint32_t *out) {
+    int64_t iv = 0;
+    if (js_get_i64(buf, len, key, &iv) && iv > 0) {
+        *out = (uint32_t)iv;
+        return true;
+    }
+    char s[48];
+    if (js_get_string(buf, len, key, s, sizeof(s)) && s[0] != '\0') {
+        const char *p = s;
+        while (*p && (*p < '0' || *p > '9')) p++;
+        if (*p >= '0' && *p <= '9') {
+            uint64_t acc = 0u;
+            while (*p >= '0' && *p <= '9') {
+                acc = acc * 10u + (uint64_t)(*p - '0');
+                p++;
+            }
+            if (acc > 0u) {
+                *out = (uint32_t)acc;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void notify_mm_offer_state(ShServer *srv, int32_t offer_idx, bool send_legacy_offer) {
     const ShMmOffer *off = sh_mm_get_offer(srv->mm, offer_idx);
     if (!off || !off->active) return;
 
@@ -2327,30 +2378,38 @@ static void notify_mm_offer(ShServer *srv, int32_t offer_idx) {
             int32_t cidx = srv->session_to_conn[sidx];
             if (cidx < 0 || !srv->conns[cidx].active) continue;
 
-            char qst[384];
+            char qst[512];
             int qn = snprintf(
                 qst, sizeof(qst),
-                "{\"t\":\"queue.state\",\"state\":\"offered\",\"offerId\":%u,\"ticketId\":%u,"
-                "\"difficulty\":\"%s\",\"required\":%u,\"acceptedCount\":%u,\"accepted\":false,\"expiresAt\":%lld}",
+                "{\"t\":\"queue.state\",\"state\":\"offered\",\"offerId\":\"o%u\",\"ticketId\":\"t%u\","
+                "\"difficulty\":\"%s\",\"required\":%u,\"acceptedCount\":%u,\"accepted\":%s,"
+                "\"acceptedCards\":[],\"experimental\":{},\"deadline\":%lld,\"expiresAt\":%lld}",
                 off->offer_id, p->member_ticket_ids[mi], dstr,
                 (unsigned)off->required, (unsigned)off->accepted_count,
-                (long long)off->deadline_ms);
+                p->member_accepted[mi] ? "true" : "false",
+                (long long)off->deadline_ms, (long long)off->deadline_ms);
             if (qn > 0 && (size_t)qn < sizeof(qst)) {
                 (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT, (const uint8_t *)qst, (size_t)qn, false);
             }
-            char msg[320];
-            int n = snprintf(
-                msg, sizeof(msg),
-                "{\"t\":\"queue.offer\",\"offerId\":%u,\"ticketId\":%u,\"difficulty\":\"%s\","
-                "\"capacity\":%u,\"required\":%u,\"deadlineMs\":%lld,\"accepted\":%u}",
-                off->offer_id, p->member_ticket_ids[mi], dstr,
-                (unsigned)off->required, (unsigned)off->required,
-                (long long)off->deadline_ms, (unsigned)off->accepted_count);
-            if (n > 0 && (size_t)n < sizeof(msg)) {
-                (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT, (const uint8_t *)msg, (size_t)n, false);
+            if (send_legacy_offer) {
+                char msg[320];
+                int n = snprintf(
+                    msg, sizeof(msg),
+                    "{\"t\":\"queue.offer\",\"offerId\":%u,\"ticketId\":%u,\"difficulty\":\"%s\","
+                    "\"capacity\":%u,\"required\":%u,\"deadlineMs\":%lld,\"accepted\":%u}",
+                    off->offer_id, p->member_ticket_ids[mi], dstr,
+                    (unsigned)off->required, (unsigned)off->required,
+                    (long long)off->deadline_ms, (unsigned)off->accepted_count);
+                if (n > 0 && (size_t)n < sizeof(msg)) {
+                    (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT, (const uint8_t *)msg, (size_t)n, false);
+                }
             }
         }
     }
+}
+
+static void notify_mm_offer(ShServer *srv, int32_t offer_idx) {
+    notify_mm_offer_state(srv, offer_idx, true);
 }
 
 static void handle_ws_text(
@@ -2528,6 +2587,10 @@ static void handle_ws_text(
 
         int32_t sidx = c->session_idx;
         bool resumed = false;
+        char cap_ver[32];
+        cap_ver[0] = '\0';
+        (void)js_get_string(payload, payload_len, "playerCapacityVersion", cap_ver, sizeof(cap_ver));
+        bool has_cap_ver = (strcmp(cap_ver, "capacity-3") == 0);
         char req_tok[64];
         req_tok[0] = '\0';
         (void)js_get_string(payload, payload_len, "token", req_tok, sizeof(req_tok));
@@ -2540,6 +2603,13 @@ static void handle_ws_text(
                     srv->session_tokens[si][0] = '\0';
                     continue;
                 }
+                if (cand->room_idx >= 0) {
+                    const ShRoom *cr = sh_lobby_get_room(srv->lobby, cand->room_idx);
+                    if (cr && cr->capacity > SH_LOBBY_DEFAULT_CAPACITY && !has_cap_ver) {
+                        send_err_json(srv, idx, "BAD_MSG", "playerCapacityVersion required", &insp);
+                        return;
+                    }
+                }
                 int32_t old_cidx = srv->session_to_conn[si];
                 if (old_cidx >= 0 && old_cidx != idx && (uint32_t)old_cidx < srv->max_conns &&
                     srv->conns[old_cidx].fd >= 0 && srv->conns[old_cidx].session_idx == (int32_t)si) {
@@ -2551,6 +2621,7 @@ static void handle_ws_text(
                 c->session_id = cand->session_id;
                 srv->session_to_conn[sidx] = idx;
                 (void)sh_lobby_set_connected(srv->lobby, sidx, true, now_ms);
+                (void)sh_lobby_set_supports_capacity(srv->lobby, sidx, has_cap_ver);
                 if (cand->room_idx >= 0 && (uint32_t)cand->room_idx < srv->room_match_cap &&
                     srv->room_matches[cand->room_idx].lm) {
                     ShRoomMatch *rm = &srv->room_matches[cand->room_idx];
@@ -2581,6 +2652,9 @@ static void handle_ws_text(
             c->session_idx = sidx;
             c->session_id = s ? s->session_id : 0u;
             srv->session_to_conn[sidx] = idx;
+            (void)sh_lobby_set_supports_capacity(srv->lobby, sidx, has_cap_ver);
+        } else if (!resumed) {
+            (void)sh_lobby_set_supports_capacity(srv->lobby, sidx, has_cap_ver);
         }
 
         const ShSession *s = sh_lobby_get_session(srv->lobby, sidx);
@@ -2609,12 +2683,18 @@ static void handle_ws_text(
         if (json_tmp_ensure(srv, need)) {
             int n = 0;
             const char *owner_frag = (s && s->owner) ? ",\"owner\":true" : "";
+            char spec_frag[32];
+            spec_frag[0] = '\0';
+            uint32_t max_spec = sh_lobby_max_spectators(srv->lobby);
+            if (max_spec > 0u) {
+                snprintf(spec_frag, sizeof(spec_frag), ",\"maxSpectators\":%u", (unsigned)max_spec);
+            }
             const char *res_str = resumed ? "true" : "false";
             if (insp.has_rid && insp.rid_raw_len > 0u && insp.rid_raw_len < 64u) {
                 n = snprintf(
                     srv->json_tmp, srv->json_tmp_cap,
                     "{\"t\":\"welcome\",\"playerId\":\"%s\",\"token\":\"%s\","
-                    "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":%s%s,"
+                    "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":%s%s%s,"
                     "\"diyKitted\":%s,"
                     "\"content\":{\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"},"
                     "\"versions\":[{\"id\":\"" SH_LOBBY_DEFAULT_VERSION "\","
@@ -2623,13 +2703,13 @@ static void handle_ws_text(
                     "\"roomModes\":[\"solo\",\"coop\"],\"default\":true}],"
                     "\"queueRules\":[\"standard\",\"experimental\",\"custom\"],"
                     "\"rid\":%.*s}",
-                    esc_pid, tok, esc_name, (long long)now_ms, res_str, owner_frag, kitted,
+                    esc_pid, tok, esc_name, (long long)now_ms, res_str, owner_frag, spec_frag, kitted,
                     (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr);
             } else {
                 n = snprintf(
                     srv->json_tmp, srv->json_tmp_cap,
                     "{\"t\":\"welcome\",\"playerId\":\"%s\",\"token\":\"%s\","
-                    "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":%s%s,"
+                    "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":%s%s%s,"
                     "\"diyKitted\":%s,"
                     "\"content\":{\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"},"
                     "\"versions\":[{\"id\":\"" SH_LOBBY_DEFAULT_VERSION "\","
@@ -2637,12 +2717,21 @@ static void handle_ws_text(
                     "\"family\":\"covenant\",\"label\":\"\xe7\xac\xac\xe4\xba\x8c\xe6\x9c\x9f\xe4\xb8\x8b\xe5\x8d\x8a\","
                     "\"roomModes\":[\"solo\",\"coop\"],\"default\":true}],"
                     "\"queueRules\":[\"standard\",\"experimental\",\"custom\"]}",
-                    esc_pid, tok, esc_name, (long long)now_ms, res_str, owner_frag, kitted);
+                    esc_pid, tok, esc_name, (long long)now_ms, res_str, owner_frag, spec_frag, kitted);
             }
             if (n > 0 && (size_t)n < srv->json_tmp_cap) {
                 (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT,
                                          (const uint8_t *)srv->json_tmp, (size_t)n, false);
             }
+        }
+
+        /* Deliver deferred room.closed { reason: "kicked" } when an offline-kicked player reconnects */
+        if (resumed && sidx >= 0 && (uint32_t)sidx < srv->session_map_cap &&
+            srv->session_kicked && srv->session_kicked[sidx]) {
+            srv->session_kicked[sidx] = 0u;
+            static const char kclosed[] = "{\"t\":\"room.closed\",\"reason\":\"kicked\"}";
+            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT,
+                                     (const uint8_t *)kclosed, sizeof(kclosed) - 1u, false);
         }
 
         /* Immediately push initial presence.state right after welcome */
@@ -2761,16 +2850,6 @@ static void handle_ws_text(
         send_err_json(srv, idx, "BAD_MSG", "missing receipt", &insp);
         return;
     }
-    if (type_eq(&insp, "room.loadout") ||
-        type_eq(&insp, "room.ownership") ||
-        type_eq(&insp, "room.diy") ||
-        type_eq(&insp, "room.skins") ||
-        type_eq(&insp, "room.card") ||
-        type_eq(&insp, "room.trophies") ||
-        type_eq(&insp, "room.consent")) {
-        send_ok_json(srv, idx, 0u, &insp);
-        return;
-    }
     if (type_eq(&insp, "room.contentReady")) {
         if (c->session_idx >= 0) {
             char cs_s[96] = "";
@@ -2849,6 +2928,359 @@ static void handle_ws_text(
         return;
     }
 
+    /* ---- room.trophies / room.consent ---- */
+    if (type_eq(&insp, "room.trophies") || type_eq(&insp, "room.consent")) {
+        send_ok_json(srv, idx, 0u, &insp);
+        return;
+    }
+
+    /* ---- room.loadout ---- */
+    if (type_eq(&insp, "room.loadout")) {
+        const uint8_t *ev = NULL;
+        size_t el = 0u;
+        if (!js_find_field(payload, payload_len, "entries", &ev, &el) || el < 2u || ev[0] != '{') {
+            send_err_json(srv, idx, "BAD_MSG", "entries must be an object", &insp);
+            return;
+        }
+        /* Validate every entry key is a known chess id (when official data loaded) and value is an object */
+        size_t pos = js_skip_ws(ev, el, 1u);
+        uint32_t entry_cnt = 0u;
+        while (pos < el && ev[pos] != '}') {
+            if (ev[pos] != '"' || ++entry_cnt > 256u) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid loadout entry", &insp);
+                return;
+            }
+            size_t ke = js_skip_value(ev, el, pos);
+            if (ke == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed loadout key", &insp); return; }
+            char cid[64];
+            if (!js_unescape_string(ev + pos, ke - pos, cid, sizeof(cid)) || cid[0] == '\0') {
+                send_err_json(srv, idx, "BAD_MSG", "invalid chess id", &insp);
+                return;
+            }
+            pos = js_skip_ws(ev, el, ke);
+            if (pos >= el || ev[pos] != ':') { send_err_json(srv, idx, "BAD_MSG", "malformed loadout", &insp); return; }
+            pos = js_skip_ws(ev, el, pos + 1u);
+            size_t ve = js_skip_value(ev, el, pos);
+            if (ve == SIZE_MAX || ev[pos] != '{') {
+                send_err_json(srv, idx, "BAD_MSG", "loadout entry must be an object", &insp);
+                return;
+            }
+            if (srv->ds && sh_data_find_chess(srv->ds, cid) < 0) {
+                send_err_json(srv, idx, "BAD_MSG", "unknown chess in loadout", &insp);
+                return;
+            }
+            const uint8_t *skv = NULL; size_t skl = 0u;
+            if (js_find_field(ev + pos, ve - pos, "skill", &skv, &skl)) {
+                int64_t sk = -1;
+                if (!js_parse_i64(skv, skl, &sk) || sk < 0 || sk > 3) {
+                    send_err_json(srv, idx, "BAD_MSG", "invalid skill index", &insp);
+                    return;
+                }
+            }
+            const uint8_t *modv = NULL; size_t modl = 0u;
+            if (js_find_field(ev + pos, ve - pos, "module", &modv, &modl)) {
+                bool is_null = (modl == 4u && memcmp(modv, "null", 4u) == 0);
+                if (!is_null && (modl < 2u || modv[0] != '"')) {
+                    send_err_json(srv, idx, "BAD_MSG", "invalid module value", &insp);
+                    return;
+                }
+            }
+            pos = js_skip_ws(ev, el, ve);
+            if (pos < el && ev[pos] == ',') pos = js_skip_ws(ev, el, pos + 1u);
+        }
+        const uint8_t *opsv = NULL; size_t opsl = 0u;
+        if (js_find_field(payload, payload_len, "ops", &opsv, &opsl) &&
+            !(opsl == 4u && memcmp(opsv, "null", 4u) == 0)) {
+            if (opsl < 2u || opsv[0] != '{') {
+                send_err_json(srv, idx, "BAD_MSG", "ops must be an object", &insp);
+                return;
+            }
+        }
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (s && s->room_idx >= 0 && !s->is_spectator) {
+            const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
+            if (r && r->in_match && (uint32_t)s->room_idx < srv->room_match_cap && srv->room_matches[s->room_idx].lm) {
+                if (srv->room_matches[s->room_idx].lm->phase != SH_PHASE_INFO_CHECK) {
+                    send_err_json(srv, idx, "WRONG_PHASE", "loadout locked after briefing", &insp);
+                    return;
+                }
+            }
+        }
+        send_ok_json(srv, idx, 0u, &insp);
+        return;
+    }
+
+    /* ---- room.ownership ---- */
+    if (type_eq(&insp, "room.ownership")) {
+        const uint8_t *nv = NULL;
+        size_t nl = 0u;
+        if (!js_find_field(payload, payload_len, "notOwned", &nv, &nl) || nl < 2u || nv[0] != '[') {
+            send_err_json(srv, idx, "BAD_MSG", "notOwned must be an array", &insp);
+            return;
+        }
+        size_t pos = js_skip_ws(nv, nl, 1u);
+        uint32_t cnt = 0u;
+        while (pos < nl && nv[pos] != ']') {
+            if (nv[pos] != '"' || ++cnt > 160u) {
+                send_err_json(srv, idx, "BAD_MSG", "notOwned elements must be strings", &insp);
+                return;
+            }
+            size_t ve = js_skip_value(nv, nl, pos);
+            if (ve == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed notOwned", &insp); return; }
+            pos = js_skip_ws(nv, nl, ve);
+            if (pos < nl && nv[pos] == ',') pos = js_skip_ws(nv, nl, pos + 1u);
+        }
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (s && s->room_idx >= 0 && !s->is_spectator) {
+            const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
+            if (r && r->in_match) {
+                send_err_json(srv, idx, "ROOM_STARTED", "stored for the next match", &insp);
+                return;
+            }
+        }
+        send_ok_json(srv, idx, 0u, &insp);
+        return;
+    }
+
+    /* ---- room.diy ---- */
+    if (type_eq(&insp, "room.diy")) {
+        const uint8_t *pv = NULL;
+        size_t pl = 0u;
+        if (!js_find_field(payload, payload_len, "picks", &pv, &pl) || pl < 2u || pv[0] != '{') {
+            send_err_json(srv, idx, "BAD_MSG", "picks must be an object", &insp);
+            return;
+        }
+        size_t pos = js_skip_ws(pv, pl, 1u);
+        uint32_t cnt = 0u;
+        while (pos < pl && pv[pos] != '}') {
+            if (pv[pos] != '"' || ++cnt > 12u) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid diy slot", &insp);
+                return;
+            }
+            size_t ke = js_skip_value(pv, pl, pos);
+            if (ke == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed diy", &insp); return; }
+            pos = js_skip_ws(pv, pl, ke);
+            if (pos >= pl || pv[pos] != ':') { send_err_json(srv, idx, "BAD_MSG", "malformed diy", &insp); return; }
+            pos = js_skip_ws(pv, pl, pos + 1u);
+            size_t ve = js_skip_value(pv, pl, pos);
+            if (ve == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed diy pick", &insp); return; }
+            size_t vlen = ve - pos;
+            bool is_null = (vlen == 4u && memcmp(pv + pos, "null", 4u) == 0);
+            if (!is_null) {
+                if (pv[pos] != '{') {
+                    send_err_json(srv, idx, "BAD_MSG", "diy pick must be object or null", &insp);
+                    return;
+                }
+                char chid[64];
+                if (!js_get_string(pv + pos, vlen, "charId", chid, sizeof(chid)) || chid[0] == '\0') {
+                    send_err_json(srv, idx, "BAD_MSG", "diy pick missing charId", &insp);
+                    return;
+                }
+            }
+            pos = js_skip_ws(pv, pl, ve);
+            if (pos < pl && pv[pos] == ',') pos = js_skip_ws(pv, pl, pos + 1u);
+        }
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (s && s->room_idx >= 0 && !s->is_spectator) {
+            const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
+            if (r && r->in_match) {
+                send_err_json(srv, idx, "ROOM_STARTED", "stored for the next match", &insp);
+                return;
+            }
+        }
+        send_ok_json(srv, idx, 0u, &insp);
+        return;
+    }
+
+    /* ---- room.skins ---- */
+    if (type_eq(&insp, "room.skins")) {
+        const uint8_t *cv = NULL;
+        size_t cl = 0u;
+        if (!js_find_field(payload, payload_len, "choices", &cv, &cl) || cl < 2u || cv[0] != '{') {
+            send_err_json(srv, idx, "BAD_MSG", "choices must be an object", &insp);
+            return;
+        }
+        size_t pos = js_skip_ws(cv, cl, 1u);
+        uint32_t cnt = 0u;
+        while (pos < cl && cv[pos] != '}') {
+            if (cv[pos] != '"' || ++cnt > 256u) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid skin choice", &insp);
+                return;
+            }
+            size_t ke = js_skip_value(cv, cl, pos);
+            if (ke == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed skins", &insp); return; }
+            pos = js_skip_ws(cv, cl, ke);
+            if (pos >= cl || cv[pos] != ':') { send_err_json(srv, idx, "BAD_MSG", "malformed skins", &insp); return; }
+            pos = js_skip_ws(cv, cl, pos + 1u);
+            size_t ve = js_skip_value(cv, cl, pos);
+            if (ve == SIZE_MAX || cv[pos] != '"') {
+                send_err_json(srv, idx, "BAD_MSG", "skin choice value must be string", &insp);
+                return;
+            }
+            pos = js_skip_ws(cv, cl, ve);
+            if (pos < cl && cv[pos] == ',') pos = js_skip_ws(cv, cl, pos + 1u);
+        }
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (s && s->room_idx >= 0 && !s->is_spectator) {
+            const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
+            if (r && r->in_match && (uint32_t)s->room_idx < srv->room_match_cap && srv->room_matches[s->room_idx].lm) {
+                if (srv->room_matches[s->room_idx].lm->phase != SH_PHASE_INFO_CHECK) {
+                    send_err_json(srv, idx, "WRONG_PHASE", "skins locked after briefing", &insp);
+                    return;
+                }
+            }
+        }
+        send_ok_json(srv, idx, 0u, &insp);
+        return;
+    }
+
+    /* ---- room.card ---- */
+    if (type_eq(&insp, "room.card")) {
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (!s) { send_err_json(srv, idx, "INTERNAL", "missing session", &insp); return; }
+        ShCard next = s->card;
+        const uint8_t *fv = NULL; size_t fl = 0u;
+        bool has_char_field = js_find_field(payload, payload_len, "charId", &fv, &fl);
+        bool has_look_field = false;
+        if (has_char_field) {
+            char tmp[48];
+            if (fl < 2u || fv[0] != '"' || !js_unescape_string(fv, fl, tmp, sizeof(tmp))) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid charId", &insp);
+                return;
+            }
+            if (tmp[0] != '\0' && strncmp(tmp, "char_", 5u) != 0) {
+                send_err_json(srv, idx, "BAD_MSG", "unknown operator", &insp);
+                return;
+            }
+            if (strcmp(next.char_id, tmp) != 0) {
+                next.look[0] = '\0';
+                next.art_x = -1; next.art_y = -1; next.art_zoom = -1;
+            }
+            snprintf(next.char_id, sizeof(next.char_id), "%s", tmp);
+        }
+        if (js_find_field(payload, payload_len, "avatar", &fv, &fl)) {
+            char tmp[48];
+            if (fl < 2u || fv[0] != '"' || !js_unescape_string(fv, fl, tmp, sizeof(tmp))) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid avatar", &insp);
+                return;
+            }
+            if (tmp[0] != '\0' && strncmp(tmp, "char_", 5u) != 0 &&
+                strncmp(tmp, "avatar_", 7u) != 0 && strncmp(tmp, "npc_", 4u) != 0) {
+                send_err_json(srv, idx, "BAD_MSG", "unknown operator", &insp);
+                return;
+            }
+            if (strcmp(next.avatar, tmp) != 0) next.avatar_look[0] = '\0';
+            snprintf(next.avatar, sizeof(next.avatar), "%s", tmp);
+        }
+        if (js_find_field(payload, payload_len, "look", &fv, &fl)) {
+            char tmp[64];
+            if (fl < 2u || fv[0] != '"' || !js_unescape_string(fv, fl, tmp, sizeof(tmp))) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid look", &insp);
+                return;
+            }
+            if (tmp[0] != '\0' && strcmp(tmp, "e1") != 0) {
+                size_t clen = strlen(next.char_id);
+                if (clen == 0u || strncmp(tmp, next.char_id, clen) != 0) {
+                    send_err_json(srv, idx, "BAD_MSG", "skin of another operator", &insp);
+                    return;
+                }
+            }
+            if (strcmp(next.look, tmp) != 0) {
+                next.art_x = -1; next.art_y = -1; next.art_zoom = -1;
+            }
+            snprintf(next.look, sizeof(next.look), "%s", tmp);
+            has_look_field = true;
+        }
+        (void)has_look_field;
+        if (js_find_field(payload, payload_len, "avatarLook", &fv, &fl)) {
+            char tmp[64];
+            if (fl < 2u || fv[0] != '"' || !js_unescape_string(fv, fl, tmp, sizeof(tmp))) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid avatarLook", &insp);
+                return;
+            }
+            if (tmp[0] != '\0' && strcmp(tmp, "e1") != 0) {
+                size_t alen = strlen(next.avatar);
+                if (alen == 0u || strncmp(tmp, next.avatar, alen) != 0) {
+                    send_err_json(srv, idx, "BAD_MSG", "skin of another operator", &insp);
+                    return;
+                }
+            }
+            snprintf(next.avatar_look, sizeof(next.avatar_look), "%s", tmp);
+        }
+        if (js_find_field(payload, payload_len, "bg", &fv, &fl)) {
+            char tmp[64];
+            if (fl < 2u || fv[0] != '"' || !js_unescape_string(fv, fl, tmp, sizeof(tmp))) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid bg", &insp);
+                return;
+            }
+            for (size_t k = 0; tmp[k]; k++) {
+                unsigned char ch = (unsigned char)tmp[k];
+                if (!isalnum(ch) && ch != '_' && ch != '-' && ch != '.') {
+                    send_err_json(srv, idx, "BAD_MSG", "invalid bg id", &insp);
+                    return;
+                }
+            }
+            snprintf(next.bg, sizeof(next.bg), "%s", tmp);
+        }
+        if (js_find_field(payload, payload_len, "bgX", &fv, &fl)) {
+            int64_t v = 0;
+            if (!js_parse_i64(fv, fl, &v) || v < -1 || v > 100) { send_err_json(srv, idx, "BAD_MSG", "invalid bgX", &insp); return; }
+            next.bg_x = (int16_t)v;
+        }
+        if (js_find_field(payload, payload_len, "bgY", &fv, &fl)) {
+            int64_t v = 0;
+            if (!js_parse_i64(fv, fl, &v) || v < -1 || v > 100) { send_err_json(srv, idx, "BAD_MSG", "invalid bgY", &insp); return; }
+            next.bg_y = (int16_t)v;
+        }
+        if (js_find_field(payload, payload_len, "bgZoom", &fv, &fl)) {
+            int64_t v = 0;
+            if (!js_parse_i64(fv, fl, &v) || (v != -1 && (v < 100 || v > 400))) { send_err_json(srv, idx, "BAD_MSG", "invalid bgZoom", &insp); return; }
+            next.bg_zoom = (int16_t)v;
+        }
+        bool any_art = false;
+        int16_t ax = next.art_x, ay = next.art_y, az = next.art_zoom;
+        if (js_find_field(payload, payload_len, "artX", &fv, &fl)) {
+            int64_t v = 0;
+            if (!js_parse_i64(fv, fl, &v) || v < -1 || v > 100) { send_err_json(srv, idx, "BAD_MSG", "invalid artX", &insp); return; }
+            ax = (int16_t)v; any_art = true;
+        }
+        if (js_find_field(payload, payload_len, "artY", &fv, &fl)) {
+            int64_t v = 0;
+            if (!js_parse_i64(fv, fl, &v) || v < -1 || v > 100) { send_err_json(srv, idx, "BAD_MSG", "invalid artY", &insp); return; }
+            ay = (int16_t)v; any_art = true;
+        }
+        if (js_find_field(payload, payload_len, "artZoom", &fv, &fl)) {
+            int64_t v = 0;
+            if (!js_parse_i64(fv, fl, &v) || (v != -1 && (v < 100 || v > 400))) { send_err_json(srv, idx, "BAD_MSG", "invalid artZoom", &insp); return; }
+            az = (int16_t)v; any_art = true;
+        }
+        if (any_art) {
+            if (ax >= 0 && ay >= 0 && az >= 100) { next.art_x = ax; next.art_y = ay; next.art_zoom = az; }
+            else { next.art_x = -1; next.art_y = -1; next.art_zoom = -1; }
+        }
+        if (js_find_field(payload, payload_len, "trophies", &fv, &fl)) {
+            int64_t v = 0;
+            if (!js_parse_i64(fv, fl, &v) || v < 0 || v > 999999) { send_err_json(srv, idx, "BAD_MSG", "invalid trophies", &insp); return; }
+            next.trophies = (uint32_t)v;
+        }
+        if (!next.bg[0]) { next.bg_x = -1; next.bg_y = -1; next.bg_zoom = -1; }
+        if (!next.char_id[0]) { next.look[0] = '\0'; next.art_x = -1; next.art_y = -1; next.art_zoom = -1; }
+        if (!next.avatar[0]) { next.avatar_look[0] = '\0'; }
+        next.has_card = (next.char_id[0] || next.avatar[0] || next.bg[0] || next.trophies > 0u) ? 1u : 0u;
+
+        bool bcast = false;
+        ShLobbyErr err = sh_lobby_set_card(srv->lobby, c->session_idx, &next, now_ms, &bcast);
+        if (err != SH_LOBBY_OK) {
+            send_err_json(srv, idx, lobby_err_code(err), "card changed too often", &insp);
+            return;
+        }
+        if (bcast && s->room_idx >= 0) {
+            broadcast_room_state(srv, s->room_idx, now_ms);
+        }
+        send_ok_json(srv, idx, 0u, &insp);
+        return;
+    }
+
     /* ---- state.resync ---- */
     if (type_eq(&insp, "state.resync")) {
         sh_delta_socket_reset(srv->delta, c->conn_id);
@@ -2915,17 +3347,35 @@ static void handle_ws_text(
         opts.enemy_atk_mul_x100 = 100u;
 
         char mode_s[16];
-        if (js_get_string(payload, payload_len, "mode", mode_s, sizeof(mode_s))) {
-            if (strcasecmp(mode_s, "solo") == 0) opts.mode = SH_ROOM_SOLO;
-            else if (strcasecmp(mode_s, "coop") == 0) opts.mode = SH_ROOM_COOP;
+        if (!js_get_string(payload, payload_len, "mode", mode_s, sizeof(mode_s))) {
+            send_err_json(srv, idx, "BAD_MSG", "missing mode", &insp);
+            return;
         }
-        char diff_s[16];
-        if (js_get_string(payload, payload_len, "difficulty", diff_s, sizeof(diff_s))) {
-            uint8_t d = SH_DIFF_NORMAL;
-            if (parse_difficulty_str(diff_s, &d)) opts.difficulty = d;
+        if (strcasecmp(mode_s, "solo") == 0) opts.mode = SH_ROOM_SOLO;
+        else if (strcasecmp(mode_s, "coop") == 0) opts.mode = SH_ROOM_COOP;
+        else {
+            send_err_json(srv, idx, "BAD_MSG", "invalid mode", &insp);
+            return;
+        }
+        {
+            const uint8_t *dv = NULL; size_t dl = 0u;
+            if (js_find_field(payload, payload_len, "difficulty", &dv, &dl)) {
+                char diff_s[16];
+                uint8_t d = SH_DIFF_NORMAL;
+                if (dl < 2u || dv[0] != '"' || !js_unescape_string(dv, dl, diff_s, sizeof(diff_s)) ||
+                    !parse_difficulty_str(diff_s, &d)) {
+                    send_err_json(srv, idx, "BAD_MSG", "invalid difficulty", &insp);
+                    return;
+                }
+                opts.difficulty = d;
+            }
         }
         int64_t cap_v = 0;
-        if (js_get_i64(payload, payload_len, "capacity", &cap_v) && cap_v >= 1 && cap_v <= SH_LOBBY_MAX_SEATS) {
+        if (js_get_i64(payload, payload_len, "capacity", &cap_v)) {
+            if (cap_v < 1 || cap_v > SH_LOBBY_MAX_SEATS) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid capacity", &insp);
+                return;
+            }
             opts.capacity = (uint8_t)cap_v;
         }
         bool b = false;
@@ -2951,10 +3401,31 @@ static void handle_ws_text(
 
         const uint8_t *exp_v = NULL;
         size_t exp_vl = 0u;
-        if (js_find_field(payload, payload_len, "experimental", &exp_v, &exp_vl) &&
-            exp_vl >= 2u && exp_v[0] == '{') {
+        if (js_find_field(payload, payload_len, "experimental", &exp_v, &exp_vl)) {
+            if (exp_vl < 2u || exp_v[0] != '{') {
+                send_err_json(srv, idx, "BAD_MSG", "experimental must be an object", &insp);
+                return;
+            }
+            int64_t pcap = 0;
+            if (js_get_i64(exp_v, exp_vl, "playerCapacity", &pcap)) {
+                if (pcap != 4 && pcap != 8 && pcap != 12 && pcap != 16 && pcap != 20) {
+                    send_err_json(srv, idx, "BAD_MSG", "invalid playerCapacity", &insp);
+                    return;
+                }
+            }
             parse_experimental_obj(exp_v, exp_vl, &opts.exp_flags, &opts.capacity,
                                    &opts.enemy_hp_mul_x100, &opts.enemy_atk_mul_x100);
+            if ((opts.exp_flags & SH_EXP_PRIVATE_ONLY_MASK) != 0u) {
+                send_err_json(srv, idx, "BAD_MSG", "private-only experimental option not allowed at create", &insp);
+                return;
+            }
+        }
+        if (opts.mode == SH_ROOM_COOP && opts.capacity > SH_LOBBY_DEFAULT_CAPACITY) {
+            const ShSession *cs = sh_lobby_get_session(srv->lobby, c->session_idx);
+            if (!sh_exp_valid_capacity(opts.mode, opts.capacity) || !cs || !cs->supports_capacity) {
+                send_err_json(srv, idx, "BAD_MSG", "playerCapacityVersion required", &insp);
+                return;
+            }
         }
 
         ShLobbyErr err = SH_LOBBY_OK;
@@ -2981,6 +3452,15 @@ static void handle_ws_text(
             return;
         }
         uint32_t key = sh_room_code_pack(code);
+        {
+            int32_t tr_idx = sh_lobby_find_room_by_key(srv->lobby, key);
+            const ShRoom *tr = (tr_idx >= 0) ? sh_lobby_get_room(srv->lobby, tr_idx) : NULL;
+            const ShSession *js = sh_lobby_get_session(srv->lobby, c->session_idx);
+            if (tr && tr->capacity > SH_LOBBY_DEFAULT_CAPACITY && (!js || !js->supports_capacity)) {
+                send_err_json(srv, idx, "BAD_MSG", "playerCapacityVersion required", &insp);
+                return;
+            }
+        }
         ShLobbyErr err = sh_lobby_join_room(srv->lobby, c->session_idx, key, now_ms);
         if (err != SH_LOBBY_OK) {
             send_err_json(srv, idx, lobby_err_code(err), "room join failed", &insp);
@@ -3004,19 +3484,12 @@ static void handle_ws_text(
             send_err_json(srv, idx, lobby_err_code(err), "room leave failed", &insp);
             return;
         }
-        char resp[128];
-        int n = (insp.has_rid && insp.rid_raw_len < 64u)
-                    ? snprintf(resp, sizeof(resp), "{\"t\":\"room.left\",\"rid\":%.*s}",
-                               (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr)
-                    : snprintf(resp, sizeof(resp), "{\"t\":\"room.left\"}");
-        if (n > 0 && (size_t)n < sizeof(resp)) {
-            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)resp, (size_t)n, false);
-        }
         if (disposed && prev_room >= 0) {
             room_match_dispose(srv, prev_room);
         } else if (!disposed && prev_room >= 0) {
             broadcast_room_state(srv, prev_room, now_ms);
         }
+        send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -3216,6 +3689,16 @@ static void handle_ws_text(
             send_err_json(srv, idx, "BAD_MSG", "invalid seat index", &insp);
             return;
         }
+        const uint8_t *bv = NULL;
+        size_t bl = 0u;
+        if (js_find_field(payload, payload_len, "bandId", &bv, &bl)) {
+            bool is_null = (bl == 4u && memcmp(bv, "null", 4u) == 0);
+            bool is_str  = (bl >= 2u && bv[0] == '"');
+            if (!is_null && !is_str) {
+                send_err_json(srv, idx, "BAD_MSG", "bandId must be string or null", &insp);
+                return;
+            }
+        }
         char band_s[SH_BAND_ID_MAX] = "";
         bool has_band = js_get_string(payload, payload_len, "bandId", band_s, sizeof(band_s)) ||
                         js_get_string(payload, payload_len, "band", band_s, sizeof(band_s));
@@ -3290,11 +3773,33 @@ static void handle_ws_text(
             return;
         }
         char target_pid[SH_PLAYER_ID_MAX] = "";
-        (void)js_get_string(payload, payload_len, "playerId", target_pid, sizeof(target_pid));
+        if (!js_get_string(payload, payload_len, "playerId", target_pid, sizeof(target_pid)) ||
+            target_pid[0] == '\0') {
+            send_err_json(srv, idx, "BAD_MSG", "missing playerId", &insp);
+            return;
+        }
+        const ShSession *hs = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (hs && hs->room_idx >= 0) {
+            const ShRoom *kr = sh_lobby_get_room(srv->lobby, hs->room_idx);
+            if (kr && kr->host_session_idx == c->session_idx && !kr->in_match && !kr->queued &&
+                (uint8_t)seat < kr->capacity) {
+                const ShSeat *kst = &kr->seats[seat];
+                if (kst->occupied && !kst->is_bot) {
+                    if (kst->session_idx == c->session_idx) {
+                        send_err_json(srv, idx, "BAD_TARGET", "cannot kick yourself", &insp);
+                        return;
+                    }
+                    if (strcmp(kst->player_id, target_pid) != 0) {
+                        send_err_json(srv, idx, "BAD_TARGET", "seat changed hands", &insp);
+                        return;
+                    }
+                }
+            }
+        }
         int32_t kicked_sidx = -1;
         ShLobbyErr err = sh_lobby_kick_seat(
             srv->lobby, c->session_idx, (int8_t)seat,
-            target_pid[0] ? target_pid : NULL, now_ms, &kicked_sidx);
+            target_pid, now_ms, &kicked_sidx);
         if (err != SH_LOBBY_OK) {
             send_err_json(srv, idx, lobby_err_code(err), "kick failed", &insp);
             return;
@@ -3305,6 +3810,8 @@ static void handle_ws_text(
                 static const char closed_msg[] = "{\"t\":\"room.closed\",\"reason\":\"kicked\"}";
                 (void)conn_send_ws_frame(srv, kcidx, SH_WS_OP_TEXT,
                                          (const uint8_t *)closed_msg, sizeof(closed_msg) - 1u, false);
+            } else if (srv->session_kicked) {
+                srv->session_kicked[kicked_sidx] = 1u;
             }
         }
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
@@ -3553,7 +4060,17 @@ static void handle_ws_text(
                 send_err_json(srv, idx, "BAD_MSG", "invalid room code", &insp);
                 return;
             }
-            err = sh_lobby_spectate(srv->lobby, c->session_idx, sh_room_code_pack(code));
+            uint32_t skey = sh_room_code_pack(code);
+            {
+                int32_t tr_idx = sh_lobby_find_room_by_key(srv->lobby, skey);
+                const ShRoom *tr = (tr_idx >= 0) ? sh_lobby_get_room(srv->lobby, tr_idx) : NULL;
+                const ShSession *js = sh_lobby_get_session(srv->lobby, c->session_idx);
+                if (tr && tr->capacity > SH_LOBBY_DEFAULT_CAPACITY && (!js || !js->supports_capacity)) {
+                    send_err_json(srv, idx, "BAD_MSG", "playerCapacityVersion required", &insp);
+                    return;
+                }
+            }
+            err = sh_lobby_spectate(srv->lobby, c->session_idx, skey);
         } else {
             err = sh_lobby_become_spectator(srv->lobby, c->session_idx);
         }
@@ -3852,6 +4369,8 @@ static void handle_ws_text(
         char ver_s[SH_VERSION_STR_MAX];
         if (js_get_string(payload, payload_len, "version", ver_s, sizeof(ver_s)) && ver_s[0]) {
             req.version_hash = srv_fnv1a_32(ver_s, strlen(ver_s));
+        } else {
+            req.version_hash = srv_fnv1a_32(SH_LOBBY_DEFAULT_VERSION, strlen(SH_LOBBY_DEFAULT_VERSION));
         }
 
         /* Parse difficulties array or single difficulty */
@@ -3931,7 +4450,7 @@ static void handle_ws_text(
                 if (pos < alen && arr[pos] == ',') pos = js_skip_ws(arr, alen, pos + 1u);
             }
         }
-        if (req.rules_mask == 0u) req.rules_mask = SH_RULE_STANDARD;
+        if (req.rules_mask == 0u) req.rules_mask = SH_RULE_WILDCARD_MASK;
 
         const uint8_t *exp_v = NULL;
         size_t exp_vl = 0u;
@@ -3942,10 +4461,31 @@ static void handle_ws_text(
         }
 
         if (s->room_idx >= 0) {
+            if (s->is_spectator) {
+                send_err_json(srv, idx, "SPECTATOR", "spectator cannot queue", &insp);
+                return;
+            }
             const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
             if (!r || r->host_session_idx != c->session_idx) {
                 send_err_json(srv, idx, "NOT_HOST", "only host can queue room", &insp);
                 return;
+            }
+            if (r->mode != SH_ROOM_COOP || r->in_match) {
+                send_err_json(srv, idx, "WRONG_PHASE", "party matchmaking requires waiting coop room", &insp);
+                return;
+            }
+            if (r->bot_count > 0u) {
+                send_err_json(srv, idx, "BAD_MSG", "public matchmaking has no AI players", &insp);
+                return;
+            }
+            for (uint8_t i = 0; i < r->capacity; i++) {
+                if (r->seats[i].occupied && !r->seats[i].is_bot &&
+                    r->seats[i].session_idx >= 0 && r->seats[i].session_idx != c->session_idx) {
+                    if (!r->seats[i].connected || !r->seats[i].ready) {
+                        send_err_json(srv, idx, "NOT_READY", "all players must be ready", &insp);
+                        return;
+                    }
+                }
             }
             req.is_room_party = 1u;
             req.room_code_key = r->code_key;
@@ -3981,23 +4521,46 @@ static void handle_ws_text(
 
         const ShMmParty *p = sh_mm_get_party(srv->mm, pidx);
         if (p) {
-            uint32_t pop = sh_mm_waiting_population(
-                srv->mm, p->matchmaking_ver, p->version_hash, p->diffs[0], p->caps[0]);
+            uint32_t max_pop = 0u;
+            uint32_t pops[SH_DIFF_COUNT];
+            for (uint8_t di = 0; di < p->diff_count && di < SH_DIFF_COUNT; di++) {
+                pops[di] = sh_mm_waiting_population(
+                    srv->mm, p->matchmaking_ver, p->version_hash, p->diffs[di], p->caps[0]);
+                if (pops[di] > max_pop) max_pop = pops[di];
+            }
             const char *diff_s = diff_to_str(p->diffs[0]);
             uint32_t req_seats = (p->caps[0] > 0u) ? p->caps[0] : 4u;
+            char multi_frag[256];
+            multi_frag[0] = '\0';
+            if (p->diff_count > 1u) {
+                size_t mp = 0u;
+                mp += (size_t)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, ",\"difficulties\":[");
+                for (uint8_t di = 0; di < p->diff_count && di < SH_DIFF_COUNT; di++) {
+                    mp += (size_t)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "%s\"%s\"",
+                                           di ? "," : "", diff_to_str(p->diffs[di]));
+                }
+                mp += (size_t)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "],\"waitingCounts\":[");
+                for (uint8_t di = 0; di < p->diff_count && di < SH_DIFF_COUNT; di++) {
+                    mp += (size_t)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "%s%u",
+                                           di ? "," : "", pops[di]);
+                }
+                (void)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "]");
+            }
             for (uint8_t mi = 0; mi < p->size; mi++) {
                 int32_t msidx = sh_lobby_find_session_by_id(srv->lobby, p->member_session_ids[mi]);
                 if (msidx < 0 || (uint32_t)msidx >= srv->session_map_cap) continue;
                 int32_t mcidx = srv->session_to_conn[msidx];
                 if (mcidx < 0 || !srv->conns[mcidx].active) continue;
-                char qst[384];
+                char qst[768];
                 int qn = snprintf(
                     qst, sizeof(qst),
-                    "{\"t\":\"queue.state\",\"state\":\"queued\",\"ticketId\":%u,"
+                    "{\"t\":\"queue.state\",\"state\":\"queued\",\"ticketId\":\"t%u\","
                     "\"partyId\":%u,\"difficulty\":\"%s\",\"required\":%u,"
-                    "\"population\":%u,\"partySize\":%u,\"expiresAt\":%lld}",
+                    "\"waitingCount\":%u,\"population\":%u,\"partySize\":%u,"
+                    "\"deadline\":%lld,\"expiresAt\":%lld%s}",
                     p->member_ticket_ids[mi], p->party_id, diff_s, req_seats,
-                    pop, (unsigned)p->size, (long long)p->expires_at_ms);
+                    max_pop, max_pop, (unsigned)p->size,
+                    (long long)p->expires_at_ms, (long long)p->expires_at_ms, multi_frag);
                 if (qn > 0 && (size_t)qn < sizeof(qst)) {
                     (void)conn_send_ws_frame(srv, mcidx, SH_WS_OP_TEXT, (const uint8_t *)qst, (size_t)qn, false);
                 }
@@ -4005,7 +4568,7 @@ static void handle_ws_text(
                 int n = snprintf(
                     resp, sizeof(resp),
                     "{\"t\":\"queue.joined\",\"partyId\":%u,\"ticketId\":%u,\"waiting\":%u,\"expiresAt\":%lld}",
-                    p->party_id, p->member_ticket_ids[mi], pop, (long long)p->expires_at_ms);
+                    p->party_id, p->member_ticket_ids[mi], max_pop, (long long)p->expires_at_ms);
                 if (n > 0 && (size_t)n < sizeof(resp)) {
                     (void)conn_send_ws_frame(srv, mcidx, SH_WS_OP_TEXT, (const uint8_t *)resp, (size_t)n, false);
                 }
@@ -4023,20 +4586,20 @@ static void handle_ws_text(
 
     /* ---- queue.cancel ---- */
     if (type_eq(&insp, "queue.cancel")) {
-        int64_t tid = 0;
-        if (!js_get_i64(payload, payload_len, "ticketId", &tid) || tid <= 0) {
+        uint32_t tid = 0u;
+        if (!js_get_id_u32(payload, payload_len, "ticketId", &tid)) {
             int32_t pidx = sh_mm_find_party_by_session(srv->mm, c->session_id);
             const ShMmParty *p = (pidx >= 0) ? sh_mm_get_party(srv->mm, pidx) : NULL;
             if (p) {
                 for (uint8_t mi = 0; mi < p->size; mi++) {
                     if (p->member_session_ids[mi] == c->session_id) {
-                        tid = (int64_t)p->member_ticket_ids[mi];
+                        tid = p->member_ticket_ids[mi];
                         break;
                     }
                 }
             }
         }
-        ShLobbyErr err = sh_mm_cancel(srv->mm, c->session_id, (uint32_t)tid, now_ms);
+        ShLobbyErr err = sh_mm_cancel(srv->mm, c->session_id, tid, now_ms);
         if (err != SH_LOBBY_OK) {
             send_err_json(srv, idx, lobby_err_code(err), "queue cancel failed", &insp);
             return;
@@ -4051,20 +4614,20 @@ static void handle_ws_text(
 
     /* ---- queue.accept ---- */
     if (type_eq(&insp, "queue.accept")) {
-        int64_t offer_id = 0;
-        int64_t ticket_id = 0;
-        if (!js_get_i64(payload, payload_len, "offerId", &offer_id) || offer_id <= 0) {
+        uint32_t offer_id = 0u;
+        uint32_t ticket_id = 0u;
+        if (!js_get_id_u32(payload, payload_len, "offerId", &offer_id)) {
             send_err_json(srv, idx, "BAD_MSG", "missing offerId", &insp);
             return;
         }
         int32_t pidx = sh_mm_find_party_by_session(srv->mm, c->session_id);
         const ShMmParty *p = (pidx >= 0) ? sh_mm_get_party(srv->mm, pidx) : NULL;
         int32_t offer_idx = p ? p->offer_idx : -1;
-        if (!js_get_i64(payload, payload_len, "ticketId", &ticket_id) || ticket_id <= 0) {
+        if (!js_get_id_u32(payload, payload_len, "ticketId", &ticket_id)) {
             if (p) {
                 for (uint8_t mi = 0; mi < p->size; mi++) {
                     if (p->member_session_ids[mi] == c->session_id) {
-                        ticket_id = (int64_t)p->member_ticket_ids[mi];
+                        ticket_id = p->member_ticket_ids[mi];
                         break;
                     }
                 }
@@ -4073,10 +4636,14 @@ static void handle_ws_text(
 
         bool all_accepted = false;
         ShLobbyErr err = sh_mm_accept(
-            srv->mm, c->session_id, (uint32_t)ticket_id, (uint32_t)offer_id, now_ms, &all_accepted);
+            srv->mm, c->session_id, ticket_id, offer_id, now_ms, &all_accepted);
         if (err != SH_LOBBY_OK) {
             send_err_json(srv, idx, lobby_err_code(err), "queue accept failed", &insp);
             return;
+        }
+
+        if (offer_idx >= 0) {
+            notify_mm_offer_state(srv, offer_idx, false);
         }
 
         char resp[192];
@@ -4092,21 +4659,29 @@ static void handle_ws_text(
             const ShMmOffer *off = sh_mm_get_offer(srv->mm, offer_idx);
             if (off && off->active) {
                 int32_t member_sidxs[SH_LOBBY_MAX_SEATS];
+                uint32_t member_tids[SH_LOBBY_MAX_SEATS];
                 uint32_t total = 0u;
+                uint8_t off_diff = off->difficulty;
+                uint8_t off_req = off->required;
+                uint32_t off_id_u = off->offer_id;
                 for (uint8_t pi = 0; pi < off->party_count; pi++) {
                     const ShMmParty *op = sh_mm_get_party(srv->mm, off->party_idxs[pi]);
                     if (!op) continue;
                     for (uint8_t mi = 0; mi < op->size && total < SH_LOBBY_MAX_SEATS; mi++) {
                         int32_t msidx = sh_lobby_find_session_by_id(srv->lobby, op->member_session_ids[mi]);
-                        if (msidx >= 0) member_sidxs[total++] = msidx;
+                        if (msidx >= 0) {
+                            member_sidxs[total] = msidx;
+                            member_tids[total] = op->member_ticket_ids[mi];
+                            total++;
+                        }
                     }
                 }
                 ShLobbyRoomCreateOpts opts;
                 memset(&opts, 0, sizeof(opts));
                 opts.mode = SH_ROOM_COOP;
-                opts.difficulty = off->difficulty;
+                opts.difficulty = off_diff;
                 opts.source = SH_SRC_MATCHMAKING;
-                opts.capacity = off->required;
+                opts.capacity = off_req;
                 opts.exp_flags = off->exp_flags;
                 opts.enemy_hp_mul_x100 = off->enemy_hp_mul_x100;
                 opts.enemy_atk_mul_x100 = off->enemy_atk_mul_x100;
@@ -4118,9 +4693,28 @@ static void handle_ws_text(
                 (void)sh_mm_commit_offer(srv->mm, offer_idx);
                 if (room_idx >= 0) {
                     broadcast_room_state(srv, room_idx, now_ms);
+                    const ShRoom *mr = sh_lobby_get_room(srv->lobby, room_idx);
+                    if (mr) {
+                        for (uint32_t k = 0u; k < total; k++) {
+                            int32_t msidx = member_sidxs[k];
+                            if (msidx < 0 || (uint32_t)msidx >= srv->session_map_cap) continue;
+                            int32_t mcidx = srv->session_to_conn[msidx];
+                            if (mcidx < 0 || !srv->conns[mcidx].active) continue;
+                            char mmsg[320];
+                            int mn = snprintf(
+                                mmsg, sizeof(mmsg),
+                                "{\"t\":\"queue.state\",\"state\":\"matched\",\"ticketId\":\"t%u\","
+                                "\"offerId\":\"o%u\",\"difficulty\":\"%s\",\"required\":%u,\"code\":\"%s\",\"experimental\":{}}",
+                                member_tids[k], off_id_u, diff_to_str(off_diff), (unsigned)off_req, mr->code);
+                            if (mn > 0 && (size_t)mn < sizeof(mmsg)) {
+                                (void)conn_send_ws_frame(srv, mcidx, SH_WS_OP_TEXT, (const uint8_t *)mmsg, (size_t)mn, false);
+                            }
+                        }
+                    }
                 }
             }
         }
+        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
@@ -5884,7 +6478,7 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         char body[1536];
         int n = snprintf(
             body, sizeof(body),
-            "{\"ok\":true,\"version\":1,\"app\":\"0.4.0\",\"role\":\"%s\",\"nodeId\":\"%s\","
+            "{\"ok\":true,\"version\":1,\"app\":\"0.4.1\",\"role\":\"%s\",\"nodeId\":\"%s\","
             "\"uptimeSec\":%lld,\"uptimeMs\":%lld,\"build\":\"%s\","
             "\"engine\":\"stronghold-engine-c\","
             "\"sockets\":%u,\"sessions\":%u,\"online\":%u,\"queued\":%u,"
@@ -5973,7 +6567,7 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
 
     /* ---- 7. GET/HEAD /packs/index.json ---- */
     if (clean_len == 17u && memcmp(clean_path, "/packs/index.json", 17u) == 0) {
-        static const char body[] = "{\"version\":1,\"app\":\"0.4.0\",\"packs\":[]}";
+        static const char body[] = "{\"version\":1,\"app\":\"0.4.1\",\"packs\":[]}";
         send_http_response_ex(srv, idx, 200, "OK", "application/json",
                               "Cache-Control: no-store\r\n",
                               is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
@@ -5983,7 +6577,7 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
     /* ---- 8. GET/HEAD /plugins/index.json ---- */
     if (clean_len == 19u && memcmp(clean_path, "/plugins/index.json", 19u) == 0) {
         static const char body[] =
-            "{\"version\":2,\"app\":\"0.4.0\","
+            "{\"version\":2,\"app\":\"0.4.1\","
             "\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\","
             "\"plugins\":[]}";
         send_http_response_ex(srv, idx, 200, "OK", "application/json",
@@ -6711,6 +7305,7 @@ SH_API void sh_server_destroy(ShServer *srv) {
     free(srv->fd_to_conn);
     free(srv->session_to_conn);
     free(srv->session_tokens);
+    free(srv->session_kicked);
     free(srv->hb_heads);
     free(srv->bcast_buf);
     free(srv->bcast_comp_buf);

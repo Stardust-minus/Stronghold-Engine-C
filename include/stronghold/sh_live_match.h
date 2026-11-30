@@ -106,7 +106,8 @@ typedef enum ShMatchCmdType {
     SH_CMD_BAND_HOLD    = 38,
     SH_CMD_BAND_CANCEL  = 39,
     SH_CMD_BAND_SKIP    = 40,
-    SH_CMD_BAND_FOCUS   = 41
+    SH_CMD_BAND_FOCUS   = 41,
+    SH_CMD_BAND_LOCK    = 42
 } ShMatchCmdType;
 
 typedef enum ShLiveErr {
@@ -369,6 +370,8 @@ typedef struct ShLiveMatch {
     uint32_t               static_disabled_bond_mask;
     bool                   solo_timed;
     char                   seat_bond_plan[SH_MAX_PLAYER_CAPACITY][SH_LIVE_ID_MAX];
+    char                   seat_band_hold[SH_MAX_PLAYER_CAPACITY][SH_LIVE_ID_MAX];
+    char                   seat_band_focus[SH_MAX_PLAYER_CAPACITY][SH_LIVE_ID_MAX];
     bool                   seat_peek_open[SH_MAX_PLAYER_CAPACITY];
     uint32_t               seat_peek_pending_mask;
     bool                   seat_local_sim[SH_MAX_PLAYER_CAPACITY];

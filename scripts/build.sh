@@ -20,7 +20,9 @@ elif "$CC" -std=c2x -x c - -fsyntax-only <<<'int main(void){return 0;}' 2>/dev/n
   CSTD="-std=c2x"
 fi
 
-if command -v make >/dev/null 2>&1; then
+if [[ "${SH_NO_LTO:-0}" == "1" ]]; then
+  LTO_FLAG=""
+elif command -v make >/dev/null 2>&1; then
   LTO_FLAG="-flto=auto"
 else
   # Without GNU make in PATH, GCC's lto-wrapper runs LTRANS serially; -flto=1 avoids the benign warning.
@@ -48,12 +50,14 @@ if [[ "$ARCH" == "x86_64" ]]; then
   # Strictly non-FMA (-ffp-contract=off -fno-fast-math) IEEE-754 SIMD:
   # AVX-512 (8-wide double), AVX2 (4-wide), or SSE4.1
   case "$SH_ISA" in
-    avx512) DET_FLAGS+=(-mavx512f -mavx512dq -mavx512vl "$LTO_FLAG") ;;
-    avx2)   DET_FLAGS+=(-mavx2 "$LTO_FLAG") ;;
-    sse41)  DET_FLAGS+=(-msse4.1 "$LTO_FLAG") ;;
-    *)      DET_FLAGS+=("$LTO_FLAG") ;;
+    avx512) DET_FLAGS+=(-mavx512f -mavx512dq -mavx512vl) ;;
+    avx2)   DET_FLAGS+=(-mavx2) ;;
+    sse41)  DET_FLAGS+=(-msse4.1) ;;
+    *)      ;;
   esac
-  RL_SIMD_FLAGS+=(-mavx2 -mfma "$LTO_FLAG")
+  if [[ -n "$LTO_FLAG" ]]; then DET_FLAGS+=("$LTO_FLAG"); fi
+  RL_SIMD_FLAGS+=(-mavx2 -mfma)
+  if [[ -n "$LTO_FLAG" ]]; then RL_SIMD_FLAGS+=("$LTO_FLAG"); fi
 fi
 
 CORE_SRCS=(
@@ -132,7 +136,7 @@ done
 
 rm -f "$BUILD_DIR/libstronghold.a"
 "$AR" rcs "$BUILD_DIR/libstronghold.a" "${CORE_OBJS[@]}" "$RL_OBJ"
-"$CC" -O3 "$LTO_FLAG" -pthread -fno-semantic-interposition -Wl,-Bsymbolic -shared -o "$BUILD_DIR/libstronghold.so" "${CORE_OBJS[@]}" "$RL_OBJ" -lm -ldl
+"$CC" -O3 ${LTO_FLAG:+"$LTO_FLAG"} -pthread -fno-semantic-interposition -Wl,-Bsymbolic -shared -o "$BUILD_DIR/libstronghold.so" "${CORE_OBJS[@]}" "$RL_OBJ" -lm -ldl
 
 NODE_EXEC="$("$NODE" -p "process.execPath")"
 NODE_PREFIX="$(dirname "$(dirname "$NODE_EXEC")")"

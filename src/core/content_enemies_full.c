@@ -5380,18 +5380,7 @@ static void on_spawn_setup(ShEnemyFullCtx *ctx, ShBattle *b, int32_t eslot, ShEn
                 b->spawns[e->spawn_idx].profile.no_attack = true;
             }
             sh_unit_apply_status(b, e, SH_STATUS_RESIST, INFINITY, 0.8, eslot);
-            /* Spawn Tail if not already present */
-            bool has_tail = false;
-            for (int32_t i = 0; i < b->enemy_count; i++) {
-                ShEnemyExtState *ox = sh_enemies_full_get_ext(ctx, b, b->enemy_slots[i]);
-                if (ox && ox->kind == SH_EK_REGBOSS_TAIL && b->units[b->enemy_slots[i]].alive) {
-                    has_tail = true; break;
-                }
-            }
-            if (!has_tail) {
-                spawn_child_enemy(ctx, b, e, "enemy_2123_dyjsww", e->x + 1.0, e->y,
-                                  false, false, 1.0, 0.0, 0, eslot, 0, 0.0, 0.0);
-            }
+            /* v0.4.1: 矩兽 comes alone (official stages name no 后兽) */
             add_skill_slot(ext, 0, 2.0, 0.0, 0.0, 0, 0, 0.0); /* CombatAoe */
             ext->has_tick = true;
             break;

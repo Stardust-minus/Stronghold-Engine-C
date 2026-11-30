@@ -1,6 +1,6 @@
 # Stronghold-Engine-C
 
-Full-stack pure **C23** (auto-detects `-std=c23` / `-std=c2x` on GCC 13+/Clang 18+, fallback `-std=c17`) zero-dependency server, simulation, coop lobby, network packet stack, bot rehearsal, and RL compute engine for **Stronghold Protocol: Alliance (卫戍协议：盟约)**, targeting 100% bit-exact & wire-compatible parity with [`Stronghold-Protocol` (`c6f76bcd4`)](https://github.com/Stardust-minus/Stronghold-Protocol).
+Full-stack pure **C23** (auto-detects `-std=c23` / `-std=c2x` on GCC 13+/Clang 18+, fallback `-std=c17`) zero-dependency server, simulation, coop lobby, network packet stack, bot rehearsal, and RL compute engine for **Stronghold Protocol: Alliance (卫戍协议：盟约)**, targeting 100% bit-exact & wire-compatible parity with [`Stronghold-Protocol` (`v0.4.1` / `63679639c`)](https://github.com/Stardust-minus/Stronghold-Protocol).
 
 Designed to run in **four modes** from one unified pure-C23 codebase:
 - **Standalone & Multi-Role Pure-C23 Server (`build/stronghold_server`)** — Zero-Node, zero-OpenSSL Linux `epoll` HTTP/WS server with RFC 7692 `permessage-deflate` (runtime `dlopen("libz.so.1")`), `sendfile` static serving, Coop Lobby / Exact Matchmaker / `stateDelta`, full 9-phase `ShLiveMatch` + real-browser `m.public`/`m.private`/`m.field`/`b.snap`/`b.ev`/`b.damage`/`m.result`/`m.receipt`, pure-C23 SHA-256/HMAC-SHA256 cluster auth (`standalone` / `ingress` / `coordinator` / `game-node`), 5 s `onlineLimit` hot-reload, `id1.*` identity cookies, `rc1.*` match receipts, and zero-dep Redis RESP2 + atomic disk CRC-32 checkpointing. Verified end-to-end with **real Google Chrome** (**0 JS exceptions**).
@@ -12,7 +12,7 @@ Designed to run in **four modes** from one unified pure-C23 codebase:
 
 ## Verified Parity & Benchmarks
 
-### 1. Bit-Exact Determinism & Wire Parity vs `Stronghold-Protocol` (`c6f76bcd4`)
+### 1. Bit-Exact Determinism & Wire Parity vs `Stronghold-Protocol` (`v0.4.1` / `63679639c`)
 All simulation, match pool, bot, and wire translation units compile with `-ffp-contract=off -fno-fast-math` (strict IEEE-754 rounding, zero FMA contraction):
 - **`detmath`** (`hypot`, `roundHalfEven`, `powi`, `sin`, `cos`, `atan2`): **22,314 / 22,314** bit-for-bit identical.
 - **`rng`** (Mulberry32 + `deriveSeed`): **10,005 / 10,005** bit-for-bit identical.

@@ -521,7 +521,7 @@ static void test_ws_lobby_and_matchmaker_e2e(void) {
 
     char msg[16384];
     /* 2. hello -> welcome on c1, c2, c3 */
-    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"hello\",\"playerId\":\"alice\",\"name\":\"Alice\",\"rid\":1}"),
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"hello\",\"playerId\":\"alice\",\"name\":\"Alice\",\"playerCapacityVersion\":\"capacity-3\",\"rid\":1}"),
                 "c1 send hello");
     ASSERT_TRUE(ws_recv_text_expect(&c1, "presence.state", msg, sizeof(msg)), "c1 recv welcome");
     ASSERT_STR_CONTAINS(msg, "\"t\":\"welcome\"", "c1 welcome type");
@@ -530,12 +530,12 @@ static void test_ws_lobby_and_matchmaker_e2e(void) {
     ASSERT_STR_CONTAINS(msg, "\"version\":1", "c1 welcome version");
     ASSERT_STR_CONTAINS(msg, "\"resumed\":false", "c1 welcome resumed");
 
-    ASSERT_TRUE(ws_send_text(&c2, "{\"t\":\"hello\",\"playerId\":\"bob\",\"name\":\"Bob\"}"), "c2 send hello");
+    ASSERT_TRUE(ws_send_text(&c2, "{\"t\":\"hello\",\"playerId\":\"bob\",\"name\":\"Bob\",\"playerCapacityVersion\":\"capacity-3\"}"), "c2 send hello");
     ASSERT_TRUE(ws_recv_text_expect(&c2, "presence.state", msg, sizeof(msg)), "c2 recv welcome");
     ASSERT_STR_CONTAINS(msg, "\"t\":\"welcome\"", "c2 welcome type");
     ASSERT_STR_CONTAINS(msg, "\"playerId\":\"bob\"", "c2 welcome playerId");
 
-    ASSERT_TRUE(ws_send_text(&c3, "{\"t\":\"hello\",\"playerId\":\"carol\",\"name\":\"Carol\"}"), "c3 send hello");
+    ASSERT_TRUE(ws_send_text(&c3, "{\"t\":\"hello\",\"playerId\":\"carol\",\"name\":\"Carol\",\"playerCapacityVersion\":\"capacity-3\"}"), "c3 send hello");
     ASSERT_TRUE(ws_recv_text_expect(&c3, "presence.state", msg, sizeof(msg)), "c3 recv welcome");
     ASSERT_STR_CONTAINS(msg, "\"t\":\"welcome\"", "c3 welcome type");
     ASSERT_STR_CONTAINS(msg, "\"playerId\":\"carol\"", "c3 welcome playerId");
@@ -670,9 +670,10 @@ static void test_ws_lobby_and_matchmaker_e2e(void) {
     ASSERT_TRUE(ws_recv_text_expect(&c3, "presence.state", msg, sizeof(msg)), "c3 recv unlisted");
 
     /* 14. c2 room.leave */
-    ASSERT_TRUE(ws_send_text(&c2, "{\"t\":\"room.leave\"}"), "c2 room.leave");
-    ASSERT_TRUE(ws_recv_text_expect(&c2, "presence.state", msg, sizeof(msg)), "c2 recv room.left");
-    ASSERT_STR_CONTAINS(msg, "\"t\":\"room.left\"", "c2 got room.left");
+    ASSERT_TRUE(ws_send_text(&c2, "{\"t\":\"room.leave\",\"rid\":14}"), "c2 room.leave");
+    ASSERT_TRUE(ws_recv_text_expect(&c2, "presence.state", msg, sizeof(msg)), "c2 recv room.leave ok");
+    ASSERT_STR_CONTAINS(msg, "\"t\":\"ok\"", "c2 got ok on room.leave");
+    ASSERT_STR_CONTAINS(msg, "\"rid\":14", "c2 got rid 14 on room.leave");
     ASSERT_TRUE(ws_recv_text_expect(&c1, "presence.state", msg, sizeof(msg)), "c1 recv leave broadcast");
     ASSERT_TRUE(ws_recv_text_expect(&c3, "presence.state", msg, sizeof(msg)), "c3 recv leave broadcast");
 
@@ -1193,7 +1194,7 @@ static void test_browser_http_routes_and_roles(void) {
     ASSERT_STR_CONTAINS(hget, "HTTP/1.1 200 OK", "GET /healthz 200");
     ASSERT_STR_CONTAINS(hget, "Cache-Control: no-store", "GET /healthz no-store");
     ASSERT_STR_CONTAINS(hget, "\"version\":1", "GET /healthz version:1");
-    ASSERT_STR_CONTAINS(hget, "\"app\":\"0.4.0\"", "GET /healthz app:0.4.0");
+    ASSERT_STR_CONTAINS(hget, "\"app\":\"0.4.1\"", "GET /healthz app:0.4.1");
     ASSERT_STR_CONTAINS(hget, "\"uptimeSec\":", "GET /healthz uptimeSec");
     ASSERT_STR_CONTAINS(hget, "\"build\":\"stronghold-c1\"", "GET /healthz build");
 
@@ -1206,7 +1207,7 @@ static void test_browser_http_routes_and_roles(void) {
     /* /packs/index.json & /plugins/index.json */
     ASSERT_TRUE(http_get(port, "/packs/index.json", resp, sizeof(resp)), "GET /packs/index.json");
     ASSERT_STR_CONTAINS(resp, "HTTP/1.1 200 OK", "/packs/index.json 200");
-    ASSERT_STR_CONTAINS(resp, "{\"version\":1,\"app\":\"0.4.0\",\"packs\":[]}", "/packs/index.json body");
+    ASSERT_STR_CONTAINS(resp, "{\"version\":1,\"app\":\"0.4.1\",\"packs\":[]}", "/packs/index.json body");
 
     ASSERT_TRUE(http_get(port, "/plugins/index.json", resp, sizeof(resp)), "GET /plugins/index.json");
     ASSERT_STR_CONTAINS(resp, "HTTP/1.1 200 OK", "/plugins/index.json 200");
@@ -1433,14 +1434,20 @@ static void test_browser_ws_boot_protocol(void) {
     ASSERT_STR_CONTAINS(msg, "\"t\":\"presence.state\"", "immediate presence.state after welcome");
 
     /* Auto-sent browser boot messages */
-    static const char *const boot_types[] = {
-        "room.loadout", "room.ownership", "room.diy", "room.skins",
-        "room.card", "room.trophies", "room.contentReady", "room.consent"
+    static const char *const boot_payloads[] = {
+        "{\"t\":\"room.loadout\",\"entries\":{},\"rid\":%d}",
+        "{\"t\":\"room.ownership\",\"notOwned\":[],\"rid\":%d}",
+        "{\"t\":\"room.diy\",\"picks\":{},\"rid\":%d}",
+        "{\"t\":\"room.skins\",\"choices\":{},\"rid\":%d}",
+        "{\"t\":\"room.card\",\"rid\":%d}",
+        "{\"t\":\"room.trophies\",\"rid\":%d}",
+        "{\"t\":\"room.contentReady\",\"rid\":%d}",
+        "{\"t\":\"room.consent\",\"rid\":%d}"
     };
-    for (size_t i = 0; i < sizeof(boot_types) / sizeof(boot_types[0]); i++) {
+    for (size_t i = 0; i < sizeof(boot_payloads) / sizeof(boot_payloads[0]); i++) {
         char req[128];
         int rid = 20 + (int)i;
-        snprintf(req, sizeof(req), "{\"t\":\"%s\",\"rid\":%d}", boot_types[i], rid);
+        snprintf(req, sizeof(req), boot_payloads[i], rid);
         ASSERT_TRUE(ws_send_text(&c, req), "send browser boot msg");
         ASSERT_TRUE(ws_recv_text_expect(&c, "presence.state", msg, sizeof(msg)), "recv boot ok");
         char exp_rid[32];
@@ -2790,6 +2797,124 @@ static void test_s1_protocol_and_http_parity(void) {
     rmdir(root_dir);
 }
 
+static void test_v041_and_upstream_compat_checks(void) {
+    printf("  [17] v0.4.1 & upstream compat (maxSpectators, room.card, validation, capacity-3, kick, queue string IDs)...\n");
+
+    ShServerConfig cfg;
+    sh_server_config_default(&cfg);
+    cfg.port = 0;
+    cfg.bind_loopback = true;
+    cfg.disable_rate_limit = true;
+    cfg.max_conns = 128;
+    cfg.worker_threads = 2;
+    cfg.has_lobby_caps = true;
+    cfg.lobby_caps.max_spectators = 2u;
+
+    ShServer *srv = sh_server_create(&cfg);
+    ASSERT_TRUE(srv != NULL && sh_server_listen(srv) == 0, "v041 server listening");
+    uint16_t port = sh_server_port(srv);
+
+    pthread_t th;
+    ASSERT_EQ_INT(pthread_create(&th, NULL, server_thread_fn, srv), 0, "v041 server thread started");
+    usleep(20000);
+
+    TestWsClient host, leg, p2, s1, s2, s3;
+    char hdr[512], msg[16384];
+    ASSERT_TRUE(ws_connect(&host, port, "/ws", NULL, "sp.plain", hdr, sizeof(hdr)), "host connected");
+    ASSERT_TRUE(ws_connect(&leg, port, "/ws", NULL, "sp.plain", hdr, sizeof(hdr)), "legacy connected");
+    ASSERT_TRUE(ws_connect(&p2, port, "/ws", NULL, "sp.plain", hdr, sizeof(hdr)), "p2 connected");
+
+    /* 1. welcome carries maxSpectators:2 when configured */
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"hello\",\"playerId\":\"vh\",\"name\":\"VHost\",\"playerCapacityVersion\":\"capacity-3\",\"rid\":1}"), "host hello");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"welcome\"", "\"maxSpectators\":2", msg, sizeof(msg), 6), "welcome carries maxSpectators:2");
+
+    ASSERT_TRUE(ws_send_text(&leg, "{\"t\":\"hello\",\"playerId\":\"vl\",\"name\":\"VLegacy\",\"rid\":1}"), "legacy hello");
+    ASSERT_TRUE(ws_recv_matching(&leg, "\"t\":\"welcome\"", NULL, msg, sizeof(msg), 6), "legacy welcome");
+
+    ASSERT_TRUE(ws_send_text(&p2, "{\"t\":\"hello\",\"playerId\":\"vp2\",\"name\":\"VP2\",\"playerCapacityVersion\":\"capacity-3\",\"rid\":1}"), "p2 hello");
+    ASSERT_TRUE(ws_recv_matching(&p2, "\"t\":\"welcome\"", NULL, msg, sizeof(msg), 6), "p2 welcome");
+
+    /* 2. Strict validation on room.loadout / ownership / diy / skins / card */
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.loadout\",\"entries\":123,\"rid\":2}"), "bad loadout");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 6), "bad loadout -> BAD_MSG");
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.ownership\",\"notOwned\":{},\"rid\":3}"), "bad ownership");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 6), "bad ownership -> BAD_MSG");
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.diy\",\"picks\":[],\"rid\":4}"), "bad diy");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 6), "bad diy -> BAD_MSG");
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.skins\",\"choices\":[],\"rid\":5}"), "bad skins");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 6), "bad skins -> BAD_MSG");
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.card\",\"charId\":\"not_a_char\",\"rid\":6}"), "bad card");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 6), "bad card -> BAD_MSG");
+
+    /* 3. Valid room.card persists into room.state seats[0].card */
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.card\",\"charId\":\"char_002_amiya\",\"trophies\":9,\"rid\":7}"), "good card");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"ok\"", "\"rid\":7", msg, sizeof(msg), 6), "good card ok");
+
+    /* 4. Legacy client rejected from creating 8p room; capable client succeeds & emits card + maxSpectators:2 */
+    ASSERT_TRUE(ws_send_text(&leg, "{\"t\":\"room.create\",\"mode\":\"coop\",\"difficulty\":\"NORMAL\",\"experimental\":{\"playerCapacity\":8},\"rid\":8}"), "legacy 8p create");
+    ASSERT_TRUE(ws_recv_matching(&leg, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 6), "legacy 8p create -> BAD_MSG");
+
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.create\",\"mode\":\"coop\",\"difficulty\":\"NORMAL\",\"experimental\":{\"playerCapacity\":8},\"rid\":9}"), "host 8p create");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"room.state\"", "\"maxSpectators\":2", msg, sizeof(msg), 8), "8p room.state carries maxSpectators:2");
+    ASSERT_STR_CONTAINS(msg, "\"card\":{\"charId\":\"char_002_amiya\",\"trophies\":9}", "room.state echoes seats[0].card");
+
+    char code[8] = "";
+    ASSERT_TRUE(extract_json_str_field(msg, "code", code, sizeof(code)) && strlen(code) == 4u, "extracted 8p code");
+
+    /* 5. Legacy client rejected from joining AND spectating 8p room */
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"room.join\",\"code\":\"%s\",\"rid\":10}", code);
+    ASSERT_TRUE(ws_send_text(&leg, cmd), "legacy join 8p");
+    ASSERT_TRUE(ws_recv_matching(&leg, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 6), "legacy join 8p -> BAD_MSG");
+
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"room.spectate\",\"code\":\"%s\",\"rid\":11}", code);
+    ASSERT_TRUE(ws_send_text(&leg, cmd), "legacy spectate 8p");
+    ASSERT_TRUE(ws_recv_matching(&leg, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 6), "legacy spectate 8p -> BAD_MSG");
+
+    /* 6. Capable p2 joins; room.kick rejects self-kick and stale playerId, succeeds on matching playerId */
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"room.join\",\"code\":\"%s\",\"rid\":12}", code);
+    ASSERT_TRUE(ws_send_text(&p2, cmd), "p2 join 8p");
+    ASSERT_TRUE(ws_recv_matching(&p2, "\"t\":\"ok\"", "\"rid\":12", msg, sizeof(msg), 8), "p2 join ok");
+
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.kick\",\"seat\":0,\"playerId\":\"vh\",\"rid\":13}"), "self kick");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"error\"", "\"code\":\"BAD_TARGET\"", msg, sizeof(msg), 8), "self kick -> BAD_TARGET");
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.kick\",\"seat\":1,\"playerId\":\"wrong_id\",\"rid\":14}"), "stale kick");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"error\"", "\"code\":\"BAD_TARGET\"", msg, sizeof(msg), 8), "stale kick -> BAD_TARGET");
+
+    /* 7. room.setBotBand rejects numeric bandId */
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.addBot\",\"rid\":15}"), "addBot");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"ok\"", "\"rid\":15", msg, sizeof(msg), 8), "addBot ok");
+    ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.setBotBand\",\"seat\":2,\"bandId\":42,\"rid\":16}"), "bad bot band");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 8), "bad bot band -> BAD_MSG");
+
+    /* 8. maxSpectators=2 admits 2 spectators and rejects 3rd with ROOM_FULL */
+    ASSERT_TRUE(ws_connect(&s1, port, "/ws", NULL, "sp.plain", hdr, sizeof(hdr)), "s1 connected");
+    ASSERT_TRUE(ws_connect(&s2, port, "/ws", NULL, "sp.plain", hdr, sizeof(hdr)), "s2 connected");
+    ASSERT_TRUE(ws_connect(&s3, port, "/ws", NULL, "sp.plain", hdr, sizeof(hdr)), "s3 connected");
+    ASSERT_TRUE(ws_send_text(&s1, "{\"t\":\"hello\",\"playerId\":\"vs1\",\"name\":\"S1\",\"playerCapacityVersion\":\"capacity-3\"}"), "s1 hello");
+    ASSERT_TRUE(ws_recv_matching(&s1, "\"t\":\"welcome\"", NULL, msg, sizeof(msg), 6), "s1 welcome");
+    ASSERT_TRUE(ws_send_text(&s2, "{\"t\":\"hello\",\"playerId\":\"vs2\",\"name\":\"S2\",\"playerCapacityVersion\":\"capacity-3\"}"), "s2 hello");
+    ASSERT_TRUE(ws_recv_matching(&s2, "\"t\":\"welcome\"", NULL, msg, sizeof(msg), 6), "s2 welcome");
+    ASSERT_TRUE(ws_send_text(&s3, "{\"t\":\"hello\",\"playerId\":\"vs3\",\"name\":\"S3\",\"playerCapacityVersion\":\"capacity-3\"}"), "s3 hello");
+    ASSERT_TRUE(ws_recv_matching(&s3, "\"t\":\"welcome\"", NULL, msg, sizeof(msg), 6), "s3 welcome");
+
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"room.spectate\",\"code\":\"%s\",\"rid\":20}", code);
+    ASSERT_TRUE(ws_send_text(&s1, cmd), "s1 spectate");
+    ASSERT_TRUE(ws_recv_matching(&s1, "\"t\":\"ok\"", "\"rid\":20", msg, sizeof(msg), 8), "s1 spectate ok");
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"room.spectate\",\"code\":\"%s\",\"rid\":21}", code);
+    ASSERT_TRUE(ws_send_text(&s2, cmd), "s2 spectate");
+    ASSERT_TRUE(ws_recv_matching(&s2, "\"t\":\"ok\"", "\"rid\":21", msg, sizeof(msg), 8), "s2 spectate ok");
+    snprintf(cmd, sizeof(cmd), "{\"t\":\"room.spectate\",\"code\":\"%s\",\"rid\":22}", code);
+    ASSERT_TRUE(ws_send_text(&s3, cmd), "s3 spectate");
+    ASSERT_TRUE(ws_recv_matching(&s3, "\"t\":\"error\"", "\"code\":\"ROOM_FULL\"", msg, sizeof(msg), 8), "3rd spectator -> ROOM_FULL");
+
+    ws_close(&s1); ws_close(&s2); ws_close(&s3);
+    ws_close(&p2); ws_close(&leg); ws_close(&host);
+    sh_server_stop(srv);
+    pthread_join(th, NULL);
+    sh_server_destroy(srv);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -2811,6 +2936,7 @@ int main(void) {
     test_prod_identity_and_receipts();
     test_prod_disk_checkpoint_roundtrip();
     test_s1_protocol_and_http_parity();
+    test_v041_and_upstream_compat_checks();
 
     const char *sp_data_dir = getenv("SP_DATA_DIR");
     if (sp_data_dir && sp_data_dir[0] != '\0') {

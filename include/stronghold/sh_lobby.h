@@ -172,7 +172,27 @@ typedef struct ShLobbyCaps {
     uint32_t max_bots;
     uint32_t max_bots_per_addr;
     uint8_t  maintenance;
+    uint8_t  max_spectators; /* 0 = default (2); valid range 1..8 (SP_MAX_SPECTATORS) */
 } ShLobbyCaps;
+
+#define SH_LOBBY_DEFAULT_MAX_SPECTATORS 2u
+#define SH_LOBBY_SPECTATORS_CAP         8u
+
+typedef struct ShCard {
+    char     char_id[48];
+    char     avatar[48];
+    char     bg[64];
+    char     look[64];
+    char     avatar_look[64];
+    int16_t  bg_x;
+    int16_t  bg_y;
+    int16_t  bg_zoom;
+    int16_t  art_x;
+    int16_t  art_y;
+    int16_t  art_zoom;
+    uint32_t trophies;
+    uint8_t  has_card;
+} ShCard;
 
 typedef struct ShSession {
     uint32_t session_id;
@@ -187,12 +207,16 @@ typedef struct ShSession {
     uint64_t addr_hash;
     char     player_id[SH_PLAYER_ID_MAX];
     char     name[SH_PLAYER_NAME_MAX];
+    ShCard   card;
+    int64_t  card_bucket_ms;
+    uint32_t card_bucket_tokens_x100;
     int8_t   seat_idx;
     uint8_t  connected;
     uint8_t  owner;
     uint8_t  in_match;
     uint8_t  is_spectator;
     uint8_t  presence_bucket; /* 0 = offline, 1 = lobby, 2 = match */
+    uint8_t  supports_capacity;
     uint8_t  active;
 } ShSession;
 
@@ -202,6 +226,7 @@ typedef struct ShSeat {
     char     player_id[SH_PLAYER_ID_MAX];
     char     name[SH_PLAYER_NAME_MAX];
     char     band_id[SH_BAND_ID_MAX];
+    ShCard   card;
     uint8_t  occupied;
     uint8_t  is_bot;
     uint8_t  ready;
@@ -403,6 +428,9 @@ SH_API ShLobbyErr sh_lobby_remove_spectator(ShLobby *lobby, int32_t host_session
 SH_API ShLobbyErr sh_lobby_like(ShLobby *lobby, int32_t session_idx, const char *target_player_id,
                                 char *out_likes_json, size_t out_cap, int32_t *out_json_len);
 SH_API ShLobbyErr sh_lobby_set_content_ready(ShLobby *lobby, int32_t session_idx, const char *cs, bool ok);
+SH_API ShLobbyErr sh_lobby_set_supports_capacity(ShLobby *lobby, int32_t session_idx, bool supported);
+SH_API ShLobbyErr sh_lobby_set_card(ShLobby *lobby, int32_t session_idx, const ShCard *card,
+                                    int64_t now_ms, bool *out_broadcast);
 SH_API ShLobbyErr sh_lobby_propose_version(ShLobby *lobby, int32_t host_session_idx, const char *version,
                                            int64_t now_ms, bool *out_switched);
 SH_API ShLobbyErr sh_lobby_version_vote(ShLobby *lobby, int32_t session_idx, uint32_t vote_id, bool agree,
@@ -413,6 +441,7 @@ SH_API ShLobbyErr sh_lobby_cancel_version_vote(ShLobby *lobby, int32_t host_sess
 SH_API uint32_t sh_lobby_list_rooms(ShLobby *lobby, ShRoomListEntry *out_entries, uint32_t max_out);
 SH_API int32_t  sh_lobby_emit_room_list_json(ShLobby *lobby, char *buf, size_t cap);
 SH_API int32_t  sh_lobby_emit_presence_json(const ShLobby *lobby, uint64_t seq, int64_t now_ms, char *buf, size_t cap);
+SH_API uint32_t sh_lobby_max_spectators(const ShLobby *lobby);
 SH_API int32_t  sh_lobby_emit_room_state_json(const ShLobby *lobby, int32_t room_idx, int64_t now_ms, char *buf, size_t cap);
 
 /* Presence slicing & O(expired log N) grace timer sweeper */
