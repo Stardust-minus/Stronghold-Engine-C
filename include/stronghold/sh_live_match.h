@@ -374,6 +374,8 @@ typedef struct ShLiveMatch {
     bool                   seat_local_sim[SH_MAX_PLAYER_CAPACITY];
     int32_t                seat_unit_stats_seq[SH_MAX_PLAYER_CAPACITY];
     uint32_t               seat_unit_stats_pending_mask;
+    int32_t                pending_emote_seat;
+    char                   pending_emote_id[32];
 } ShLiveMatch;
 
 /* =========================================================================

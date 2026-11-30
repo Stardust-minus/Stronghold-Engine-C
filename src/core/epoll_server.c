@@ -1559,6 +1559,10 @@ static bool srv_init_game_data(ShServer *srv) {
         if (ds->config.refresh_price > 0)    srv->catalog.refresh_price = ds->config.refresh_price;
         if (ds->config.default_start_lp > 0) srv->catalog.default_hp = ds->config.default_start_lp;
         if (ds->config.deploy_cap > 0)       srv->catalog.default_deploy_cap = ds->config.deploy_cap;
+        /* Official Stronghold Protocol uses direct dynamic upgrade_price (no XP bar) */
+        srv->catalog.xp_cost = 0;
+        srv->catalog.xp_per_buy = 0;
+        memset(srv->catalog.xp_to_level, 0, sizeof(srv->catalog.xp_to_level));
 
         /* Populate bonds */
         int32_t nb = ds->bond_count;
@@ -1623,10 +1627,10 @@ static bool srv_init_game_data(ShServer *srv) {
                 int32_t price = ch->price > 0 ? ch->price : tier;
                 if (price > 255) price = 255;
                 mc->price = (uint8_t)price;
-                mc->sell_price = (price > 1) ? (uint8_t)(price - 1) : 1u;
-                mc->elite_sell = (uint8_t)((price * 2 > 255) ? 255 : (price * 2));
+                mc->sell_price = 1u;
+                mc->elite_sell = 1u;
                 mc->pool_copies = ue.pool_copies;
-                mc->merge_count = 3u;
+                mc->merge_count = (strcmp(ch->chess_id, "chess_char_2_11_a") == 0) ? 2u : 3u;
                 mc->position = ch->position_ground ? 0u : 1u;
                 mc->bond_count = ue.bond_count;
                 for (uint8_t b = 0; b < ue.bond_count; b++) {
@@ -3821,7 +3825,8 @@ static void handle_ws_text(
                 }
             }
         }
-        if (rm->lm && rm->lm->phase == SH_PHASE_ENDED) {
+        if (rm->lm && (rm->lm->phase == SH_PHASE_ENDED ||
+                       (rm->lm->phase == SH_PHASE_RESULT && rm->lm->result_emitted))) {
             room_match_finish(srv, room_idx, now_ms);
         }
         return;
@@ -6365,7 +6370,8 @@ static void srv_on_match_tick(ShServer *srv) {
         sh_live_match_tick(rm->lm, now_ms, match_emit_cb, &ectx);
         srv_persist_match_checkpoint(srv, rm);
 
-        if (rm->lm && rm->lm->phase == SH_PHASE_ENDED) {
+        if (rm->lm && (rm->lm->phase == SH_PHASE_ENDED ||
+                       (rm->lm->phase == SH_PHASE_RESULT && rm->lm->result_emitted))) {
             room_match_finish(srv, (int32_t)ridx, now_ms);
         }
     }

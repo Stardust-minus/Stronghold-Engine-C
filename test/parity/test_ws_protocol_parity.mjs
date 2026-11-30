@@ -154,7 +154,20 @@ try {
   check(cpr.nextEnemies.length > 0 && typeof cpr.nextEnemies[0].enemyKey === 'string',
     `PREP nextEnemies populated (${cpr.nextEnemies.length}, first=${cpr.nextEnemies[0]?.enemyKey})`);
 
-  console.log('\n=== PARITY 6: g.buy & COMBAT m.damage ===');
+  console.log('\n=== PARITY 6: g.buy, deploy, boardOps, prepMapChars, effects, m.unitStats, m.emote & COMBAT m.damage ===');
+  assertKeysAndTypes('effects[0]', jpr.effects?.[0], cpr.effects?.[0], ['id', 'name', 'desc', 'iconKind', 'iconId']);
+  check(cpr.effects?.[0]?.name === jpr.effects?.[0]?.name && (cpr.effects?.[0]?.desc || '').length > 4,
+    `Band effect name/desc parity: C="${cpr.effects?.[0]?.name}" vs JS="${jpr.effects?.[0]?.name}"`);
+  check(Array.isArray(jpr.prepMapChars) && Array.isArray(cpr.prepMapChars) && jpr.prepMapChars.length === cpr.prepMapChars.length,
+    `prepMapChars count parity JS=${jpr.prepMapChars?.length} vs C=${cpr.prepMapChars?.length}`);
+
+  j.clear(); c.clear();
+  j.send({ t: 'g.emote', id: 'autochess_battle_noproblem', rid: 61 });
+  c.send({ t: 'g.emote', id: 'autochess_battle_noproblem', rid: 61 });
+  const [jem, cem] = await Promise.all([j.waitFor(m => m.t === 'm.emote', 3000), c.waitFor(m => m.t === 'm.emote', 3000)]);
+  assertKeysAndTypes('m.emote', jem, cem, ['t', 'playerId', 'id']);
+  check(jem?.id === cem?.id, `m.emote id parity JS=${jem?.id} vs C=${cem?.id}`);
+
   j.clear(); c.clear();
   j.send({ t: 'g.buy', slot: 0, rid: 7 });
   c.send({ t: 'g.buy', slot: 0, rid: 7 });
@@ -162,6 +175,26 @@ try {
   const jh0 = j.latest('m.private')?.hand?.find(Boolean);
   const ch0 = c.latest('m.private')?.hand?.find(Boolean);
   assertKeysAndTypes('hand[0]', jh0, ch0, ['uid', 'kind', 'id', 'golden', 'tier', 'items', 'count', 'ownerUid']);
+
+  // Deploy to legal road tile (10, 4) on act1autochess_m01 (buildable: ALL) and compare boardOps + m.unitStats!
+  j.clear(); c.clear();
+  j.send({ t: 'g.move', uid: jh0.uid, to: { area: 'board', row: 10, col: 4 }, dir: 'RIGHT', rid: 71 });
+  c.send({ t: 'g.move', uid: ch0.uid, to: { area: 'board', row: 10, col: 4 }, dir: 'RIGHT', rid: 71 });
+  await new Promise(r => setTimeout(r, 250));
+  const jbo = j.latest('m.private')?.boardOps;
+  const cbo = c.latest('m.private')?.boardOps;
+  check(Array.isArray(jbo) && Array.isArray(cbo) && jbo.length >= 1 && cbo.length >= 1,
+    `boardOps populated after deploy JS=${jbo?.length} C=${cbo?.length}`);
+
+  j.clear(); c.clear();
+  j.send({ t: 'g.unitStats', seq: 3, rid: 72 });
+  c.send({ t: 'g.unitStats', seq: 3, rid: 72 });
+  const [jus, cus] = await Promise.all([j.waitFor(m => m.t === 'm.unitStats', 3000), c.waitFor(m => m.t === 'm.unitStats', 3000)]);
+  assertKeysAndTypes('m.unitStats', jus, cus, ['t', 'seq', 'round', 'units']);
+  assertKeysAndTypes('m.unitStats.units[0]', jus?.units?.[0], cus?.units?.[0],
+    ['id', 'uid', 'defId', 'hp', 'alive', 'maxHp', 'atk', 'def', 'res', 'interval', 'blockCnt', 'moveSpeed', 'base', 'dir', 'silenced']);
+  assertKeysAndTypes('m.unitStats.units[0].base', jus?.units?.[0]?.base, cus?.units?.[0]?.base,
+    ['maxHp', 'atk', 'def', 'res', 'interval', 'blockCnt', 'moveSpeed']);
 
   j.clear(); c.clear();
   j.send({ t: 'g.ready', ready: true, rid: 8 });
