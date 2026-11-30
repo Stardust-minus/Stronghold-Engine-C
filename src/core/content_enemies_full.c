@@ -531,6 +531,17 @@ static double hurt_ally(ShBattle *b, int32_t src_slot, int32_t dst_slot, double 
     tls_ability_dmg_depth++;
     double dealt = sh_deal_damage(b, src_slot, dst_slot, amount, type, 1.0,
                                   0.0, 0.0, 0.0, 0.0, ignore_select);
+    if (dealt > 0.0 && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_DAMAGED)) {
+        ShHookCtx dc;
+        sh_hook_ctx_init(&dc);
+        dc.source_slot = src_slot;
+        dc.target_slot = dst_slot;
+        dc.credit_slot = src_slot;
+        dc.unit_slot = dst_slot;
+        dc.amount = dealt;
+        dc.dmg_type = type;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGED, &dc);
+    }
     tls_ability_dmg_depth--;
     return dealt;
 }

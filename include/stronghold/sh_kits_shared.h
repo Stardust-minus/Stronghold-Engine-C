@@ -587,6 +587,10 @@ SH_API void sh_kit_runtime_uninstall(ShKitRuntime *rt);
 SH_API ShKitRuntime *sh_kit_runtime_for_battle(const ShBattle *b);
 SH_API ShKitRuntime *sh_kit_runtime_for_unit(const ShUnit *u);
 
+/* Per-shard battle cleanup hook invoked on runtime install & uninstall to prevent cross-battle state leaks */
+typedef void (*ShKitBattleResetFn)(const ShBattle *b, const ShKitRuntime *rt);
+SH_API void sh_kit_register_reset_cb(ShKitBattleResetFn fn);
+
 SH_API ShOpKitState *sh_kit_state(ShKitRuntime *rt, int32_t unit_slot);
 SH_API ShOpKitState *sh_kit_state_unit(const ShUnit *u);
 SH_API ShAllyKitData *sh_kit_ally_data(ShKitRuntime *rt, int32_t unit_slot);

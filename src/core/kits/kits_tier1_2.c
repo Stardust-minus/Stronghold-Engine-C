@@ -3787,7 +3787,18 @@ static const ShOpKitEntry k_tier1_2_entries[39] = {
     { "char_4151_tinman", "chess_char_2_19_a", 2, kit_2_19_tinman, "skchr_tinman_2"    },
 };
 
+static void k12_reset_battle(const ShBattle *b, const ShKitRuntime *rt) {
+    (void)rt;
+    if (!b) return;
+    for (int32_t i = 0; i < K12_RANGE_BK_CAP; i++) {
+        if (g_k12_range_bk[i].active && g_k12_range_bk[i].battle == b) {
+            g_k12_range_bk[i].active = false;
+        }
+    }
+}
+
 SH_API void sh_opkits_register_tier1_2(ShOpKitRegistry *reg) {
+    sh_kit_register_reset_cb(k12_reset_battle);
     if (!reg) reg = sh_opkit_registry_default();
     sh_opkit_register_batch(reg, k_tier1_2_entries, 39);
 }

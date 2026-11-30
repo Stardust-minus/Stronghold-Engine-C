@@ -1778,6 +1778,67 @@ static void spawn_kjerag_giant(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pid
     ctx->giant_spawned++;
 }
 
+static bool csys_on_own_board(const ShBattle *b, int32_t pidx, int32_t r, int32_t c) {
+    if (!b || pidx < 0 || pidx >= b->player_count) return false;
+    const ShPlayerState *ps = &b->players[pidx];
+    bool boss_like = (b->cfg.kind == SH_BATTLE_BOSS || b->cfg.kind == SH_BATTLE_HIDDEN);
+    int32_t r0 = boss_like ? (9 + SH_BOSS_ROW_OFFSET) : 9;
+    int32_t r1 = boss_like ? (12 + SH_BOSS_ROW_OFFSET) : 12;
+    if (r < r0 || r > r1) return false;
+    int32_t c0, c1;
+    if (ps->mirror) {
+        c0 = (SH_COLS - 1) - 10;
+        c1 = (SH_COLS - 1) - 2;
+    } else {
+        c0 = 2 + ps->col_offset;
+        c1 = 10 + ps->col_offset;
+    }
+    return c >= c0 && c <= c1;
+}
+
+static bool csys_raid_board_ok(const ShBattle *b, int32_t r, int32_t c) {
+    if (!b) return false;
+    for (int32_t p = 0; p < b->player_count; p++) {
+        if (csys_on_own_board(b, p, r, c)) return true;
+    }
+    return false;
+}
+
+static bool csys_is_reserved_tile(const ShBattle *b, const ShGrid *g, int32_t r, int32_t c) {
+    if (!b || !g || !sh_grid_in_bounds(r, c)) return true;
+    if (g->obstacle[r * SH_COLS + c] != 0u) return true;
+    if (b->occ[r * SH_COLS + c] >= 0) return true;
+    for (int32_t i = 0; i < b->ally_count; i++) {
+        const ShUnit *a = &b->units[b->ally_slots[i]];
+        if (a->removed) continue;
+        if (!a->alive && a->kind == SH_KIND_OP && a->has_body &&
+            a->body_r == r && a->body_c == c) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void csys_release_blocked(ShBattle *b, ShUnit *u) {
+    if (!b || !u) return;
+    if (u->blocking_count > 0 || u->block_used > 0) {
+        b->block_zone_dirty = true;
+        b->block_gen++;
+    }
+    if (u->ally_idx >= 0 && b->ally_ranges) {
+        int16_t *blk = b->ally_ranges[u->ally_idx].blocking;
+        while (u->blocking_count > 0) {
+            int32_t es = blk[--u->blocking_count];
+            if (valid_slot(b, es) && b->units[es].blocked_by == u->slot) {
+                b->units[es].blocked_by = -1;
+            }
+        }
+    } else {
+        u->blocking_count = 0;
+    }
+    u->block_used = 0;
+}
+
 /* ---- Raid (突袭) 0.25s Relocation Poll ---- */
 
 static void raid_poll_player(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx) {
@@ -1880,7 +1941,7 @@ static void raid_poll_player(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx)
         int32_t try_n = cand_n < 8 ? cand_n : 8;
         for (int32_t ci = 0; ci < try_n && land_r < 0; ci++) {
             const ShUnit *e = &b->units[cands[ci]];
-            int32_t er = (int32_t)llround(e->y), ec = (int32_t)llround(e->x);
+            int32_t er = sh_js_round_i32(e->y), ec = sh_js_round_i32(e->x);
             int32_t e_keys[32];
             int32_t e_kn = 0;
             if (e->hit_area.active) {
@@ -1891,13 +1952,26 @@ static void raid_poll_player(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx)
             }
             if (e_kn <= 0) continue;
 
+            int32_t br0 = SH_ROWS, br1 = -1, bc0 = SH_COLS, bc1 = -1;
+            for (int32_t ek_i = 0; ek_i < e_kn; ek_i++) {
+                int32_t br = e_keys[ek_i] / SH_COLS;
+                int32_t bc = e_keys[ek_i] - br * SH_COLS;
+                if (br < br0) br0 = br;
+                if (br > br1) br1 = br;
+                if (bc < bc0) bc0 = bc;
+                if (bc > bc1) bc1 = bc;
+            }
+
             int32_t best_p = 2;
             double best_d = INFINITY;
-            for (int32_t r = er - 2; r <= er + 2; r++) {
-                for (int32_t c = ec - 2; c <= ec + 2; c++) {
+            bool has_best_o = false;
+            int32_t best_ol = 0, best_of = 0;
+            for (int32_t r = br0 - 2; r <= br1 + 2; r++) {
+                for (int32_t c = bc0 - 2; c <= bc1 + 2; c++) {
                     if (!sh_grid_in_rect(g, r, c)) continue;
+                    if (!csys_raid_board_ok(b, r, c)) continue;
                     if (!sh_grid_can_stand(g, r, c, ranged)) continue;
-                    if (b->occ[r * SH_COLS + c] >= 0) continue;
+                    if (csys_is_reserved_tile(b, g, r, c)) continue;
                     /* Verify target enemy will be inside unit's attack range from (r, c) */
                     int32_t lkeys[SH_MAX_RANGE_CELLS];
                     int32_t lkn = sh_absolute_range_keys(rel_tmp, rel_cnt, r, c, (ShDir)u->dir, ext, lkeys, SH_MAX_RANGE_CELLS);
@@ -1909,10 +1983,21 @@ static void raid_poll_player(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx)
                     }
                     if (!reaches) continue;
                     int32_t p = (!ranged && st->block_cnt > 0 && sh_grid_walkable(g, r, c, false)) ? 0 : 1;
-                    double d = fmax((double)abs(r - er), (double)abs(c - ec)) +
-                               0.01 * (double)(abs(r - er) + abs(c - ec));
-                    if (p < best_p || (p == best_p && d < best_d - SH_CSYS_EPS)) {
+                    int32_t dr = r - er, dc = c - ec;
+                    double d = fmax((double)abs(dr), (double)abs(dc)) +
+                               0.01 * (double)(abs(dr) + abs(dc));
+                    int32_t ol = 0, of = 0;
+                    sh_to_local(dr, dc, (ShDir)u->dir, &ol, &of);
+                    bool better = (p < best_p);
+                    if (!better && p == best_p) {
+                        if (d < best_d - SH_CSYS_EPS) better = true;
+                        else if (fabs(d - best_d) <= SH_CSYS_EPS) {
+                            better = !has_best_o || ol < best_ol || (ol == best_ol && of < best_of);
+                        }
+                    }
+                    if (better) {
                         best_p = p; best_d = d; land_r = r; land_c = c;
+                        has_best_o = true; best_ol = ol; best_of = of;
                     }
                 }
             }
@@ -1920,6 +2005,7 @@ static void raid_poll_player(ShBattle *b, ShCombatSystemsCtx *ctx, int32_t pidx)
         if (land_r < 0) continue;
 
         /* Retreat & free redeploy keeping SP */
+        csys_release_blocked(b, u);
         if (sh_grid_in_bounds(u->tile_r, u->tile_c) && b->occ[u->tile_r * SH_COLS + u->tile_c] == s) {
             b->occ[u->tile_r * SH_COLS + u->tile_c] = -1;
         }
@@ -6701,8 +6787,75 @@ void sh_combat_systems_ctx_init(ShCombatSystemsCtx *ctx) {
     }
 }
 
+typedef struct {
+    const ShBattle *battle;
+    const ShCombatSystemsCtx *ctx;
+} ShCsysBattleBinding;
+
+#define SH_CSYS_BIND_CAP 16
+static _Thread_local ShCsysBattleBinding g_csys_bindings[SH_CSYS_BIND_CAP];
+
+static void csys_bind_register(const ShBattle *b, const ShCombatSystemsCtx *ctx) {
+    if (!b || !ctx) return;
+    int32_t free_i = -1;
+    for (int32_t i = 0; i < SH_CSYS_BIND_CAP; i++) {
+        if (g_csys_bindings[i].battle == b || g_csys_bindings[i].ctx == ctx) {
+            g_csys_bindings[i].battle = b;
+            g_csys_bindings[i].ctx = ctx;
+            return;
+        }
+        if (free_i < 0 && g_csys_bindings[i].battle == NULL) free_i = i;
+    }
+    int32_t idx = free_i >= 0 ? free_i : 0;
+    g_csys_bindings[idx].battle = b;
+    g_csys_bindings[idx].ctx = ctx;
+}
+
+static void csys_bind_unregister(const ShCombatSystemsCtx *ctx) {
+    if (!ctx) return;
+    for (int32_t i = 0; i < SH_CSYS_BIND_CAP; i++) {
+        if (g_csys_bindings[i].ctx == ctx) {
+            g_csys_bindings[i].battle = NULL;
+            g_csys_bindings[i].ctx = NULL;
+        }
+    }
+}
+
+bool sh_csys_unit_has_enemy_tag(const ShBattle *b, int32_t slot, uint32_t tag_bit) {
+    if (!b || !valid_slot(b, slot) || tag_bit == 0u) return false;
+    const ShUnit *e = &b->units[slot];
+    if (e->side != SH_SIDE_ENEMY) return false;
+    const ShCombatSystemsCtx *ctx = NULL;
+    for (int32_t i = 0; i < SH_CSYS_BIND_CAP; i++) {
+        if (g_csys_bindings[i].battle == b && g_csys_bindings[i].ctx && g_csys_bindings[i].ctx->active) {
+            ctx = g_csys_bindings[i].ctx;
+            break;
+        }
+    }
+    if (!ctx) return false;
+    if ((ctx->units[slot].enemy_tags & tag_bit) != 0u) return true;
+    if (ctx->ds && e->def_id >= 0 && e->def_id < ctx->ds->enemy_count) {
+        return (ctx->ds->enemies[e->def_id].ability_tags & tag_bit) != 0u;
+    }
+    return false;
+}
+
+bool sh_csys_unit_has_bond(const ShBattle *b, int32_t slot, int32_t bond_id) {
+    if (!b || !valid_slot(b, slot) || bond_id < 0 || bond_id >= SH_FBOND_COUNT) return false;
+    const ShCombatSystemsCtx *ctx = NULL;
+    for (int32_t i = 0; i < SH_CSYS_BIND_CAP; i++) {
+        if (g_csys_bindings[i].battle == b && g_csys_bindings[i].ctx && g_csys_bindings[i].ctx->active) {
+            ctx = g_csys_bindings[i].ctx;
+            break;
+        }
+    }
+    if (!ctx) return false;
+    return sh_csys_is_bond_member(ctx, slot, (ShFullBondId)bond_id);
+}
+
 void sh_combat_systems_full_detach(ShCombatSystemsCtx *ctx) {
     if (!ctx) return;
+    csys_bind_unregister(ctx);
     if (ctx->owns_bus) {
         if (ctx->battle && ctx->battle->hooks == &ctx->owned_bus) {
             sh_battle_attach_hooks(ctx->battle, NULL);
@@ -6740,6 +6893,7 @@ ShCombatSystemsCtx *sh_combat_systems_full_attach(
     ctx->pool_allocated = from_pool;
     ctx->battle = b;
     ctx->ds = ds;
+    csys_bind_register(b, ctx);
 
     if (b->hooks) {
         ctx->bus = b->hooks;

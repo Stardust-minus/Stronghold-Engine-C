@@ -955,6 +955,191 @@ static void fill_bb_from_json(const JsonArena *a, uint32_t obj_idx, ShBlackboard
     }
 }
 
+/* Official SP_DRAFT battle choice cards (playerEffects: allybuff_select_* / enemydebuff_select_*) */
+typedef struct GoldenPEPlayer {
+    double heal_on_damaged;   /* allybuff_select_11 (+50 HP per damage hit) */
+    double res_pen_flat;      /* allybuff_select_13 (+20 RES ignore when bench >= 3) */
+    double respawn_mul;       /* allybuff_select_14 (0.5x respawn when any row has >= 3 ops) */
+    double full_hp_atk_pct;   /* allybuff_select_18 (+0.30 ATK/DEF at full HP) */
+    double full_hp_def_pct;
+    double def_pen_pct;       /* allybuff_select_19 (0.30 DEF ignore when bench == 0) */
+    double en_all_atk_mul;    /* enemydebuff_select_1 */
+    double en_all_def_add;    /* enemydebuff_select_2 */
+    double en_all_res_add;    /* enemydebuff_select_3 */
+    double en_el_atk_mul;     /* enemydebuff_select_4 */
+    double en_el_def_add;     /* enemydebuff_select_5 */
+    double en_el_res_add;     /* enemydebuff_select_6 */
+    double en_bs_atk_mul;     /* enemydebuff_select_7 */
+    double en_bs_def_add;     /* enemydebuff_select_8 */
+    double en_bs_res_add;     /* enemydebuff_select_9 */
+    bool   has_any;
+} GoldenPEPlayer;
+
+typedef struct GoldenPECtx {
+    GoldenPEPlayer p[SH_MAX_PLAYERS];
+    bool any_active;
+} GoldenPECtx;
+
+static void golden_pe_init(GoldenPECtx *pe) {
+    memset(pe, 0, sizeof(*pe));
+    for (int32_t i = 0; i < SH_MAX_PLAYERS; i++) {
+        pe->p[i].respawn_mul = 1.0;
+        pe->p[i].en_all_atk_mul = 1.0;
+        pe->p[i].en_el_atk_mul = 1.0;
+        pe->p[i].en_bs_atk_mul = 1.0;
+    }
+}
+
+static void golden_pe_add_effect(GoldenPECtx *pe, int32_t pidx, const char *eid, int32_t bench_cnt) {
+    if (!pe || !eid || pidx < 0 || pidx >= SH_MAX_PLAYERS) return;
+    GoldenPEPlayer *gp = &pe->p[pidx];
+    if (strcmp(eid, "allybuff_select_11") == 0) {
+        gp->heal_on_damaged += 50.0; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "allybuff_select_13") == 0) {
+        if (bench_cnt >= 3) { gp->res_pen_flat += 20.0; gp->has_any = pe->any_active = true; }
+    } else if (strcmp(eid, "allybuff_select_14") == 0) {
+        gp->respawn_mul *= 0.5; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "allybuff_select_18") == 0) {
+        gp->full_hp_atk_pct += 0.3; gp->full_hp_def_pct += 0.3; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "allybuff_select_19") == 0) {
+        if (bench_cnt <= 0) { gp->def_pen_pct += 0.3; gp->has_any = pe->any_active = true; }
+    } else if (strcmp(eid, "enemydebuff_select_1") == 0) {
+        gp->en_all_atk_mul *= 0.95; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "enemydebuff_select_2") == 0) {
+        gp->en_all_def_add -= 100.0; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "enemydebuff_select_3") == 0) {
+        gp->en_all_res_add -= 3.0; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "enemydebuff_select_4") == 0) {
+        gp->en_el_atk_mul *= 0.94; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "enemydebuff_select_5") == 0) {
+        gp->en_el_def_add -= 150.0; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "enemydebuff_select_6") == 0) {
+        gp->en_el_res_add -= 5.0; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "enemydebuff_select_7") == 0) {
+        gp->en_bs_atk_mul *= 0.93; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "enemydebuff_select_8") == 0) {
+        gp->en_bs_def_add -= 200.0; gp->has_any = pe->any_active = true;
+    } else if (strcmp(eid, "enemydebuff_select_9") == 0) {
+        gp->en_bs_res_add -= 7.0; gp->has_any = pe->any_active = true;
+    }
+}
+
+static void golden_pe_sync_full_hp(ShBattle *b, const GoldenPECtx *pe) {
+    for (int32_t i = 0; i < b->ally_count; i++) {
+        int32_t s = b->ally_slots[i];
+        ShUnit *u = &b->units[s];
+        if (!u->alive || !u->deployed || u->kind != SH_KIND_OP) continue;
+        if (u->player_idx < 0 || u->player_idx >= SH_MAX_PLAYERS) continue;
+        const GoldenPEPlayer *gp = &pe->p[u->player_idx];
+        if (!(gp->full_hp_atk_pct > 0.0 || gp->full_hp_def_pct > 0.0)) continue;
+        const ShUnitStats *st = sh_unit_stats_fast(b, u);
+        bool is_full = (u->hp >= st->max_hp - 1e-6);
+        ShKitBuffSpec bs;
+        memset(&bs, 0, sizeof(bs));
+        bs.atk_pct = gp->full_hp_atk_pct;
+        bs.def_pct = gp->full_hp_def_pct;
+        bs.persist = true;
+        sh_kit_hold_buff(b, s, s, "choice:allybuff_18", is_full, &bs);
+    }
+}
+
+static void golden_pe_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
+    const GoldenPECtx *pe = (const GoldenPECtx *)ud;
+    if (!b || !hc || !pe || !(hc->amount > 0.0)) return;
+    if (hc->target_slot < 0 || hc->target_slot >= b->unit_count) return;
+    ShUnit *u = &b->units[hc->target_slot];
+    if (!u->alive || u->side != SH_SIDE_ALLY || u->kind == SH_KIND_DEVICE) return;
+    if (u->player_idx < 0 || u->player_idx >= SH_MAX_PLAYERS) return;
+    const GoldenPEPlayer *gp = &pe->p[u->player_idx];
+    if (gp->heal_on_damaged > 0.0) {
+        sh_heal_unit(b, hc->target_slot, hc->target_slot, gp->heal_on_damaged, false);
+    }
+}
+
+static void golden_pe_on_spawn(ShBattle *b, ShHookCtx *hc, void *ud) {
+    const GoldenPECtx *pe = (const GoldenPECtx *)ud;
+    if (!b || !hc || !pe || hc->unit_slot < 0 || hc->unit_slot >= b->unit_count) return;
+    ShUnit *e = &b->units[hc->unit_slot];
+    if (!e->alive || e->side != SH_SIDE_ENEMY) return;
+    int32_t pidx = e->player_idx;
+    if (pidx < 0 || pidx >= SH_MAX_PLAYERS) pidx = 0;
+    const GoldenPEPlayer *gp = &pe->p[pidx];
+    if (!gp->has_any) return;
+    double am = gp->en_all_atk_mul;
+    double da = gp->en_all_def_add;
+    double ra = gp->en_all_res_add;
+    const ShUnitBase *eb = sh_unit_base_ro(b, e);
+    uint8_t rk = eb ? eb->rank : (uint8_t)SH_RANK_NORMAL;
+    if (rk == SH_RANK_ELITE) {
+        am *= gp->en_el_atk_mul; da += gp->en_el_def_add; ra += gp->en_el_res_add;
+    } else if (rk == SH_RANK_BOSS || e->is_boss) {
+        am *= gp->en_bs_atk_mul; da += gp->en_bs_def_add; ra += gp->en_bs_res_add;
+    }
+    if (am != 1.0 || da != 0.0 || ra != 0.0) {
+        ShKitBuffSpec eb;
+        memset(&eb, 0, sizeof(eb));
+        eb.atk_mul = am;
+        eb.def_flat = da;
+        eb.res_flat = ra;
+        eb.persist = true;
+        sh_kit_add_buff(b, hc->unit_slot, hc->unit_slot, "choice:enemy_debuff", &eb);
+    }
+}
+
+static void golden_pe_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
+    (void)hc;
+    const GoldenPECtx *pe = (const GoldenPECtx *)ud;
+    if (!b || !pe) return;
+    golden_pe_sync_full_hp(b, pe);
+}
+
+static void golden_pe_apply_start(ShBattle *b, ShHookBus *bus, GoldenPECtx *pe) {
+    if (!b || !bus || !pe || !pe->any_active) return;
+    for (int32_t pidx = 0; pidx < SH_MAX_PLAYERS; pidx++) {
+        GoldenPEPlayer *gp = &pe->p[pidx];
+        if (!gp->has_any) continue;
+        /* allybuff_select_14: requires >= 3 deployed ops in the same row */
+        if (gp->respawn_mul < 1.0) {
+            int32_t row_cnt[SH_ROWS];
+            memset(row_cnt, 0, sizeof(row_cnt));
+            bool row_ok = false;
+            for (int32_t i = 0; i < b->ally_count; i++) {
+                ShUnit *u = &b->units[b->ally_slots[i]];
+                if (u->alive && u->deployed && u->kind == SH_KIND_OP && u->player_idx == pidx &&
+                    u->tile_r >= 0 && u->tile_r < SH_ROWS) {
+                    if (++row_cnt[u->tile_r] >= 3) row_ok = true;
+                }
+            }
+            if (row_ok && b->ally_ranges) {
+                for (int32_t i = 0; i < b->ally_count; i++) {
+                    ShUnit *u = &b->units[b->ally_slots[i]];
+                    if (u->kind == SH_KIND_OP && u->player_idx == pidx && u->ally_idx >= 0) {
+                        b->ally_ranges[u->ally_idx].base.respawn_time *= gp->respawn_mul;
+                    }
+                }
+            }
+        }
+        /* allybuff_select_13 / 19: static pen buffs on all ops of player */
+        if (gp->res_pen_flat > 0.0 || gp->def_pen_pct > 0.0) {
+            ShKitBuffSpec pb;
+            memset(&pb, 0, sizeof(pb));
+            pb.res_ignore_flat = gp->res_pen_flat;
+            pb.def_ignore_pct = gp->def_pen_pct;
+            pb.persist = true;
+            for (int32_t i = 0; i < b->ally_count; i++) {
+                int32_t s = b->ally_slots[i];
+                ShUnit *u = &b->units[s];
+                if (u->kind == SH_KIND_OP && u->player_idx == pidx) {
+                    sh_kit_add_buff(b, s, s, "choice:ally_pen", &pb);
+                }
+            }
+        }
+    }
+    golden_pe_sync_full_hp(b, pe);
+    sh_hooks_on(bus, SH_HOOK_DAMAGED, golden_pe_on_damaged, pe, 10, -1, false);
+    sh_hooks_on(bus, SH_HOOK_TICK,    golden_pe_on_tick,    pe, 10, -1, false);
+}
+
 static bool run_one_scenario(const ShDataStore *ds, GridCache *gc, RunnerScratch *sc_ctx,
                              const JsonArena *a, uint32_t sc_idx,
                              bool verbose, ScenarioReport *rep) {
@@ -1078,6 +1263,9 @@ static bool run_one_scenario(const ShDataStore *ds, GridCache *gc, RunnerScratch
     CarryPending carries[SH_MAX_ALLIES];
     int32_t carry_count = 0;
 
+    GoldenPECtx pe_ctx;
+    golden_pe_init(&pe_ctx);
+
     uint32_t players_idx = jobj_get(a, sc_idx, "players");
     const JsonVal *plv = jv(a, players_idx);
     if (plv && plv->type == JT_ARR) {
@@ -1122,6 +1310,16 @@ static bool run_one_scenario(const ShDataStore *ds, GridCache *gc, RunnerScratch
             const char *band_id = jstr(a, jobj_get(a, p, "bandId"), NULL);
             if (band_id && *band_id) {
                 snprintf(pspec->band_id, sizeof(pspec->band_id), "%s", band_id);
+            }
+
+            /* PlayerEffects (SP_DRAFT battle choice cards: allybuff_select_* / enemydebuff_select_*) */
+            uint32_t pe_idx = jobj_get(a, p, "playerEffects");
+            const JsonVal *pev = jv(a, pe_idx);
+            if (pev && pev->type == JT_ARR) {
+                for (uint32_t pei = 0; pei < pev->len; pei++) {
+                    const char *eid = jstr(a, a->elems[pev->u.off + pei], NULL);
+                    if (eid && *eid) golden_pe_add_effect(&pe_ctx, pidx, eid, 0);
+                }
             }
 
             /* Units */
@@ -1641,8 +1839,14 @@ static bool run_one_scenario(const ShDataStore *ds, GridCache *gc, RunnerScratch
         }
     }
 
-    /* Start battle & apply unite carryState if present */
+    /* Start battle & apply playerEffects + unite carryState if present */
+    if (pe_ctx.any_active) {
+        sh_hooks_on(&sc_ctx->bus, SH_HOOK_ENEMY_SPAWN, golden_pe_on_spawn, &pe_ctx, 10, -1, false);
+    }
     sh_battle_start(b);
+    if (pe_ctx.any_active) {
+        golden_pe_apply_start(b, &sc_ctx->bus, &pe_ctx);
+    }
     for (int32_t ci = 0; ci < carry_count; ci++) {
         CarryPending *cp = &carries[ci];
         if (cp->slot < 0 || cp->slot >= b->unit_count) continue;

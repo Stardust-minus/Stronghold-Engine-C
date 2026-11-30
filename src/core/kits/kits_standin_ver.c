@@ -1435,29 +1435,31 @@ static void acnipe_s3_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
     sv_restore_profile(b, u);
 }
 
-static void acnipe_s3_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *io_no_ammo, void *ud) {
-    (void)sk; (void)io_no_ammo; (void)ud;
+static void acnipe_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->source_slot != slot || !sv_valid_slot(b, slot) || !sv_valid_slot(b, hc->target_slot)) return;
+    ShUnit *u = &b->units[slot];
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (!st || st->i[0] != 3 || st->i[1]) return;
     SvUnitAux *aux = sv_aux_get(b, u, false);
     if (!aux || aux->id_count <= 0) return;
-    double ex_sc = sh_kit_bb(u, "attack@atk_scale_extra", 1.0);
-    int32_t saved[8];
-    int32_t sn = aux->id_count < 8 ? aux->id_count : 8;
-    for (int32_t i = 0; i < sn; i++) saved[i] = aux->ids[i];
-    aux->id_count = 0;
-    ShOpKitState *st = sh_kit_state_unit(u);
-    if (st) st->i[1] = 1; /* guard: T1 does not roll on S3 extra hit */
-    for (int32_t i = 0; i < sn; i++) {
-        int32_t es = saved[i];
-        if (!sv_valid_slot(b, es)) continue;
-        ShUnit *e = &b->units[es];
-        if (e->alive) {
-            ShKitDmgOpts o;
-            sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, ex_sc);
-            o.is_skill = true;
-            sh_kit_deal_damage(b, u->slot, es, &o);
-        }
+    int32_t found = -1;
+    for (int32_t i = 0; i < aux->id_count; i++) {
+        if (aux->ids[i] == hc->target_slot) { found = i; break; }
     }
-    if (st) st->i[1] = 0;
+    if (found < 0) return;
+    for (int32_t i = found; i + 1 < aux->id_count; i++) aux->ids[i] = aux->ids[i + 1];
+    aux->id_count--;
+
+    ShUnit *e = &b->units[hc->target_slot];
+    if (!e->alive || !(e->hp > 0.0)) return;
+    double ex_sc = sh_kit_bb(u, "attack@atk_scale_extra", 1.0);
+    st->i[1] = 1; /* guard: T1 does not roll on S3 extra hit */
+    ShKitDmgOpts o;
+    sh_kit_dmg_opts_default(&o, SH_DMG_PHYS, ex_sc);
+    o.is_skill = true;
+    sh_kit_deal_damage(b, u->slot, hc->target_slot, &o);
+    st->i[1] = 0;
 }
 
 static void acnipe_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
@@ -1538,10 +1540,10 @@ static bool kit_char_611_acnipe(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
             sv_sp_cost(u, 40.0), sv_init_sp(u, 20.0), 0.0, &sb,
             acnipe_s2_start, acnipe_s2_end, NULL, NULL);
     } else {
-        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             sv_sp_cost(u, 45.0), sv_init_sp(u, 25.0), sv_dur(u, 25.0), NULL,
             acnipe_s3_start, acnipe_s3_end, NULL, NULL);
-        if (sk) sk->on_attack = acnipe_s3_atk;
+        sv_hook(ctx, SH_HOOK_DAMAGED, acnipe_on_damaged, (void *)(intptr_t)u->slot, 0, false);
     }
     return true;
 }
@@ -1695,7 +1697,7 @@ static bool acsupo_t1_mods(const ShBattle *b, const ShUnit *src, const ShUnit *t
 
 static void acsupo_lure_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     (void)ud;
-    if (!b || !hc || !sv_valid_slot(b, hc->source_slot)) return;
+    if (!b || !hc || hc->cancel || !sv_valid_slot(b, hc->source_slot)) return;
     ShUnit *e = &b->units[hc->source_slot];
     if (e->side != SH_SIDE_ENEMY || (hc->dmg_type != SH_DMG_PHYS && hc->dmg_type != SH_DMG_ARTS)) return;
     SvLureRoll *lr = &g_sv_lure_rolls[hc->source_slot];
@@ -1705,6 +1707,8 @@ static void acsupo_lure_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
         miss = lr->miss;
     } else {
         double best_cut = 0.0;
+        int32_t bkeys[8];
+        int32_t bn = sh_body_keys(e, bkeys, 8);
         for (int32_t i = 0; i < SV_LURE_CAP; i++) {
             SvLureSource *ls = &g_sv_lures[i];
             if (!ls->active || ls->battle != b) continue;
@@ -1715,13 +1719,17 @@ static void acsupo_lure_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
             if (!sh_kit_unit_up(u) || u->ally_idx < 0 || !b->ally_ranges) continue;
             double v = fabs(hc->dmg_type == SH_DMG_ARTS ? ls->arts_cut : ls->phys_cut);
             if (v <= best_cut) continue;
-            int32_t r = sh_js_round_i32(e->y), c = sh_js_round_i32(e->x);
-            if (sh_grid_in_bounds(r, c)) {
-                int32_t k = r * SH_COLS + c;
-                if (b->ally_ranges[u->ally_idx].range_key_bits[k >> 6] & (UINT64_C(1) << (k & 63))) {
-                    best_cut = v;
+            if (!sh_kit_can_target_enemy(b, u, e, true, false, false)) continue;
+            bool in_rng = false;
+            const uint64_t *bits = b->ally_ranges[u->ally_idx].range_key_bits;
+            for (int32_t j = 0; j < bn; j++) {
+                int32_t k = bkeys[j];
+                if (k >= 0 && k < (SH_ROWS * SH_COLS) && (bits[k >> 6] & (UINT64_C(1) << (k & 63)))) {
+                    in_rng = true;
+                    break;
                 }
             }
+            if (in_rng) best_cut = v;
         }
         miss = (best_cut > 0.0 && sh_rng_chance(&b->rng, best_cut > 1.0 ? 1.0 : best_cut));
         lr->battle = b;
@@ -1778,6 +1786,8 @@ static void acsupo_s2_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *io_n
 
 static void acsupo_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
     (void)sk; (void)ud;
+    ShOpKitState *st = sh_kit_state_unit(u);
+    if (st) st->f[0] = 0.0;
     sv_apply_range(b, u, SV_GRID_ACSUPO_S3, 19);
     acsupo_s3_pulse(b, u);
 }
@@ -7284,7 +7294,25 @@ static bool kit_char_60x_generic(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
  * PART 3: REGISTRATION OF ALL 65 OPERATORS (9 Stand-In + 56 Version)
  * ========================================================================= */
 
+static void sv_reset_battle(const ShBattle *b, const ShKitRuntime *rt) {
+    (void)rt;
+    if (!b) return;
+    for (int32_t i = 0; i < SV_AUX_CAP; i++) {
+        if (g_sv_aux[i].in_use && g_sv_aux[i].battle == b) g_sv_aux[i].in_use = false;
+    }
+    for (int32_t i = 0; i < SV_ZONE_CAP; i++) {
+        if (g_sv_hbound_zones[i].active && g_sv_hbound_zones[i].battle == b) g_sv_hbound_zones[i].active = false;
+    }
+    for (int32_t i = 0; i < SV_LURE_CAP; i++) {
+        if (g_sv_lures[i].active && g_sv_lures[i].battle == b) g_sv_lures[i].active = false;
+    }
+    for (int32_t i = 0; i < SH_MAX_UNITS; i++) {
+        if (g_sv_lure_rolls[i].battle == b) g_sv_lure_rolls[i].battle = NULL;
+    }
+}
+
 SH_API void sh_opkits_register_standin_ver(ShOpKitRegistry *reg) {
+    sh_kit_register_reset_cb(sv_reset_battle);
     bool is_full_registry = (reg && sh_opkit_count(reg) > 0);
     static const ShOpKitEntry k_entries[65] = {
         /* --- 9 Stand-In Operators (standin-*.js) --- */

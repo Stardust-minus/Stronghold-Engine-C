@@ -158,10 +158,23 @@ typedef struct OcTockaTrig {
     double last_holder_taken;
 } OcTockaTrig;
 
+#define OC_CAGE_CAP 128
+
+typedef struct OcPhatm2Cage {
+    bool active;
+    const ShBattle *battle;
+    int32_t owner_slot;
+    int32_t owner_id;
+    int32_t cage_slot;
+    int32_t cage_id;
+    double until; /* 0.0 = no expiry while S3 runs */
+} OcPhatm2Cage;
+
 static OcUnitAux g_oc_aux[OC_AUX_CAP];
 static OcDotEntry g_oc_dots[OC_DOT_CAP];
 static OcRuptureEntry g_oc_ruptures[OC_RUPTURE_CAP];
 static OcTockaTrig g_oc_tocka_trigs[OC_TRIG_CAP];
+static OcPhatm2Cage g_oc_cages[OC_CAGE_CAP];
 
 static inline bool oc_valid_slot(const ShBattle *b, int32_t slot) {
     return b != NULL && slot >= 0 && slot < b->unit_count;
@@ -1054,47 +1067,149 @@ static void phatm2_t1_splash(ShBattle *b, ShUnit *u, int32_t center_slot, double
     }
 }
 
-static void phatm2_spawn_cage(ShKitRuntime *rt, ShBattle *b, ShUnit *u, int32_t eslot) {
+static OcPhatm2Cage *phatm2_find_cage(const ShBattle *b, int32_t cage_slot) {
+    if (!oc_valid_slot(b, cage_slot)) return NULL;
+    int32_t cid = b->units[cage_slot].id;
+    for (int32_t i = 0; i < OC_CAGE_CAP; i++) {
+        if (g_oc_cages[i].active && g_oc_cages[i].battle == b &&
+            g_oc_cages[i].cage_slot == cage_slot && g_oc_cages[i].cage_id == cid) {
+            return &g_oc_cages[i];
+        }
+    }
+    return NULL;
+}
+
+static int32_t phatm2_cage_block(ShBattle *b, ShUnit *cage) {
+    if (!b || !cage || !sh_kit_unit_up(cage) || cage->ally_idx < 0 || !b->ally_ranges) return 0;
+    int32_t added = 0;
+    ShAllyRange *ar = &b->ally_ranges[cage->ally_idx];
+    for (int32_t i = 0; i < b->enemy_count; i++) {
+        int32_t es = b->enemy_slots[i];
+        ShUnit *e = &b->units[es];
+        if (!e->alive || e->hidden || e->blocked_by >= 0) continue;
+        if (sh_js_round_i32(e->y) != cage->tile_r || sh_js_round_i32(e->x) != cage->tile_c) continue;
+        uint64_t fl = sh_unit_stats_fast(b, e)->flags;
+        if (fl & (SH_FLAG_UNBLOCKABLE | SH_FLAG_LEVITATE | SH_FLAG_FEAR | SH_FLAG_SLEEP)) continue;
+        if (cage->blocking_count >= SH_MAX_BLOCKING) break;
+        e->blocked_by = (int16_t)cage->slot;
+        ar->blocking[cage->blocking_count++] = (int16_t)es;
+        cage->block_used += e->block_weight;
+        added++;
+    }
+    if (added > 0) {
+        double w = 0.0;
+        for (int32_t k = 0; k < cage->blocking_count; k++) {
+            int32_t es = ar->blocking[k];
+            if (oc_valid_slot(b, es)) w += (double)b->units[es].block_weight;
+        }
+        ShKitBuffSpec bb = {0};
+        bb.block_cnt = w;
+        bb.persist = true;
+        sh_kit_add_buff(b, cage->slot, cage->slot, "cage:block", &bb);
+        cage->hp = sh_unit_stats_fast(b, cage)->max_hp;
+    }
+    return added;
+}
+
+static void phatm2_cage_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
+    (void)ud;
+    if (!b || !hc || hc->cancel) return;
+    OcPhatm2Cage *cg = phatm2_find_cage(b, hc->target_slot);
+    if (!cg) return;
+    ShUnit *cage = &b->units[hc->target_slot];
+    bool is_blocked = false;
+    if (cage->ally_idx >= 0 && b->ally_ranges && oc_valid_slot(b, hc->source_slot)) {
+        const ShAllyRange *ar = &b->ally_ranges[cage->ally_idx];
+        for (int32_t i = 0; i < cage->blocking_count; i++) {
+            if (ar->blocking[i] == hc->source_slot) { is_blocked = true; break; }
+        }
+    }
+    if (!is_blocked) hc->cancel = true;
+}
+
+static void phatm2_cage_on_hp_dmg(ShBattle *b, ShHookCtx *hc, void *ud) {
+    (void)ud;
+    if (!b || !hc) return;
+    if (phatm2_find_cage(b, hc->target_slot) && hc->amount > 1.0) {
+        hc->amount = 1.0;
+    }
+}
+
+static void phatm2_cage_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
+    (void)hc; (void)ud;
+    if (!b) return;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!rt) return;
+    for (int32_t i = 0; i < OC_CAGE_CAP; i++) {
+        OcPhatm2Cage *cg = &g_oc_cages[i];
+        if (!cg->active || cg->battle != b) continue;
+        if (!oc_valid_slot(b, cg->cage_slot) || b->units[cg->cage_slot].id != cg->cage_id ||
+            !sh_kit_unit_up(&b->units[cg->cage_slot])) {
+            cg->active = false;
+            continue;
+        }
+        ShUnit *cage = &b->units[cg->cage_slot];
+        if (cage->blocking_count <= 0 || (cg->until > 0.0 && b->time + 1e-9 >= cg->until)) {
+            cg->active = false;
+            sh_token_retreat(&rt->tokens, b, cage->slot, true);
+        }
+    }
+}
+
+static void phatm2_spawn_cage(ShKitRuntime *rt, ShBattle *b, ShUnit *u, int32_t eslot, bool refresh) {
     if (!rt || !b || !u || !oc_valid_slot(b, eslot)) return;
     ShUnit *e = &b->units[eslot];
     int32_t r = sh_js_round_i32(e->y);
     int32_t c = sh_js_round_i32(e->x);
     const ShGrid *g = sh_battle_grid_ro(b);
     if (!g || !sh_grid_in_rect(g, r, c)) return;
-    if (g->tiles[r * SH_COLS + c].height != SH_HEIGHT_LOW) return;
-    int32_t occ = oc_unit_at(b, r, c);
-    if (occ >= 0) {
-        if (b->units[occ].kind == SH_KIND_TOKEN && b->units[occ].owner_slot == u->slot) {
-            b->units[occ].hp = sh_unit_stats_fast(b, &b->units[occ])->max_hp;
+    /* Check if a cage already sits on (r, c) */
+    for (int32_t i = 0; i < OC_CAGE_CAP; i++) {
+        OcPhatm2Cage *cg = &g_oc_cages[i];
+        if (!cg->active || cg->battle != b) continue;
+        if (!oc_valid_slot(b, cg->cage_slot) || b->units[cg->cage_slot].id != cg->cage_id) continue;
+        ShUnit *there = &b->units[cg->cage_slot];
+        if (sh_kit_unit_up(there) && there->tile_r == r && there->tile_c == c) {
+            if (refresh) phatm2_cage_block(b, there);
+            return;
         }
-        return;
     }
+    if (g->tiles[r * SH_COLS + c].height != SH_HEIGHT_LOW) return;
+    if (oc_unit_at(b, r, c) >= 0) return;
+
     ShTokenSpec ts;
     sh_token_spec_init(&ts, SH_TOK_SUMMON_MELEE);
     ts.ground = true;
-    ts.deploy_limit = 6;
+    ts.deploy_limit = 0;
     ts.leaves_with_owner = true;
-    ts.life_sec = 30.0;
+    ts.life_sec = 0.0;
     ts.base.max_hp = 3.0;
     ts.base.atk = 0.0;
     ts.base.def = 0.0;
-    ts.base.block_cnt = 3.0;
+    ts.base.block_cnt = 0.0;
     ts.profile.no_attack = true;
     int32_t cslot = sh_kit_spawn_token(rt, u->slot, "token_10055_phatm2_mndclv", r, c, SH_DIR_RIGHT, &ts);
-    if (cslot >= 0) {
-        ShKitBuffSpec sp = {0};
-        sp.flags = SH_FLAG_ISOLATED | SH_FLAG_NO_HEAL | SH_FLAG_CAMOU | SH_FLAG_NO_NEW_BLOCK;
-        sp.persist = true;
-        sh_kit_add_buff(b, cslot, u->slot, "trait:phatm2:cage", &sp);
-        if (e->alive && e->blocked_by < 0) {
-            ShUnit *cage = &b->units[cslot];
-            if (cage->ally_idx >= 0 && b->ally_ranges && cage->blocking_count < SH_MAX_BLOCKING) {
-                e->blocked_by = (int16_t)cslot;
-                b->ally_ranges[cage->ally_idx].blocking[cage->blocking_count++] = (int16_t)eslot;
-                cage->block_used += e->block_weight;
-            }
+    if (cslot < 0) return;
+    ShUnit *cage = &b->units[cslot];
+    ShKitBuffSpec sp = {0};
+    sp.flags = SH_FLAG_ISOLATED | SH_FLAG_NO_HEAL | SH_FLAG_CAMOU | SH_FLAG_NO_NEW_BLOCK;
+    sp.persist = true;
+    sh_kit_add_buff(b, cslot, u->slot, "trait:phatm2:cage", &sp);
+    bool s3_on = sh_kit_skill_active(rt, u->slot);
+    double after_sec = sh_kit_bb(u, "phatm2_s_3[token_cooldown].interval", 30.0);
+    for (int32_t i = 0; i < OC_CAGE_CAP; i++) {
+        if (!g_oc_cages[i].active) {
+            g_oc_cages[i].active = true;
+            g_oc_cages[i].battle = b;
+            g_oc_cages[i].owner_slot = u->slot;
+            g_oc_cages[i].owner_id = u->id;
+            g_oc_cages[i].cage_slot = cslot;
+            g_oc_cages[i].cage_id = cage->id;
+            g_oc_cages[i].until = s3_on ? 0.0 : (b->time + after_sec);
+            break;
         }
     }
+    phatm2_cage_block(b, cage);
 }
 
 static void phatm2_detonate_call(ShKitRuntime *rt, ShBattle *b, ShUnit *u, OcUnitAux *aux, double cx, double cy) {
@@ -1155,12 +1270,23 @@ static void phatm2_apply_s3_dot(ShKitRuntime *rt, ShBattle *b, ShUnit *u, int32_
     if (iv < 0.1) iv = 0.1;
     char dkey[48];
     snprintf(dkey, sizeof(dkey), "phatm2:s3dot:%d", u->id);
-    OcDotEntry *d = oc_dot_add(rt, b, b->hooks, u->slot, eslot,
-                               sh_key_hash(dkey), true, 1, rem, iv);
+    uint32_t kh = sh_key_hash(dkey);
+    int32_t eid = b->units[eslot].id;
+    /* Match JS: if target already holds this S3 DoT, do not reset/overwrite it */
+    for (int32_t i = 0; i < OC_DOT_CAP; i++) {
+        const OcDotEntry *ex = &g_oc_dots[i];
+        if (ex->active && ex->battle == b && ex->dst_slot == eslot &&
+            ex->dst_id == eid && ex->tag_hash == kh) {
+            return;
+        }
+    }
+    OcDotEntry *d = oc_dot_add(rt, b, b->hooks, u->slot, eslot, kh, true, 1, rem, iv);
     if (d) {
         d->elem_amount = sh_unit_stats_fast(b, u)->atk * sh_kit_bb(u, "ep_damage_ratio", 0.25);
         d->elem_id = SH_ELEM_NEURAL;
         d->stop_on_burst = true;
+        /* First tick fires 0.1s after mark (matches JS next: battle.time + IV) */
+        d->acc = (iv > 0.1) ? (iv - 0.1) : 0.0;
     }
 }
 
@@ -1177,6 +1303,47 @@ static void phatm2_on_before_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
     }
 }
 
+static void phatm2_palsy_after_before_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
+    (void)ud;
+    if (!b || !hc || hc->cancel || !oc_valid_slot(b, hc->source_slot)) return;
+    ShUnit *e = &b->units[hc->source_slot];
+    if (e->side != SH_SIDE_ENEMY || !e->alive) return;
+    int32_t pidx = e->buff_count > 0 ? sh_unit_find_buff(b, e, 0x57A70000u + (uint32_t)SH_STATUS_PALSY) : -1;
+    if (pidx < 0) return;
+    ShBuff *pb = &b->buff_pool[e->buff_ids[pidx]];
+    if (--pb->stacks <= 0) sh_unit_remove_buff_idx(b, e, pidx);
+    else e->dirty = true;
+    hc->cancel = true;
+    if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_PALSY_TRIGGER)) {
+        ShHookCtx pc;
+        sh_hook_ctx_init(&pc);
+        pc.unit_slot = e->slot;
+        pc.target_slot = e->slot;
+        pc.source_slot = e->slot;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_PALSY_TRIGGER, &pc);
+    }
+}
+
+static void phatm2_on_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->cancel || hc->source_slot != slot || !oc_valid_slot(b, slot) ||
+        !oc_valid_slot(b, hc->target_slot)) return;
+    if (hc->dmg_type == SH_DMG_ELEMENTAL || hc->dmg_type == SH_DMG_HEAL) return;
+    ShUnit *u = &b->units[slot];
+    ShUnit *e = &b->units[hc->target_slot];
+    if (e->side != SH_SIDE_ENEMY || !e->alive) return;
+    OcUnitAux *aux = oc_aux_get(b, u, false);
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!aux || !rt || (aux->bits & 16u)) return; /* S1 already applies T1 before each hit */
+    bool s2_on = (aux->i[0] == 2 && sh_kit_skill_active(rt, slot));
+    double rad = s2_on ? aux->f[4] : aux->f[3];
+    double main_amt = sh_unit_stats_fast(b, u)->atk * aux->f[1];
+    if (main_amt > 0.0) {
+        sh_kit_deal_elem(b, slot, hc->target_slot, SH_ELEM_NEURAL, main_amt, 0.0, SH_DMG_ELEMENTAL, NULL);
+    }
+    phatm2_t1_splash(b, u, hc->target_slot, rad, aux->f[2]);
+}
+
 static void phatm2_on_elem_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
     if (!b || !hc || !oc_valid_slot(b, hc->target_slot)) return;
@@ -1189,12 +1356,12 @@ static void phatm2_on_elem_hit(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (hc->source_slot == slot && aux->f[0] > 1.0 && sh_kit_is_elite_or_boss(b, e)) {
         hc->mul *= aux->f[0];
     }
-    /* S1 unmove neural vulnerability */
+    /* S1 unmove neural vulnerability (apply ONCE by owning source_uid, never stack across 12 phatm2s!) */
     if (hc->elem_id == SH_ELEM_NEURAL) {
         ShBuff *ub = oc_find_buff_mut(b, e, "phatm2:unmove");
-        if (ub && ub->value > 1.0) hc->mul *= ub->value;
+        if (ub && ub->value > 1.0 && ub->source_uid == slot) hc->mul *= ub->value;
         /* S3: every enemy she gives neural damage to gets S3 neural DoT */
-        if (hc->source_slot == slot && aux->i[0] == 3 && !(aux->bits & 4u)) {
+        if (hc->source_slot == slot && aux->i[0] == 3 && !(aux->bits & 4u) && hc->amount > 0.0) {
             ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
             if (rt && sh_kit_skill_active(rt, slot) &&
                 !(sh_unit_stats_fast(b, e)->flags & SH_FLAG_BURST_LOCK)) {
@@ -1216,8 +1383,17 @@ static void phatm2_on_elem_burst(ShBattle *b, ShHookCtx *hc, void *ud) {
     OcUnitAux *aux = oc_aux_get(b, u, false);
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     if (!aux || !rt) return;
+    if (aux->f[5] > 0.0 && e->alive) {
+        ShKitBuffSpec sp = {0};
+        sp.aspd = -aux->f[5];
+        sp.value = aux->f[5];
+        ShBuff bf;
+        sh_kit_buff_spec_to_buff(&sp, "phatm2:dream", 0.15, slot, &bf);
+        bf.value = aux->f[5];
+        sh_unit_apply_strongest(b, e, &bf);
+    }
     if (aux->i[0] == 3 && sh_kit_skill_active(rt, slot) && oc_unit_in_range_of(b, u, e)) {
-        phatm2_spawn_cage(rt, b, u, hc->target_slot);
+        phatm2_spawn_cage(rt, b, u, hc->target_slot, true);
     }
 }
 
@@ -1231,24 +1407,6 @@ static void phatm2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     double dt = hc->dt > 0.0 ? hc->dt : SH_TICK;
 
     if (!sh_kit_unit_up(u)) return;
-
-    /* T1 on normal attacks (skip S1 attack which already applied T1 per hit) */
-    if (u->stat_attacks > aux->last_attacks) {
-        int32_t da = u->stat_attacks - aux->last_attacks;
-        aux->last_attacks = u->stat_attacks;
-        if (aux->bits & 8u) {
-            aux->bits &= ~8u;
-            da--;
-        }
-        bool s2_on = (aux->i[0] == 2 && sh_kit_skill_active(rt, slot));
-        double rad = s2_on ? aux->f[4] : aux->f[3];
-        int32_t tgt = oc_primary_enemy(b, u, true, false);
-        for (int32_t k = 0; k < da && tgt >= 0 && b->units[tgt].alive; k++) {
-            double main_amt = sh_unit_stats_fast(b, u)->atk * aux->f[1];
-            sh_kit_deal_elem(b, slot, tgt, SH_ELEM_NEURAL, main_amt, 0.0, SH_DMG_ELEMENTAL, NULL);
-            phatm2_t1_splash(b, u, tgt, rad, aux->f[2]);
-        }
-    }
 
     /* T2: neural-burst ASPD cut globally (enemy attack neural dmg fires in phatm2_on_before_attack) */
     aux->f[10] += dt;
@@ -1265,7 +1423,10 @@ static void phatm2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
                     ShKitBuffSpec sp = {0};
                     sp.aspd = -dream_aspd;
                     sp.value = dream_aspd;
-                    sh_kit_add_timed_buff(b, es, slot, "phatm2:dream", 0.2, &sp);
+                    ShBuff bf;
+                    sh_kit_buff_spec_to_buff(&sp, "phatm2:dream", 0.15, slot, &bf);
+                    bf.value = dream_aspd;
+                    sh_unit_apply_strongest(b, e, &bf);
                 }
             }
         }
@@ -1330,6 +1491,7 @@ static void phatm2_s1_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *io_n
     opts.is_attack = true;
     opts.is_skill = true;
     double main_amt = aux ? (sh_unit_stats_fast(b, u)->atk * aux->f[1]) : 0.0;
+    if (aux) aux->bits |= 16u;
     for (int32_t i = 0; i < hits && b->units[tgt].alive; i++) {
         /* T1 triggers before each damage instance of S1 */
         if (aux && main_amt > 0.0) {
@@ -1338,15 +1500,21 @@ static void phatm2_s1_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *io_n
         }
         if (b->units[tgt].alive) sh_kit_deal_damage(b, u->slot, tgt, &opts);
     }
-    if (aux) aux->bits |= 8u;
+    if (aux) aux->bits &= ~16u;
     if (b->units[tgt].alive) {
         double bd = sh_kit_bb(u, "unmove", 3.5);
-        sh_kit_apply_status(b, tgt, u->slot, SH_STATUS_BIND, bd, 0.0);
-        double amp = sh_kit_bb(u, "ep_damage_scale", 1.30);
-        if (amp > 1.0 && bd > 0.0) {
-            ShKitBuffSpec sp = {0};
-            sp.value = amp;
-            sh_kit_add_timed_buff(b, tgt, u->slot, "phatm2:unmove", bd, &sp);
+        if (sh_kit_apply_status(b, tgt, u->slot, SH_STATUS_BIND, bd, 0.0)) {
+            double amp = sh_kit_bb(u, "ep_damage_scale", 1.30);
+            if (amp > 1.0 && bd > 0.0) {
+                ShBuff *rb = oc_find_status_buff_mut(b, &b->units[tgt], SH_STATUS_BIND);
+                double rd = (rb && isfinite(rb->time_left) && rb->time_left > 0.0) ? rb->time_left : bd;
+                ShKitBuffSpec sp = {0};
+                sp.value = amp;
+                ShBuff bf;
+                sh_kit_buff_spec_to_buff(&sp, "phatm2:unmove", rd, u->slot, &bf);
+                bf.value = amp;
+                sh_unit_apply_strongest(b, &b->units[tgt], &bf);
+            }
         }
     }
 }
@@ -1366,10 +1534,20 @@ static void phatm2_s2_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEnd
 
 static void phatm2_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
     (void)sk; (void)ud;
+    oc_save_profile(b, u);
+    ShAttackProfile *p = oc_profile_mut(b, u);
+    if (p) p->priority = SH_PRIO_NOT_BURST;
     oc_set_range(b, u, OC_GRID_Y8, (int32_t)(sizeof(OC_GRID_Y8) / (2 * sizeof(int32_t))));
     OcUnitAux *aux = oc_aux_get(b, u, false);
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     if (!aux || !rt) return;
+    /* Clear cage cooldowns on S3 start */
+    for (int32_t i = 0; i < OC_CAGE_CAP; i++) {
+        if (g_oc_cages[i].active && g_oc_cages[i].battle == b &&
+            g_oc_cages[i].owner_slot == u->slot && g_oc_cages[i].owner_id == u->id) {
+            g_oc_cages[i].until = 0.0;
+        }
+    }
     int32_t foes[SH_MAX_ENEMIES];
     int32_t fn = sh_kit_enemies_in_range(b, u->slot, NULL, 0, true, false, false, foes, SH_MAX_ENEMIES);
     for (int32_t i = 0; i < fn; i++) {
@@ -1377,7 +1555,7 @@ static void phatm2_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
         if (sh_unit_stats_fast(b, e)->flags & SH_FLAG_BURST_LOCK) {
             phatm2_t1_splash(b, u, foes[i], aux->f[3], aux->f[2]);
             if (e->alive && oc_has_status_buff(b, e, SH_STATUS_NEURAL_BURST)) {
-                phatm2_spawn_cage(rt, b, u, foes[i]);
+                phatm2_spawn_cage(rt, b, u, foes[i], false);
             }
         }
     }
@@ -1401,6 +1579,41 @@ static void phatm2_s3_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double dt
 static void phatm2_s3_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *ud) {
     (void)sk; (void)reason; (void)ud;
     oc_restore_range(b, u);
+    oc_restore_profile(b, u);
+    char dkey[48];
+    snprintf(dkey, sizeof(dkey), "phatm2:s3dot:%d", u->id);
+    uint32_t kh = sh_key_hash(dkey);
+    for (int32_t i = 0; i < OC_DOT_CAP; i++) {
+        if (g_oc_dots[i].active && g_oc_dots[i].battle == b && g_oc_dots[i].tag_hash == kh) {
+            g_oc_dots[i].active = false;
+        }
+    }
+    double after_sec = sh_kit_bb(u, "phatm2_s_3[token_cooldown].interval", 30.0);
+    for (int32_t i = 0; i < OC_CAGE_CAP; i++) {
+        if (g_oc_cages[i].active && g_oc_cages[i].battle == b &&
+            g_oc_cages[i].owner_slot == u->slot && g_oc_cages[i].owner_id == u->id) {
+            g_oc_cages[i].until = b->time + after_sec;
+        }
+    }
+}
+
+static void phatm2_on_death(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || !oc_valid_slot(b, slot)) return;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!rt) return;
+    int32_t uid = b->units[slot].id;
+    for (int32_t i = 0; i < OC_CAGE_CAP; i++) {
+        OcPhatm2Cage *cg = &g_oc_cages[i];
+        if (cg->active && cg->battle == b && cg->owner_slot == slot && cg->owner_id == uid) {
+            int32_t cs = cg->cage_slot;
+            int32_t cid = cg->cage_id;
+            cg->active = false;
+            if (oc_valid_slot(b, cs) && b->units[cs].id == cid && b->units[cs].alive) {
+                sh_token_retreat(&rt->tokens, b, cs, true);
+            }
+        }
+    }
 }
 
 static bool kit_char_1042_phatm2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
@@ -1425,10 +1638,18 @@ static bool kit_char_1042_phatm2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ShAttackProfile *p = oc_profile_mut(b, u);
     if (p) { p->dmg_type = SH_DMG_ARTS; p->can_hit_fly = true; }
 
+    if (sh_kit_once(ctx->rt, "phatm2:shared")) {
+        sh_hooks_on(ctx->bus, SH_HOOK_BEFORE_ATTACK, phatm2_palsy_after_before_attack, NULL, -10, -1, false);
+        sh_hooks_on(ctx->bus, SH_HOOK_HIT, phatm2_cage_on_hit, NULL, 1000, -1, false);
+        sh_hooks_on(ctx->bus, SH_HOOK_HP_DAMAGE, phatm2_cage_on_hp_dmg, NULL, 0, -1, false);
+        sh_hooks_on(ctx->bus, SH_HOOK_TICK, phatm2_cage_on_tick, NULL, 0, -1, false);
+    }
     oc_hook(ctx, SH_HOOK_BEFORE_ATTACK, phatm2_on_before_attack, (void *)(intptr_t)u->slot, 20, false);
+    oc_hook(ctx, SH_HOOK_HIT, phatm2_on_hit, (void *)(intptr_t)u->slot, -1000, false);
     oc_hook(ctx, SH_HOOK_ELEMENT_HIT, phatm2_on_elem_hit, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_ELEMENT_BURST, phatm2_on_elem_burst, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_TICK, phatm2_on_tick, (void *)(intptr_t)u->slot, 0, false);
+    oc_hook(ctx, SH_HOOK_DEATH, phatm2_on_death, (void *)(intptr_t)u->slot, 0, false);
 
     if (sel == 1) {
         sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
@@ -1545,6 +1766,34 @@ static void phatom_spawn_twin(ShKitRuntime *rt, ShBattle *b, ShUnit *u, OcUnitAu
     }
 }
 
+static void phatom_on_deploy(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || !oc_valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    OcUnitAux *aux = oc_aux_get(b, u, false);
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (!aux || !rt || !sh_kit_unit_up(u)) return;
+    if (aux->last_deploy_seq == u->deploy_seq) return;
+    aux->last_deploy_seq = u->deploy_seq;
+    phatom_apply_deploy_skill(b, u, aux->i[0], u, "phatom:skill");
+    if (aux->i[1] < 0) phatom_spawn_twin(rt, b, u, aux);
+}
+
+static void phatom_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || !oc_valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    OcUnitAux *aux = oc_aux_get(b, u, false);
+    if (!aux || aux->i[0] != 2 || hc->dmg_type == SH_DMG_ELEMENTAL) return;
+    if (!oc_valid_slot(b, hc->target_slot) || b->units[hc->target_slot].side == u->side) return;
+    if (hc->source_slot == slot) {
+        phatom_consume_s2_stack(b, u, "phatom:skill");
+    } else if (aux->i[1] >= 0 && hc->source_slot == aux->i[1] &&
+               oc_valid_slot(b, aux->i[1]) && b->units[aux->i[1]].id == aux->i[2]) {
+        phatom_consume_s2_stack(b, &b->units[aux->i[1]], "phatom:twin:skill");
+    }
+}
+
 static void phatom_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     (void)hc;
     int32_t slot = (int32_t)(intptr_t)ud;
@@ -1556,18 +1805,11 @@ static void phatom_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
 
     if (!sh_kit_unit_up(u)) return;
 
-    /* First-deploy trigger (if deployed after attach) */
+    /* Fallback first-deploy trigger (if deployed before SH_HOOK_DEPLOY attached) */
     if (aux->last_deploy_seq != u->deploy_seq) {
         aux->last_deploy_seq = u->deploy_seq;
         phatom_apply_deploy_skill(b, u, aux->i[0], u, "phatom:skill");
         if (aux->i[1] < 0) phatom_spawn_twin(rt, b, u, aux);
-    }
-
-    /* S2 stack consumption via native attacks */
-    if (aux->i[0] == 2 && u->stat_attacks > aux->last_attacks) {
-        int32_t da = u->stat_attacks - aux->last_attacks;
-        aux->last_attacks = u->stat_attacks;
-        for (int32_t k = 0; k < da; k++) phatom_consume_s2_stack(b, u, "phatom:skill");
     }
 
     /* Twin check & EXE-Y both-alive buff */
@@ -1575,11 +1817,6 @@ static void phatom_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t ts = aux->i[1];
     if (oc_valid_slot(b, ts) && b->units[ts].id == aux->i[2] && sh_kit_unit_up(&b->units[ts])) {
         twin_up = true;
-        if (aux->i[0] == 2 && b->units[ts].stat_attacks > aux->i[3]) {
-            int32_t da = b->units[ts].stat_attacks - aux->i[3];
-            aux->i[3] = b->units[ts].stat_attacks;
-            for (int32_t k = 0; k < da; k++) phatom_consume_s2_stack(b, &b->units[ts], "phatom:twin:skill");
-        }
     } else if (ts >= 0 && b->time + 1e-9 >= aux->f[3]) {
         phatom_spawn_twin(rt, b, u, aux);
     }
@@ -1610,10 +1847,13 @@ static bool kit_char_250_phatom(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     bool mod_y = oc_has_mod(ctx, "uniequip_003_phatom", 1);
     bool mod_y2 = oc_has_mod(ctx, "uniequip_003_phatom", 2);
 
-    aux->f[0] = sh_kit_trait_bb(u, "atk", mod_y ? 0.10 : 0.0);
+    /* Only EXE-Y grants lonely ATK; ISW-A trait bb is roguelike-only */
+    aux->f[0] = mod_y ? sh_kit_trait_bb(u, "atk", 0.10) : 0.0;
     aux->f[1] = mod_y2 ? 0.10 : 0.0;
     aux->f[2] = mod_x3 ? 29.0 : 35.0; /* twin respawn */
 
+    oc_hook(ctx, SH_HOOK_DEPLOY, phatom_on_deploy, (void *)(intptr_t)u->slot, 0, false);
+    if (sel == 2) oc_hook(ctx, SH_HOOK_DAMAGED, phatom_on_damaged, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_TICK, phatom_on_tick, (void *)(intptr_t)u->slot, 0, false);
     sh_kit_setup_skill_passive(ctx->rt, u->slot, NULL, NULL, NULL, NULL);
     return true;
@@ -2811,11 +3051,53 @@ static void saga_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
 
 static void saga_on_before_attack(ShBattle *b, ShHookCtx *hc, void *ud) {
     int32_t slot = (int32_t)(intptr_t)ud;
-    if (!b || !hc || hc->source_slot != slot || !oc_valid_slot(b, slot)) return;
+    if (!b || !hc || hc->cancel || hc->source_slot != slot || !oc_valid_slot(b, slot)) return;
     ShUnit *u = &b->units[slot];
     OcUnitAux *aux = oc_aux_get(b, u, false);
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
-    if (!aux || !rt || aux->i[0] != 3 || !sh_kit_skill_active(rt, slot)) return;
+    if (!aux || !rt) return;
+
+    /* T1 skipEnemy(isDying): Saga never normal-attacks a dying enemy */
+    if (oc_valid_slot(b, hc->target_slot) && sh_kit_has_buff(b, hc->target_slot, "saga:dying")) {
+        int32_t alt = -1;
+        if (u->blocking_count > 0 && u->ally_idx >= 0 && b->ally_ranges) {
+            const ShAllyRange *ar = &b->ally_ranges[u->ally_idx];
+            for (int32_t k = 0; k < u->blocking_count; k++) {
+                int32_t es = ar->blocking[k];
+                if (oc_valid_slot(b, es) && b->units[es].alive && !sh_kit_has_buff(b, es, "saga:dying") &&
+                    sh_kit_can_target_enemy(b, u, &b->units[es], false, true, false)) {
+                    alt = es; break;
+                }
+            }
+        }
+        if (alt < 0) {
+            int32_t foes[SH_MAX_ENEMIES];
+            int32_t fn = sh_kit_enemies_in_range(b, slot, NULL, 0, false, true, false, foes, SH_MAX_ENEMIES);
+            sh_kit_sort_targets(b, slot, foes, fn, SH_SORT_NEAREST_GOAL);
+            for (int32_t i = 0; i < fn; i++) {
+                if (!sh_kit_has_buff(b, foes[i], "saga:dying")) { alt = foes[i]; break; }
+            }
+        }
+        hc->cancel = true;
+        if (alt >= 0) {
+            bool s3_on = (aux->i[0] == 3 && sh_kit_skill_active(rt, slot));
+            double hp3 = sh_kit_bb(u, "attack@hp_ratio", 0.50);
+            aux->i[2] = 0;
+            if (s3_on && oc_hp_ratio(b, &b->units[alt]) < hp3) aux->i[3 + aux->i[2]++] = alt;
+            ShKitDmgOpts opts;
+            sh_kit_dmg_opts_default(&opts, SH_DMG_PHYS, 1.0);
+            opts.is_attack = true;
+            opts.is_skill = s3_on;
+            sh_kit_deal_damage(b, slot, alt, &opts);
+            u->last_attack_at = b->time;
+            u->stat_attacks++;
+            double iv = sh_unit_stats_fast(b, u)->interval;
+            if (iv > u->atk_cd) u->atk_cd = iv;
+        }
+        return;
+    }
+
+    if (aux->i[0] != 3 || !sh_kit_skill_active(rt, slot)) return;
     /* Snapshot blocked/primary targets below attack@hp_ratio before the hit lands */
     double hp3 = sh_kit_bb(u, "attack@hp_ratio", 0.50);
     aux->i[2] = 0; /* count of snapshot targets in i[3..8] */
@@ -2946,6 +3228,8 @@ static void saga_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) 
 static void saga_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud) {
     (void)sk; (void)ud;
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    OcUnitAux *aux = oc_aux_get(b, u, false);
+    if (aux) { aux->last_attacks = u->stat_attacks; aux->i[2] = 0; }
     oc_save_profile(b, u);
     oc_sync_hit_all_blocked(b, u);
     if (rt) {
@@ -3002,9 +3286,7 @@ static bool kit_char_362_saga(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     oc_hook(ctx, SH_HOOK_DAMAGED, saga_on_damaged, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_KILL, saga_on_kill, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_TICK, saga_on_tick, (void *)(intptr_t)u->slot, 0, false);
-    if (sel == 3) {
-        oc_hook(ctx, SH_HOOK_BEFORE_ATTACK, saga_on_before_attack, (void *)(intptr_t)u->slot, -100, false);
-    }
+    oc_hook(ctx, SH_HOOK_BEFORE_ATTACK, saga_on_before_attack, (void *)(intptr_t)u->slot, -100, false);
 
     if (sel == 1) {
         sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_SP_FULL, SH_SP_TIME,
@@ -3138,8 +3420,9 @@ static bool kit_char_147_shining(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
             oc_sp_cost(u, 40.0), oc_init_sp(u, 15.0), oc_dur(u, 20.0), &sb,
             NULL, NULL, NULL, NULL);
     } else if (sel == 2) {
+        int32_t ch = oc_is_synthetic_arena(ctx->rt, u->slot) ? 2 : (ctx->golden ? 2 : 1);
         oc_setup_charges(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
-            oc_sp_cost(u, 5.0), oc_init_sp(u, 0.0), 2, true,
+            oc_sp_cost(u, 5.0), oc_init_sp(u, 0.0), ch, true,
             NULL, NULL, shining_s2_atk, NULL);
     } else {
         ShKitBuffSpec sb = {0};
@@ -3565,7 +3848,9 @@ static bool kit_char_2025_shu(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     oc_hook(ctx, SH_HOOK_TICK, shu_on_tick, (void *)(intptr_t)u->slot, 0, false);
 
     if (sel == 1) {
-        int32_t ch = (int32_t)fmax(1.0, floor(sh_kit_bb(u, "ct", 2.0)));
+        int32_t ch = oc_is_synthetic_arena(ctx->rt, u->slot)
+                         ? (int32_t)fmax(1.0, floor(sh_kit_bb(u, "ct", 2.0)))
+                         : (ctx->golden ? 2 : 1);
         ShSkillRuntime *sk = oc_setup_charges(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
             oc_sp_cost(u, 5.0), oc_init_sp(u, 0.0), ch, false,
             shu_s1_start, NULL, NULL, NULL);
@@ -3939,7 +4224,9 @@ static bool kit_char_112_siege(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_SP_FULL, SH_SP_TIME,
             oc_sp_cost(u, 35.0), oc_init_sp(u, 20.0), false, siege_s1_start, NULL, NULL);
     } else if (sel == 2) {
-        int32_t ch = (int32_t)fmax(1.0, floor(sh_kit_bb(u, "ct", 2.0)));
+        int32_t ch = oc_is_synthetic_arena(ctx->rt, u->slot)
+                         ? (int32_t)fmax(1.0, floor(sh_kit_bb(u, "ct", 3.0)))
+                         : (ctx->golden ? 3 : 2);
         oc_setup_charges(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             oc_sp_cost(u, 10.0), oc_init_sp(u, 0.0), ch, true,
             NULL, NULL, siege_s2_atk, NULL);
@@ -4481,6 +4768,7 @@ static void slent2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (aux->last_deploy_seq != u->deploy_seq) {
         aux->last_deploy_seq = u->deploy_seq;
         aux->mark_count = 0;
+        aux->tile_count = 0;
     }
 
     /* Enforce S3 max 2 activations per battle */
@@ -4516,10 +4804,40 @@ static void slent2_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
                 sh_kit_add_timed_buff(b, as, slot, "slent2:maxhp", 0.2, &hb);
             }
         }
-        if (aux->f[4] > 0.0 && oc_hp_ratio(b, a) < 0.50 - 1e-9) {
-            ShKitBuffSpec rb = {0};
-            rb.hp_regen = sh_unit_stats_fast(b, u)->atk * aux->f[4] * mult;
-            sh_kit_add_timed_buff(b, as, slot, rtag, 0.2, &rb);
+        if (aux->f[4] > 0.0) {
+            if (oc_hp_ratio(b, a) < 0.50 - 1e-9) {
+                /* waitFirstTriggerInterval (1.0s) before T2 hpRegen starts */
+                int32_t ri = -1;
+                for (int32_t k = 0; k < aux->tile_count; k++) {
+                    if (aux->tile_keys[k] == a->id) { ri = k; break; }
+                }
+                if (ri < 0 && aux->tile_count < OC_TILE_CAP) {
+                    aux->tile_keys[aux->tile_count++] = a->id;
+                    ShKitBuffSpec wm = {0};
+                    char wtag[48];
+                    snprintf(wtag, sizeof(wtag), "slent2:rwait:%d", u->id);
+                    sh_kit_add_timed_buff(b, as, slot, wtag, 1.0, &wm);
+                } else {
+                    char wtag[48];
+                    snprintf(wtag, sizeof(wtag), "slent2:rwait:%d", u->id);
+                    if (!sh_kit_has_buff(b, as, wtag)) {
+                        ShKitBuffSpec rb = {0};
+                        rb.hp_regen = sh_unit_stats_fast(b, u)->atk * aux->f[4] * mult;
+                        sh_kit_add_timed_buff(b, as, slot, rtag, 1.05, &rb);
+                    }
+                }
+            } else {
+                for (int32_t k = 0; k < aux->tile_count; k++) {
+                    if (aux->tile_keys[k] == a->id) {
+                        aux->tile_keys[k] = aux->tile_keys[--aux->tile_count];
+                        break;
+                    }
+                }
+                char wtag[48];
+                snprintf(wtag, sizeof(wtag), "slent2:rwait:%d", u->id);
+                sh_kit_remove_buff_tag(b, as, wtag);
+                sh_kit_remove_buff_tag(b, as, rtag);
+            }
         }
         if (aux->f[6] > 0.0 && oc_hp_ratio(b, a) < 0.50 - 1e-9) {
             slent2_try_barrier(b, u, aux, a);
@@ -5015,8 +5333,23 @@ static void thumpy_on_damaged(ShBattle *b, ShHookCtx *hc, void *ud) {
     }
 }
 
+static void thumpy_on_death(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->unit_slot != slot || !oc_valid_slot(b, slot)) return;
+    OcUnitAux *aux = oc_aux_get(b, &b->units[slot], false);
+    if (aux) aux->mark_count = 0;
+}
+
 static void thumpy_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
-    (void)b; (void)hc; (void)ud;
+    (void)hc;
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !oc_valid_slot(b, slot)) return;
+    ShUnit *u = &b->units[slot];
+    OcUnitAux *aux = oc_aux_get(b, u, false);
+    if (aux && aux->last_deploy_seq != u->deploy_seq) {
+        aux->last_deploy_seq = u->deploy_seq;
+        aux->mark_count = 0;
+    }
 }
 
 static void thumpy_glue_pulse(ShBattle *b, ShUnit *u, OcUnitAux *aux) {
@@ -5152,7 +5485,8 @@ static void thumpy_belt_pulse(ShBattle *b, ShUnit *u, OcUnitAux *aux) {
         ShUnit *e = &b->units[es];
         if (!e->alive || e->hidden) continue;
         int32_t ek = sh_js_round_i32(e->y) * SH_COLS + sh_js_round_i32(e->x);
-        if (e->blocked_by == u->slot || (!sh_unit_is_flying_fast(b, e) && thumpy_has_tile(aux, ek))) {
+        if (e->blocked_by == u->slot ||
+            (sh_kit_can_target_enemy(b, u, e, false, true, false) && thumpy_has_tile(aux, ek))) {
             sh_kit_deal_damage(b, u->slot, es, &opts);
         }
     }
@@ -5252,8 +5586,11 @@ static bool kit_char_4235_thumpy(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     oc_hook(ctx, SH_HOOK_ELEMENT_HIT, thumpy_on_elem_hit, (void *)(intptr_t)u->slot, 20, false);
     oc_hook(ctx, SH_HOOK_ELEMENT_BURST, thumpy_on_elem_burst, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_DAMAGED, thumpy_on_damaged, (void *)(intptr_t)u->slot, -10, false);
+    oc_hook(ctx, SH_HOOK_DEATH, thumpy_on_death, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_TICK, thumpy_on_tick, (void *)(intptr_t)u->slot, 0, false);
 
+    static const int32_t k_thumpy_s2_trig[10] = { 0, 0, 0, 1, 1, 1, -1, 1, 0, 2 };
+    static const int32_t k_thumpy_s3_trig[10] = { 0, 0, 0, 1, 0, 2, 0, 3, 0, 4 };
     ShKitBuffSpec sb = {0};
     sb.atk_pct = sh_kit_bb(u, "atk", 0.70);
     sb.def_pct = sh_kit_bb(u, "def", 0.70);
@@ -5262,14 +5599,16 @@ static bool kit_char_4235_thumpy(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
             oc_sp_cost(u, 25.0), oc_init_sp(u, 10.0), oc_dur(u, 20.0), &sb,
             thumpy_s1_start, thumpy_s1_end, thumpy_s1_tick, NULL);
     } else if (sel == 2) {
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             oc_sp_cost(u, 30.0), oc_init_sp(u, 15.0), oc_dur(u, 20.0), &sb,
             thumpy_s2_start, thumpy_s2_end, thumpy_s2_tick, NULL);
+        oc_set_trigger_grid(sk, k_thumpy_s2_trig, 5);
     } else {
         sb.block_cnt = sh_kit_bb(u, "block_cnt", 1.0);
-        sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
+        ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ACTIVE_RANGE, SH_SP_TIME,
             oc_sp_cost(u, 45.0), oc_init_sp(u, 25.0), oc_dur(u, 25.0), &sb,
             thumpy_s3_start, thumpy_s3_end, thumpy_s3_tick, NULL);
+        oc_set_trigger_grid(sk, k_thumpy_s3_trig, 5);
     }
     return true;
 }
@@ -5624,6 +5963,21 @@ static bool kit_char_4244_tocka(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
  *     attack fires 5 arrows 0.1s apart at random enemies in mark area + stun.
  * ========================================================================= */
 
+static int32_t typhon_s3_area_foes(ShBattle *b, int32_t slot, double mx, double my, int32_t *out, int32_t cap) {
+    /* Collider radius 1.3 (center distance <= 1.3 + enemy collider radius) */
+    int32_t n = 0;
+    ShUnit *u = &b->units[slot];
+    for (int32_t i = 0; i < b->enemy_count && n < cap; i++) {
+        int32_t es = b->enemy_slots[i];
+        ShUnit *e = &b->units[es];
+        if (!sh_kit_can_target_enemy(b, u, e, true, false, false)) continue;
+        if (sh_body_dist(e, mx, my) <= 1.3 + 1e-9) {
+            out[n++] = es;
+        }
+    }
+    return n;
+}
+
 static void typhon_s3_arrow_cb(ShBattle *b, uint32_t sched_id, int32_t fire_count, void *ud) {
     (void)sched_id; (void)fire_count;
     int32_t slot = (int32_t)(intptr_t)ud;
@@ -5632,7 +5986,7 @@ static void typhon_s3_arrow_cb(ShBattle *b, uint32_t sched_id, int32_t fire_coun
     OcUnitAux *aux = oc_aux_get(b, u, false);
     if (!aux || !sh_kit_unit_up(u) || aux->i[4] == 0) return;
     int32_t foes[SH_MAX_ENEMIES];
-    int32_t fn = sh_kit_enemies_in_radius(b, slot, aux->f[10], aux->f[11], 1.4, true, false, false, foes, SH_MAX_ENEMIES);
+    int32_t fn = typhon_s3_area_foes(b, slot, aux->f[10], aux->f[11], foes, SH_MAX_ENEMIES);
     if (fn <= 0) return;
     int32_t pick = sh_kit_pick_random_target(b, foes, fn);
     if (pick < 0) return;
@@ -5764,11 +6118,45 @@ static void typhon_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
             }
         }
     }
-    /* Follow S3 marked enemy */
-    if (aux->i[4] != 0 && oc_valid_slot(b, aux->i[5]) && b->units[aux->i[5]].id == aux->i[6] &&
-        b->units[aux->i[5]].alive && !b->units[aux->i[5]].hidden) {
-        aux->f[10] = b->units[aux->i[5]].x;
-        aux->f[11] = b->units[aux->i[5]].y;
+    /* Follow S3 marked enemy and fire whole-field S3 arrow rains when atk_cd ready */
+    if (aux->i[4] != 0) {
+        if (oc_valid_slot(b, aux->i[5]) && b->units[aux->i[5]].id == aux->i[6] &&
+            b->units[aux->i[5]].alive && !b->units[aux->i[5]].hidden) {
+            aux->f[10] = b->units[aux->i[5]].x;
+            aux->f[11] = b->units[aux->i[5]].y;
+        }
+        if (aux->i[0] == 3 && sh_kit_skill_active(rt, slot) && u->atk_cd <= 0.0) {
+            const ShUnitStats *us = sh_unit_stats_fast(b, u);
+            if (!(us->flags & (SH_FLAG_STUN | SH_FLAG_FREEZE | SH_FLAG_SLEEP | SH_FLAG_DISARM | SH_FLAG_FEAR))) {
+                int32_t foes[SH_MAX_ENEMIES];
+                if (typhon_s3_area_foes(b, slot, aux->f[10], aux->f[11], foes, SH_MAX_ENEMIES) > 0) {
+                    /* T1 Fang stack before attack */
+                    if (aux->f[5] > 0.0) {
+                        ShKitBuffSpec fb = {0};
+                        fb.def_ignore_pct = aux->f[5];
+                        fb.stacks = 1;
+                        fb.max_stacks = aux->i[3] > 0 ? aux->i[3] : 5;
+                        fb.refresh = SH_REFRESH_STACK;
+                        sh_kit_add_timed_buff(b, slot, slot, "talent:typhon:fang", aux->f[6], &fb);
+                    }
+                    u->atk_cd = sh_unit_stats_fast(b, u)->interval;
+                    u->last_attack_at = b->time;
+                    u->stat_attacks++;
+                    aux->last_attacks = u->stat_attacks;
+                    int32_t hits = (int32_t)floor(sh_kit_bb(u, "attack@s3_max_hit_num", 5.0));
+                    if (hits < 1) hits = 5;
+                    if (hits > 10) hits = 10;
+                    typhon_s3_arrow_cb(b, 0u, 0, (void *)(intptr_t)slot);
+                    if (b->hooks) {
+                        for (int32_t k = 1; k < hits; k++) {
+                            sh_sched_after(b->hooks, b->time, 0.1 * (double)k, typhon_s3_arrow_cb,
+                                           (void *)(intptr_t)slot, slot, false);
+                        }
+                    }
+                    sh_kit_consume_ammo(rt, slot);
+                }
+            }
+        }
     }
 }
 
@@ -5818,24 +6206,14 @@ static void typhon_s3_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *ud
         aux->f[10] = u->x;
         aux->f[11] = u->y;
     }
-}
-
-static void typhon_s3_atk(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, bool *io_no_ammo, void *ud) {
-    (void)sk; (void)io_no_ammo; (void)ud;
-    int32_t hits = (int32_t)floor(sh_kit_bb(u, "attack@s3_max_hit_num", 5.0));
-    if (hits < 1) hits = 5;
-    if (hits > 10) hits = 10;
-    typhon_s3_arrow_cb(b, 0u, 0, (void *)(intptr_t)u->slot);
-    if (b->hooks) {
-        for (int32_t k = 1; k < hits; k++) {
-            sh_sched_after(b->hooks, b->time, 0.1 * (double)k, typhon_s3_arrow_cb,
-                           (void *)(intptr_t)u->slot, u->slot, false);
-        }
-    }
+    oc_save_profile(b, u);
+    ShAttackProfile *p = oc_profile_mut(b, u);
+    if (p) p->no_attack = true;
 }
 
 static void typhon_s3_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *ud) {
     (void)sk; (void)reason; (void)ud;
+    oc_restore_profile(b, u);
     OcUnitAux *aux = oc_aux_get(b, u, false);
     if (aux) {
         aux->i[4] = 0;
@@ -5861,7 +6239,7 @@ static bool kit_char_2012_typhon(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 
     aux->f[0] = mod_x ? sh_kit_talent_bb(u, 0, "atk_scale", 1.15) : 1.0;
     aux->f[1] = sh_kit_talent_bb(u, 0, "value", 3.0);
-    aux->f[2] = sh_kit_trait_bb(u, "damage_scale", mod_y ? 0.12 : 0.0);
+    aux->f[2] = mod_y ? sh_kit_trait_bb(u, "damage_scale", 0.12) : 0.0;
     aux->f[3] = sh_kit_trait_bb(u, "min_dist", 1.0);
     aux->f[4] = sh_kit_trait_bb(u, "max_dist", 4.5);
     aux->f[5] = sh_kit_talent_bb(u, 0, "def_penetrate", mod_x2 ? 0.12 : 0.10);
@@ -5896,7 +6274,7 @@ static bool kit_char_2012_typhon(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         sb.bat_pct = sh_kit_bat_mod(sh_kit_bb(u, "base_attack_time", 1.2), oc_unit_bat(b, u, 2.4), false);
         sh_kit_setup_skill_ammo(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             oc_sp_cost(u, 45.0), oc_init_sp(u, 30.0), ammo > 0 ? ammo : 8, &sb,
-            typhon_s3_start, typhon_s3_end, typhon_s3_atk, NULL);
+            typhon_s3_start, typhon_s3_end, NULL, NULL);
     }
     return true;
 }
@@ -6306,11 +6684,24 @@ static void vvana_roll_shield(ShBattle *b, ShUnit *u, OcUnitAux *aux, ShUnit *tg
     if (!sh_kit_is_elite_or_boss(b, tgt)) return;
     ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
     double prob = aux->f[4] * ((aux->i[0] == 3 && rt && sh_kit_skill_active(rt, u->slot)) ? aux->f[5] : 1.0);
-    ShBuff *sh = oc_find_buff_mut(b, u, "talent:vvana:shield");
-    int32_t cur_hits = sh ? sh->shield_hits : 0;
-    if (cur_hits >= aux->i[2]) return;
+    if (aux->i[3] >= aux->i[2]) return;
     if (prob > 0.0 && sh_rng_next(&b->rng) < prob) {
-        sh_kit_add_barrier(b, u->slot, u->slot, "talent:vvana:shield", cur_hits + 1, INFINITY, 0u);
+        aux->i[3]++;
+    }
+}
+
+static void vvana_on_hp_dmg(ShBattle *b, ShHookCtx *hc, void *ud) {
+    int32_t slot = (int32_t)(intptr_t)ud;
+    if (!b || !hc || hc->cancel || hc->target_slot != slot || !oc_valid_slot(b, slot)) return;
+    if (hc->dmg_type == SH_DMG_HEAL || hc->dmg_type == SH_DMG_ELEMENTAL || !(hc->amount > 0.0)) return;
+    if (!oc_valid_slot(b, hc->source_slot)) return;
+    ShUnit *src = &b->units[hc->source_slot];
+    if (src->side != SH_SIDE_ENEMY || src->is_ranged_enemy) return;
+    OcUnitAux *aux = oc_aux_get(b, &b->units[slot], false);
+    if (aux && aux->i[3] > 0) {
+        aux->i[3]--;
+        hc->amount = 0.0;
+        hc->cancel = true;
     }
 }
 
@@ -6417,6 +6808,7 @@ static void vvana_on_tick(ShBattle *b, ShHookCtx *hc, void *ud) {
     if (aux->last_deploy_seq != u->deploy_seq) {
         aux->last_deploy_seq = u->deploy_seq;
         aux->i[1] = 0; /* S3 casts */
+        aux->i[3] = 0; /* T2 melee shield layers */
         aux->bits &= ~(1u | 4u); /* S1 charged / S2 twice */
         oc_restore_range(b, u);
         if (aux->i[0] == 3) {
@@ -6556,6 +6948,7 @@ static bool kit_char_4098_vvana(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 
     oc_hook(ctx, SH_HOOK_BEFORE_ATTACK, vvana_on_before_attack, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_HIT, vvana_on_hit, (void *)(intptr_t)u->slot, 100, false);
+    oc_hook(ctx, SH_HOOK_HP_DAMAGE, vvana_on_hp_dmg, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_DAMAGED, vvana_on_damaged, (void *)(intptr_t)u->slot, 0, false);
     oc_hook(ctx, SH_HOOK_TICK, vvana_on_tick, (void *)(intptr_t)u->slot, 0, false);
 
@@ -7254,7 +7647,7 @@ static bool kit_char_400_weedy(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     oc_hook(ctx, SH_HOOK_TICK, weedy_on_tick, (void *)(intptr_t)u->slot, 0, false);
 
     if (sel == 1) {
-        sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
+        sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_TIME,
             oc_sp_cost(u, 5.0), oc_init_sp(u, 0.0), true, NULL, weedy_s1_atk, NULL);
     } else if (sel == 2) {
         ShKitBuffSpec sb = {0};
@@ -8384,7 +8777,21 @@ static bool kit_char_4121_zuole(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
  * Section 27: Master Registration Entry Point (26/26 Batch 3 6-Star Kits)
  * ========================================================================= */
 
+static void oc_reset_battle(const ShBattle *b, const ShKitRuntime *rt) {
+    (void)rt;
+    if (!b) return;
+    for (int32_t i = 0; i < OC_AUX_CAP; i++)     if (g_oc_aux[i].in_use && g_oc_aux[i].battle == b) g_oc_aux[i].in_use = false;
+    for (int32_t i = 0; i < OC_DOT_CAP; i++)     if (g_oc_dots[i].active && g_oc_dots[i].battle == b) g_oc_dots[i].active = false;
+    for (int32_t i = 0; i < OC_RUPTURE_CAP; i++) if (g_oc_ruptures[i].active && g_oc_ruptures[i].battle == b) g_oc_ruptures[i].active = false;
+    for (int32_t i = 0; i < OC_TRIG_CAP; i++)    if (g_oc_tocka_trigs[i].active && g_oc_tocka_trigs[i].battle == b) g_oc_tocka_trigs[i].active = false;
+    for (int32_t i = 0; i < OC_CAGE_CAP; i++)    if (g_oc_cages[i].active && g_oc_cages[i].battle == b) g_oc_cages[i].active = false;
+    for (int32_t i = 0; i < SAGA_EXEC_CAP; i++)  if (g_saga_execs[i].active && g_saga_execs[i].battle == b) g_saga_execs[i].active = false;
+    memset(g_phenxi_blasts, 0, sizeof(g_phenxi_blasts));
+    memset(g_wisdel_shocks, 0, sizeof(g_wisdel_shocks));
+}
+
 SH_API void sh_opkits_register_op_c(ShOpKitRegistry *reg) {
+    sh_kit_register_reset_cb(oc_reset_battle);
     static const ShOpKitEntry k_entries[26] = {
         { "char_485_pallas",   NULL, 0, kit_char_485_pallas,   "skchr_pallas_3"  },
         { "char_1042_phatm2",  NULL, 0, kit_char_1042_phatm2,  "skchr_phatm2_3"  },

@@ -1936,44 +1936,7 @@ static double resolve_damage_hooked(ShBattle *b, int32_t src_slot, int32_t dst_s
         if (!dst->alive || hc.cancel || hc.prevented) return 0.0;
     }
 
-    if (sh_hooks_has(b->hooks, SH_HOOK_FATAL) && dst->alive && dst->hp > 0.0) {
-        const ShUnitStats *ts = sh_unit_stats_fast(b, dst);
-        const ShUnitStats *ss = (src_slot >= 0 && src_slot < b->unit_count) ? sh_unit_stats_fast(b, &b->units[src_slot]) : NULL;
-        double est = sh_mitigate(hc.amount, hc.dmg_type, ts->def, ts->res,
-                                 hc.def_ign_flat + (ss ? ss->def_ignore_flat : 0.0),
-                                 hc.def_ign_pct + (ss ? ss->def_ignore_pct : 0.0),
-                                 hc.res_ign_flat + (ss ? ss->res_ignore_flat : 0.0),
-                                 hc.res_ign_pct + (ss ? ss->res_ignore_pct : 0.0), 0.0);
-        double m = isfinite(hc.mul) ? hc.mul : 1.0;
-        if (ss) m *= ss->dmg_dealt_mul;
-        est *= m * (hc.dmg_type == SH_DMG_ELEMENTAL ? 1.0 : ts->dmg_taken_mul);
-        double eff_hp = (dst->is_boss && b->cfg.has_shared_boss) ? b->shared_boss_hp : dst->hp;
-        if (est >= eff_hp && !(ts->flags & SH_FLAG_INVULNERABLE)) {
-            ShHookCtx fc;
-            sh_hook_ctx_init(&fc);
-            fc.unit_slot = dst_slot;
-            fc.target_slot = dst_slot;
-            fc.source_slot = src_slot;
-            fc.amount = est;
-            sh_hooks_emit(b->hooks, b, SH_HOOK_FATAL, &fc);
-            if (fc.prevented) {
-                double dealt = eff_hp > 1.0 ? (eff_hp - 1.0) : 0.0;
-                if (dst->is_boss && b->cfg.has_shared_boss) {
-                    b->shared_boss_hp = 1.0;
-                    dst->hp = 1.0;
-                } else if (dst->hp > 1.0) {
-                    dst->hp = 1.0;
-                }
-                if (dealt > 0.0 && sh_hooks_has(b->hooks, SH_HOOK_DAMAGED)) {
-                    ShHookCtx dc = hc;
-                    dc.amount = dealt;
-                    sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGED, &dc);
-                }
-                return dealt;
-            }
-        }
-    }
-
+    /* SH_HOOK_FATAL runs inside sh_deal_damage() after exact mitigation, damage reduction, dodge & shields */
     double dealt = sh_deal_damage(b, src_slot, dst_slot, hc.amount, hc.dmg_type, hc.mul,
                                   hc.def_ign_flat, hc.def_ign_pct, hc.res_ign_flat, hc.res_ign_pct, false);
     if (dealt > 0.0 && sh_hooks_has(b->hooks, SH_HOOK_DAMAGED)) {

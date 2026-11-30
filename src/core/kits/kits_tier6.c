@@ -12,6 +12,8 @@
 #include <string.h>
 
 extern void sh_battle_kill_unit(ShBattle *b, int32_t unit_slot, int32_t killer_slot);
+extern bool sh_csys_unit_has_bond(const ShBattle *b, int32_t slot, int32_t bond_id);
+#define T6_BOND_LATERANO 4 /* SH_FBOND_LATERANO */
 
 /* =========================================================================
  * Constants & Standard Offset Grids
@@ -424,6 +426,7 @@ typedef struct T6UnitData {
                 int32_t tgt_id;
             } gap_pend[16];
             bool in_gap;
+            bool in_rider;
         } qiubai;
 
         struct {
@@ -787,7 +790,8 @@ static void t6_emit_ammo_used(ShBattle *b, ShHookBus *bus, int32_t unit_slot, in
     sh_hooks_emit(bus, b, SH_HOOK_AMMO_USED, &ac);
 }
 
-static bool t6_is_laterano(const ShKitRuntime *rt, int32_t slot) {
+static bool t6_is_laterano(const ShBattle *b, const ShKitRuntime *rt, int32_t slot) {
+    if (b && sh_csys_unit_has_bond(b, slot, T6_BOND_LATERANO)) return true;
     if (!rt || slot < 0 || slot >= SH_MAX_UNITS) return false;
     const char *cid = rt->states[slot].char_id;
     if (!cid[0]) return false;
@@ -795,6 +799,7 @@ static bool t6_is_laterano(const ShKitRuntime *rt, int32_t slot) {
         "char_103_angel", "char_1041_angel2", "char_279_excu", "char_1032_excu2",
         "char_213_mostma", "char_4036_forcer", "char_4193_lemuen", "char_498_inside",
         "char_4194_rmixer", "char_4032_provs", "char_300_phenxi", "char_4165_ctrail",
+        "char_245_cello",
         NULL
     };
     for (int32_t i = 0; k_lat[i]; i++) {
@@ -1211,6 +1216,33 @@ static void lemuen_s3_on_tick(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, double
     }
 }
 
+static void lemuen_fire_one_shell(ShBattle *b, ShUnit *u, T6UnitData *ud) {
+    if (!b || !u || !ud || ud->u.lemuen.shells_left <= 0) return;
+    int32_t idx = ud->u.lemuen.shell_idx++;
+    ud->u.lemuen.shells_left--;
+    if (idx >= 0 && idx < ud->u.lemuen.lock_cnt) {
+        T6LemuenLock *L = &ud->u.lemuen.locks[idx];
+        lemuen_update_lock_pos(b, L);
+        double sp = ud->p[11];
+        double r_off = sp > 0.0 ? sh_rng_range(&b->rng, -sp, sp) : 0.0;
+        double c_off = sp > 0.0 ? sh_rng_range(&b->rng, -sp, sp) : 0.0;
+        int32_t rr = 0, rc = 0;
+        sh_dir_vec((ShDir)u->dir, &rr, &rc);
+        double ox = (rr == 0) ? (rc >= 0 ? c_off : -c_off) : (rr > 0 ? -r_off : r_off);
+        double oy = (rr == 0) ? (rc >= 0 ? r_off : -r_off) : (rr > 0 ? c_off : -c_off);
+        for (int32_t s = 0; s < 16; s++) {
+            if (!ud->u.lemuen.blasts[s].active) {
+                ud->u.lemuen.blasts[s].active = true;
+                ud->u.lemuen.blasts[s].at = b->time + LEMUEN_SHELL_FLIGHT;
+                ud->u.lemuen.blasts[s].x = L->x + ox;
+                ud->u.lemuen.blasts[s].y = L->y + oy;
+                ud->u.lemuen.blasts[s].atk = ud->u.lemuen.shell_atk;
+                break;
+            }
+        }
+    }
+}
+
 static void lemuen_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
                              ShSkillEndReason reason, void *user_data) {
     (void)sk;
@@ -1222,9 +1254,12 @@ static void lemuen_s3_on_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u,
         int32_t n = ud->u.lemuen.lock_cnt < max_shells ? ud->u.lemuen.lock_cnt : max_shells;
         ud->u.lemuen.shells_left = n;
         ud->u.lemuen.shell_idx = 0;
-        ud->u.lemuen.shell_acc = LEMUEN_SHELL_INTERVAL; /* fire first shell immediately */
+        ud->u.lemuen.shell_acc = 0.0;
         ud->u.lemuen.shell_atk = sh_unit_stats_fast(b, u)->atk;
         ud->u.lemuen.shell_seq = u->deploy_seq;
+        if (sh_kit_unit_up(u)) {
+            lemuen_fire_one_shell(b, u, ud);
+        }
     }
 }
 
@@ -1278,29 +1313,7 @@ static void lemuen_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
             while (ud->u.lemuen.shells_left > 0 &&
                    ud->u.lemuen.shell_acc + 1e-9 >= LEMUEN_SHELL_INTERVAL) {
                 ud->u.lemuen.shell_acc -= LEMUEN_SHELL_INTERVAL;
-                int32_t idx = ud->u.lemuen.shell_idx++;
-                ud->u.lemuen.shells_left--;
-                if (idx >= 0 && idx < ud->u.lemuen.lock_cnt) {
-                    T6LemuenLock *L = &ud->u.lemuen.locks[idx];
-                    lemuen_update_lock_pos(b, L);
-                    double sp = ud->p[11];
-                    double r_off = sp > 0.0 ? sh_rng_range(&b->rng, -sp, sp) : 0.0;
-                    double c_off = sp > 0.0 ? sh_rng_range(&b->rng, -sp, sp) : 0.0;
-                    int32_t rr = 0, rc = 0;
-                    sh_dir_vec((ShDir)u->dir, &rr, &rc);
-                    double ox = (rr == 0) ? (rc >= 0 ? c_off : -c_off) : (rr > 0 ? -r_off : r_off);
-                    double oy = (rr == 0) ? (rc >= 0 ? r_off : -r_off) : (rr > 0 ? c_off : -c_off);
-                    for (int32_t s = 0; s < 16; s++) {
-                        if (!ud->u.lemuen.blasts[s].active) {
-                            ud->u.lemuen.blasts[s].active = true;
-                            ud->u.lemuen.blasts[s].at = b->time + LEMUEN_SHELL_FLIGHT;
-                            ud->u.lemuen.blasts[s].x = L->x + ox;
-                            ud->u.lemuen.blasts[s].y = L->y + oy;
-                            ud->u.lemuen.blasts[s].atk = ud->u.lemuen.shell_atk;
-                            break;
-                        }
-                    }
-                }
+                lemuen_fire_one_shell(b, u, ud);
             }
         }
     }
@@ -1320,7 +1333,7 @@ static void lemuen_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
                     int32_t aslot = b->ally_slots[a];
                     const ShUnit *al = &b->units[aslot];
                     if (!sh_kit_unit_up(al) || al->kind != SH_KIND_OP) continue;
-                    if (aslot != u->slot && !t6_is_laterano(ud->rt, aslot)) continue;
+                    if (aslot != u->slot && !t6_is_laterano(b, ud->rt, aslot)) continue;
                     if (t6_enemy_in_unit_range(b, al, e)) { in_lat = true; break; }
                 }
             }
@@ -1405,7 +1418,7 @@ static void lemuen_on_hit(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
     const ShUnit *src = &b->units[ctx->source_slot];
     const ShUnit *tgt = &b->units[ctx->target_slot];
     if (src->side != SH_SIDE_ALLY || tgt->side != SH_SIDE_ENEMY) return;
-    if (ctx->source_slot != u->slot && !t6_is_laterano(ud->rt, ctx->source_slot)) return;
+    if (ctx->source_slot != u->slot && !t6_is_laterano(b, ud->rt, ctx->source_slot)) return;
     if (sh_kit_has_buff(b, ctx->target_slot, "lemuen:wanted") && ud->p[13] > 1.0) {
         ctx->mul *= ud->p[13];
     }
@@ -1414,14 +1427,16 @@ static void lemuen_on_hit(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
 static void lemuen_on_skill_start(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
     T6UnitData *ud = (T6UnitData *)user_ctx;
     ShUnit *u = t6_unit_of(ud, b);
-    if (!u || !sh_kit_unit_up(u) || !ctx || !ud->u.lemuen.extradition_done) return;
+    if (!u || !sh_kit_unit_up(u) || !ctx) return;
+    bool ext_ready = ud->u.lemuen.extradition_done || (b->time - u->deployed_at >= ud->p[14] - 1e-6);
+    if (!ext_ready) return;
     if (!t6_valid_slot(b, ctx->unit_slot)) return;
     ShSkillRuntime *sk = sh_kit_skill_rt(ud->rt, ctx->unit_slot);
     if (!sk || sk->kind != SH_SK_AMMO) return;
     if (ctx->unit_slot == u->slot) {
         if (ud->ip[1] > 0 && sk->active) sk->ammo_left += ud->ip[1];
     } else if (ud->ip[2] > 0 && sk->active && b->units[ctx->unit_slot].kind == SH_KIND_OP &&
-               t6_is_laterano(ud->rt, ctx->unit_slot)) {
+               t6_is_laterano(b, ud->rt, ctx->unit_slot)) {
         sk->ammo_left += ud->ip[2];
     }
 }
@@ -1497,7 +1512,7 @@ static bool kit_lemuen(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_TICK, lemuen_on_tick, ud, 0);
     t6_hook_on(ctx->rt, u->slot, SH_HOOK_HIT, lemuen_on_hit, ud, 0);
-    t6_hook_on(ctx->rt, u->slot, SH_HOOK_SKILL_START, lemuen_on_skill_start, ud, -10);
+    t6_hook_on(ctx->rt, u->slot, SH_HOOK_SKILL_START, lemuen_on_skill_start, ud, 0);
     return true;
 }
 
@@ -4884,7 +4899,7 @@ static void angel2_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
                 ShSkillRuntime *ask = sh_kit_skill_rt(ud->rt, aslot);
                 if (!ask || ask->kind != SH_SK_AMMO) continue;
                 ShKitBuffSpec cb; memset(&cb, 0, sizeof(cb));
-                cb.atk_pct = ud->p[9] * (t6_is_laterano(ud->rt, aslot) ? ud->p[10] : 1.0);
+                cb.atk_pct = ud->p[9] * (t6_is_laterano(b, ud->rt, aslot) ? ud->p[10] : 1.0);
                 cb.refresh = SH_REFRESH_REPLACE;
                 sh_kit_add_timed_buff(b, aslot, u->slot, "angel2:covenant", 0.75, &cb);
             }
@@ -4924,7 +4939,8 @@ static bool kit_angel2(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ud->p[9]  = sh_kit_talent_bb(u, 1, "atk", 0.12);
     ud->p[10] = sh_kit_talent_bb(u, 1, "mult", 1.5);
     ud->p[11] = sh_kit_trait_bb(u, "angel2_tr[e].hp_ratio", 0.80);
-    ud->p[12] = sh_kit_trait_bb(u, "sp_recovery_per_sec", 0.0);
+    ud->p[12] = sh_kit_trait_bb(u, "angel2_tr[e].sp_recovery_per_sec",
+                                sh_kit_trait_bb(u, "sp_recovery_per_sec", 0.0));
 
     ud->u.angel2.victim_slot = -1;
     ud->u.angel2.coord_slot = -1;
@@ -5218,16 +5234,22 @@ static void qiubai_trigger_talents(ShBattle *b, ShUnit *u, T6UnitData *ud, int32
     ShUnit *t = &b->units[tgt_slot];
     if (t->side != SH_SIDE_ENEMY || !t->alive) return;
 
-    /* T1: schedule 0.1s gap check */
+    /* T1: schedule 0.1s gap check (refresh=replace per target) */
     if (ud->p[4] > 0.0 && !ud->u.qiubai.in_gap) {
+        int32_t slot_i = -1;
         for (int32_t i = 0; i < 16; i++) {
-            if (!ud->u.qiubai.gap_pend[i].active) {
-                ud->u.qiubai.gap_pend[i].active = true;
-                ud->u.qiubai.gap_pend[i].at = b->time + 0.1;
-                ud->u.qiubai.gap_pend[i].tgt_slot = tgt_slot;
-                ud->u.qiubai.gap_pend[i].tgt_id = t->id;
+            if (ud->u.qiubai.gap_pend[i].active &&
+                ud->u.qiubai.gap_pend[i].tgt_id == t->id) {
+                slot_i = i;
                 break;
             }
+            if (slot_i < 0 && !ud->u.qiubai.gap_pend[i].active) slot_i = i;
+        }
+        if (slot_i >= 0) {
+            ud->u.qiubai.gap_pend[slot_i].active = true;
+            ud->u.qiubai.gap_pend[slot_i].at = b->time + 0.1;
+            ud->u.qiubai.gap_pend[slot_i].tgt_slot = tgt_slot;
+            ud->u.qiubai.gap_pend[slot_i].tgt_id = t->id;
         }
     }
 
@@ -5417,8 +5439,18 @@ static void qiubai_on_tick(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
 static void qiubai_on_dmg_calc(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
     T6UnitData *ud = (T6UnitData *)user_ctx;
     ShUnit *u = t6_unit_of(ud, b);
-    if (!u || !ctx || ctx->source_slot != u->slot || ud->u.qiubai.in_gap) return;
-    qiubai_trigger_talents(b, u, ud, ctx->target_slot);
+    if (!u || !ctx || ctx->source_slot != u->slot || ud->u.qiubai.in_gap || ud->u.qiubai.in_rider) return;
+    int32_t ts = ctx->target_slot;
+    qiubai_trigger_talents(b, u, ud, ts);
+    /* Module LOR-X: hooked Arts addition (emits hit/damaged, skips recursive damageCalculate) */
+    if (ud->p[10] > 0.0 && t6_valid_slot(b, ts) && b->units[ts].alive &&
+        b->units[ts].side == SH_SIDE_ENEMY) {
+        ud->u.qiubai.in_rider = true;
+        ShKitDmgOpts o;
+        sh_kit_dmg_opts_default(&o, SH_DMG_ARTS, ud->p[10]);
+        sh_kit_deal_damage(b, u->slot, ts, &o);
+        ud->u.qiubai.in_rider = false;
+    }
 }
 
 static bool kit_qiubai(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
@@ -5445,10 +5477,6 @@ static bool kit_qiubai(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     ud->ip[0] = (int32_t)floor(sh_kit_bb_lookup(ctx->skill_bb, "max_stack_cnt", 6.0));
     if (ud->ip[0] < 1) ud->ip[0] = 6;
     ud->last_attacks = u->stat_attacks;
-
-    if (ud->p[10] > 0.0) {
-        sh_kit_install_lord_arts_addition(ctx->rt, u->slot, ud->p[10]);
-    }
 
     if (ud->skill_choice == 1) {
         sh_kit_setup_skill_instant(ctx->rt, u->slot, SH_TRIG_DEFAULT, SH_SP_ATTACK,
@@ -7085,6 +7113,20 @@ static const ShOpKitEntry k_tier6_entries[20] = {
     { "char_1016_agoat2", "chess_char_6_20_a", 6, kit_agoat2, "skchr_agoat2_3" },
 };
 
+static void t6_reset_battle(const ShBattle *b, const ShKitRuntime *rt) {
+    for (int32_t i = 0; i < T6_UNIT_POOL_CAP; i++) {
+        if (g_t6_units[i].in_use && ((b && g_t6_units[i].b == b) || (rt && g_t6_units[i].rt == rt))) {
+            g_t6_units[i].in_use = false;
+        }
+    }
+    for (int32_t i = 0; i < T6_BATTLE_POOL_CAP; i++) {
+        if (g_t6_battles[i].in_use && ((b && g_t6_battles[i].b == b) || (rt && g_t6_battles[i].rt == rt))) {
+            g_t6_battles[i].in_use = false;
+        }
+    }
+}
+
 SH_API void sh_opkits_register_tier6(ShOpKitRegistry *reg) {
+    sh_kit_register_reset_cb(t6_reset_battle);
     sh_opkit_register_batch(reg, k_tier6_entries, 20);
 }

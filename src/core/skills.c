@@ -362,10 +362,6 @@ bool sh_skill_rt_cast(ShSkillRuntime *rt, ShBattle *b, ShUnit *u) {
 
     if (rt->on_start) rt->on_start(rt, b, u, rt->user_data);
 
-    if (rt->active && rt->kind == SH_SK_AMMO && rt->ammo_left > rt->ammo_max) {
-        rt->ammo_max = rt->ammo_left;
-    }
-
     if (!timed && !rt->pending_attack) {
         sh_skill_rt_end(rt, b, u, SH_SK_END_INSTANT);
         if (!rt->active && !rt->has_attack_override) {

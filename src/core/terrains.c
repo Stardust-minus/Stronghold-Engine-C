@@ -2,6 +2,7 @@
  * (exact port of server/sim/ai.js portalPickup & server/sim/content/devices.js) */
 
 #include "stronghold/sh_mechanics.h"
+#include "stronghold/sh_hooks.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -444,6 +445,52 @@ static void touch_infection(ShBattle *b, const ShTerrainConfig *cfg, ShUnit *u, 
     ut->infection_acc = 0.0;
 }
 
+static void terrain_deal_true_damage(ShBattle *b, int32_t target_slot, double amount) {
+    if (!b || target_slot < 0 || target_slot >= b->unit_count || !(amount > 0.0)) return;
+    ShUnit *u = &b->units[target_slot];
+    if (!u->alive) return;
+    double mul = 1.0;
+    ShDmgType dtype = SH_DMG_TRUE;
+    double def_if = 0.0, def_ip = 0.0, res_if = 0.0, res_ip = 0.0;
+    if (b->hooks) {
+        ShHookCtx hc;
+        sh_hook_ctx_init(&hc);
+        hc.source_slot = -1;
+        hc.target_slot = target_slot;
+        hc.credit_slot = -1;
+        hc.amount = amount;
+        hc.mul = mul;
+        hc.dmg_type = dtype;
+        if (sh_hooks_has(b->hooks, SH_HOOK_DAMAGE_CALCULATE)) {
+            sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGE_CALCULATE, &hc);
+            if (!u->alive || hc.cancel || hc.prevented) return;
+        }
+        if (sh_hooks_has(b->hooks, SH_HOOK_HIT)) {
+            sh_hooks_emit(b->hooks, b, SH_HOOK_HIT, &hc);
+            if (!u->alive || hc.cancel || hc.prevented) return;
+        }
+        amount = hc.amount;
+        mul = hc.mul;
+        dtype = hc.dmg_type;
+        def_if = hc.def_ign_flat;
+        def_ip = hc.def_ign_pct;
+        res_if = hc.res_ign_flat;
+        res_ip = hc.res_ign_pct;
+    }
+    double dealt = sh_deal_damage(b, -1, target_slot, amount, dtype,
+                                  mul, def_if, def_ip, res_if, res_ip, true);
+    if (dealt > 0.0 && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_DAMAGED)) {
+        ShHookCtx dc;
+        sh_hook_ctx_init(&dc);
+        dc.source_slot = -1;
+        dc.target_slot = target_slot;
+        dc.credit_slot = -1;
+        dc.amount = dealt;
+        dc.dmg_type = dtype;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_DAMAGED, &dc);
+    }
+}
+
 static void tick_unit_terrain(ShBattle *b, const ShGrid *g, ShTerrainState *ts, ShUnit *u, double dt) {
     if (!u || !u->alive || !u->deployed || u->kind == SH_KIND_DEVICE) return;
     if (u->slot < 0 || u->slot >= SH_MAX_UNITS) return;
@@ -467,8 +514,7 @@ static void tick_unit_terrain(ShBattle *b, const ShGrid *g, ShTerrainState *ts, 
         while (ut->deepsea_acc + 1e-9 >= 1.0 && u->alive) {
             ut->deepsea_acc -= 1.0;
             if (ts->cfg.deepsea_damage > 0.0) {
-                sh_deal_damage(b, -1, u->slot, ts->cfg.deepsea_damage, SH_DMG_TRUE,
-                               1.0, 0.0, 0.0, 0.0, 0.0, true);
+                terrain_deal_true_damage(b, u->slot, ts->cfg.deepsea_damage);
             }
         }
     } else if (ut->terrain == SH_TERRAIN_DUEL_GRASS && u->side == SH_SIDE_ENEMY &&
@@ -503,8 +549,7 @@ static void tick_unit_terrain(ShBattle *b, const ShGrid *g, ShTerrainState *ts, 
         while (ut->infection_acc + 1e-9 >= 1.0 && u->alive) {
             ut->infection_acc -= 1.0;
             if (ts->cfg.infection_damage > 0.0) {
-                sh_deal_damage(b, -1, u->slot, ts->cfg.infection_damage, SH_DMG_TRUE,
-                               1.0, 0.0, 0.0, 0.0, 0.0, true);
+                terrain_deal_true_damage(b, u->slot, ts->cfg.infection_damage);
             }
         }
     }

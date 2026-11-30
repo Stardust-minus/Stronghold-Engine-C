@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define K_ETAG_SARKAZ (UINT32_C(1) << 8)
+
+extern bool sh_csys_unit_has_enemy_tag(const ShBattle *b, int32_t slot, uint32_t tag_bit);
+
 /* =========================================================================
  * Common Constants & Relative Range Grids
  * ========================================================================= */
@@ -5624,19 +5628,17 @@ static void mudrok_on_deploy(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
 static void mudrok_on_hit(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
     ShOpKitState *st = (ShOpKitState *)user_ctx;
     if (!st || !hctx || hctx->target_slot != st->unit_slot) return;
-    if (st->f[8] > 0.0 && k_valid(b, hctx->source_slot) && b->units[hctx->source_slot].blocked_by == st->unit_slot) {
-        hctx->mul *= st->f[8];
+    if (k_valid(b, hctx->source_slot)) {
+        if (st->f[14] > 0.0 && sh_csys_unit_has_enemy_tag(b, hctx->source_slot, K_ETAG_SARKAZ)) {
+            hctx->mul *= (1.0 - st->f[14]);
+        }
+        if (st->f[8] > 0.0 && b->units[hctx->source_slot].blocked_by == st->unit_slot) {
+            hctx->mul *= st->f[8];
+        }
     }
 }
 
-static void mudrok_on_tick(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
-    ShOpKitState *st = (ShOpKitState *)user_ctx;
-    if (!st || !k_valid(b, st->unit_slot)) return;
-    ShUnit *u = &b->units[st->unit_slot];
-    if (!sh_kit_unit_up(u)) return;
-    double dt = (hctx && hctx->dt > 0.0) ? hctx->dt : b->dt;
-
-    /* Detect broken barrier layers -> heal 20% max HP each (+ optional SP) */
+static void mudrok_check_broken_layers(ShBattle *b, ShUnit *u, ShOpKitState *st) {
     int32_t bi = sh_unit_find_buff(b, u, sh_key_hash("mudrok:layers"));
     int32_t left = (bi >= 0) ? b->buff_pool[u->buff_ids[bi]].shield_hits : 0;
     int32_t broken = st->i[1] - left;
@@ -5649,6 +5651,25 @@ static void mudrok_on_tick(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
             if (rt) sh_kit_grant_sp(rt, u->slot, st->f[7] * (double)broken, SH_SP_REASON_GRANT);
         }
     }
+}
+
+static void mudrok_on_damaged(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
+    ShOpKitState *st = (ShOpKitState *)user_ctx;
+    if (!st || !hctx || hctx->target_slot != st->unit_slot || !k_valid(b, st->unit_slot)) return;
+    ShUnit *u = &b->units[st->unit_slot];
+    if (!u->alive) return;
+    mudrok_check_broken_layers(b, u, st);
+}
+
+static void mudrok_on_tick(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
+    ShOpKitState *st = (ShOpKitState *)user_ctx;
+    if (!st || !k_valid(b, st->unit_slot)) return;
+    ShUnit *u = &b->units[st->unit_slot];
+    if (!sh_kit_unit_up(u)) return;
+    double dt = (hctx && hctx->dt > 0.0) ? hctx->dt : b->dt;
+
+    /* Fallback check for barrier layers broken without SH_HOOK_DAMAGED */
+    mudrok_check_broken_layers(b, u, st);
     /* Regenerate barrier layer every 9s up to max_times */
     double iv = st->f[5] > 0.5 ? st->f[5] : 9.0;
     st->f[10] += dt;
@@ -5749,9 +5770,11 @@ static bool kit_4_18_mudrok(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
     st->f[8] = k_trbb(ctx, "damage_scale", 0.0);
     st->f[9] = k_trbb(ctx, "atk", 0.0);
     st->f[11] = k_trbb(ctx, "def", 0.0);
+    st->f[14] = k_tbb(ctx, 1, "damage_resistance", 0.30);
 
     k_on(ctx->rt, u->slot, SH_HOOK_DEPLOY, mudrok_on_deploy, st, 0);
     k_on(ctx->rt, u->slot, SH_HOOK_HIT, mudrok_on_hit, st, 0);
+    k_on(ctx->rt, u->slot, SH_HOOK_DAMAGED, mudrok_on_damaged, st, 0);
     k_on(ctx->rt, u->slot, SH_HOOK_TICK, mudrok_on_tick, st, 0);
     if (sh_kit_unit_up(u)) mudrok_set_layers(b, u, st, 1);
 
@@ -6043,7 +6066,7 @@ static void fartth_on_tick(ShBattle *b, ShHookCtx *hctx, void *user_ctx) {
     fp.atk_pct = st->f[2];
     sh_kit_hold_buff(b, u->slot, u->slot, "fartth:focus", focus, &fp);
     if (st->i[0] == 3) {
-        k_try_custom_range_cast(b, u, K_GRID_FARTOOTH_LINE, 7);
+        k_try_custom_range_cast(b, u, K_GRID_FARTOOTH_LINE, 21);
     }
 }
 
@@ -6097,8 +6120,8 @@ static bool kit_4_20_fartth(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
             fartth_s3_start, fartth_s3_end, NULL, st);
         if (sk) {
             sk->has_range_override = true;
-            sk->range_override_count = 7;
-            for (int32_t i = 0; i < 14; i++) sk->range_override_rc[i] = (int8_t)K_GRID_FARTOOTH_LINE[i];
+            sk->range_override_count = 21;
+            for (int32_t i = 0; i < 42; i++) sk->range_override_rc[i] = (int8_t)K_GRID_FARTOOTH_LINE[i];
         }
     }
     return true;
@@ -6108,6 +6131,18 @@ static bool kit_4_20_fartth(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
 static bool plosis_all_filter(const ShBattle *b, const ShUnit *src, const ShUnit *target, void *user_ctx) {
     (void)b; (void)src; (void)user_ctx;
     return target != NULL && target->kind != SH_KIND_DEVICE;
+}
+
+static void plosis_s2_start(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, void *user_data) {
+    (void)sk; (void)user_data;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (rt) k_range_push(rt, b, u, K_GRID_PLOSIS_S2, 15);
+}
+
+static void plosis_s2_end(ShSkillRuntime *sk, ShBattle *b, ShUnit *u, ShSkillEndReason reason, void *user_data) {
+    (void)sk; (void)reason; (void)user_data;
+    ShKitRuntime *rt = sh_kit_runtime_for_battle(b);
+    if (rt) k_range_pop(rt, b, u);
 }
 
 static bool kit_4_21_plosis(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
@@ -6126,10 +6161,10 @@ static bool kit_4_21_plosis(ShBattle *b, ShUnit *u, ShOpKitCtx *ctx) {
         ShKitBuffSpec sb;
         memset(&sb, 0, sizeof(sb));
         sb.bat_pct = k_bat_flat(b, u, k_sbb(ctx, "base_attack_time", -1.8));
-        sb.range_extend = 1.0;
         ShSkillRuntime *sk = sh_kit_setup_skill_duration(ctx->rt, u->slot, SH_TRIG_ALLY_LOW_HP, SH_SP_TIME,
                                     k_sbb(ctx, "sp_cost", 80.0), k_sbb(ctx, "init_sp", 50.0),
-                                    k_sbb(ctx, "duration", 40.0), &sb, NULL, NULL, NULL, st);
+                                    k_sbb(ctx, "duration", 40.0), &sb,
+                                    plosis_s2_start, plosis_s2_end, NULL, st);
         k_set_trig_range(sk, K_GRID_PLOSIS_S2, 15);
         if (sk) sk->manual = true;
     }
@@ -7039,7 +7074,23 @@ static const ShOpKitEntry k_tier3_4_kits[] = {
 _Static_assert(sizeof(k_tier3_4_kits) / sizeof(k_tier3_4_kits[0]) == 47,
                "Tier 3 & Tier 4 registry must contain exactly 47 operator kits");
 
+static void k34_reset_battle(const ShBattle *b, const ShKitRuntime *rt) {
+    for (int32_t i = 0; i < K_AUX_CAP; i++) {
+        if (g_aux_pool[i].used && ((b && g_aux_pool[i].battle == b) || (rt && g_aux_pool[i].rt == rt))) {
+            g_aux_pool[i].used = false;
+        }
+    }
+    if (b) {
+        for (int32_t i = 0; i < K_RANGE_BK_CAP; i++) {
+            if (g_range_bk[i].active && g_range_bk[i].battle == b) {
+                g_range_bk[i].active = false;
+            }
+        }
+    }
+}
+
 SH_API void sh_opkits_register_tier3_4(ShOpKitRegistry *reg) {
+    sh_kit_register_reset_cb(k34_reset_battle);
     if (!reg) reg = sh_opkit_registry_default();
     sh_opkit_register_batch(reg, k_tier3_4_kits,
                             (int32_t)(sizeof(k_tier3_4_kits) / sizeof(k_tier3_4_kits[0])));

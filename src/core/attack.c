@@ -216,11 +216,32 @@ double sh_deal_damage(ShBattle *b, int32_t src_slot, int32_t dst_slot,
         return dealt;
     }
 
-    double dealt = dmg < dst->hp ? dmg : dst->hp;
+    double before = dst->hp;
     dst->hp -= dmg;
+    if (dst->hp <= 0.0) {
+        dst->hp = 0.0;
+        if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_FATAL)) {
+            ShHookCtx fc;
+            sh_hook_ctx_init(&fc);
+            fc.unit_slot = dst_slot;
+            fc.target_slot = dst_slot;
+            fc.source_slot = src_slot;
+            fc.credit_slot = src_slot;
+            fc.dmg_type = type;
+            fc.amount = dmg;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_FATAL, &fc);
+            if (fc.prevented && dst->alive) {
+                double max_hp = sh_unit_stats_fast(b, dst)->max_hp;
+                double min_hp = max_hp < 1.0 ? max_hp : 1.0;
+                if (dst->hp < min_hp) dst->hp = min_hp;
+            }
+        }
+    }
+    double clamped_hp = dst->hp > 0.0 ? dst->hp : 0.0;
+    double dealt = before > clamped_hp ? (before - clamped_hp) : 0.0;
     dst->last_hit_at = b->time;
     dst->stat_taken += dealt;
-    if (src) src->stat_dmg += dealt;
+    if (src && src->side != dst->side) src->stat_dmg += dealt;
 
     if (dst->alive && dst->has_skill && dst->ally_idx >= 0 && b->ally_ranges) {
         ShSkill *sk = &b->ally_ranges[dst->ally_idx].skill;
@@ -230,7 +251,7 @@ double sh_deal_damage(ShBattle *b, int32_t src_slot, int32_t dst_slot,
         }
     }
 
-    if (dst->hp <= 0.0) {
+    if (dst->alive && dst->hp <= 0.0) {
         dst->hp = 0.0;
         sh_battle_kill_unit(b, dst_slot, src_slot);
     }
@@ -263,14 +284,35 @@ double sh_deal_hp_lose(ShBattle *b, int32_t src_slot, int32_t dst_slot, double a
         return dealt;
     }
 
-    double dealt = amount < dst->hp ? amount : dst->hp;
+    double before = dst->hp;
     dst->hp -= amount;
+    if (dst->hp <= 0.0) {
+        dst->hp = 0.0;
+        if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_FATAL)) {
+            ShHookCtx fc;
+            sh_hook_ctx_init(&fc);
+            fc.unit_slot = dst_slot;
+            fc.target_slot = dst_slot;
+            fc.source_slot = src_slot;
+            fc.credit_slot = src_slot;
+            fc.dmg_type = SH_DMG_TRUE;
+            fc.amount = amount;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_FATAL, &fc);
+            if (fc.prevented && dst->alive) {
+                double max_hp = sh_unit_stats_fast(b, dst)->max_hp;
+                double min_hp = max_hp < 1.0 ? max_hp : 1.0;
+                if (dst->hp < min_hp) dst->hp = min_hp;
+            }
+        }
+    }
+    double clamped_hp = dst->hp > 0.0 ? dst->hp : 0.0;
+    double dealt = before > clamped_hp ? (before - clamped_hp) : 0.0;
     dst->last_hit_at = b->time;
     dst->stat_taken += dealt;
     if (src && src->side != dst->side) {
         src->stat_dmg += dealt;
     }
-    if (dst->hp <= 0.0) {
+    if (dst->alive && dst->hp <= 0.0) {
         dst->hp = 0.0;
         sh_battle_kill_unit(b, dst_slot, src_slot);
     }

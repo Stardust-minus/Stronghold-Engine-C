@@ -62,6 +62,26 @@ static ShProfTraitState g_prof_traits[SH_RT_BIND_CAP][SH_MAX_ALLIES];
 static ShOpKitRegistry g_default_opkit_registry;
 static bool g_default_opkit_reg_inited = false;
 
+#define SH_KIT_RESET_CB_CAP 16
+static ShKitBattleResetFn g_kit_reset_cbs[SH_KIT_RESET_CB_CAP];
+static int32_t g_kit_reset_cb_count = 0;
+
+void sh_kit_register_reset_cb(ShKitBattleResetFn fn) {
+    if (!fn) return;
+    for (int32_t i = 0; i < g_kit_reset_cb_count; i++) {
+        if (g_kit_reset_cbs[i] == fn) return;
+    }
+    if (g_kit_reset_cb_count < SH_KIT_RESET_CB_CAP) {
+        g_kit_reset_cbs[g_kit_reset_cb_count++] = fn;
+    }
+}
+
+static void rt_fire_reset_cbs(const ShBattle *b, const ShKitRuntime *rt) {
+    for (int32_t i = 0; i < g_kit_reset_cb_count; i++) {
+        if (g_kit_reset_cbs[i]) g_kit_reset_cbs[i](b, rt);
+    }
+}
+
 static int32_t rt_find_binding_idx(const ShKitRuntime *rt) {
     if (!rt) return -1;
     for (int32_t i = 0; i < SH_RT_BIND_CAP; i++) {
@@ -994,6 +1014,7 @@ bool sh_kit_runtime_install(ShKitRuntime *rt, ShBattle *b, ShHookBus *bus,
     rt->registry = opt_registry ? opt_registry : sh_opkit_registry_default();
     rt->installed = true;
 
+    rt_fire_reset_cbs(b, rt);
     rt_bind_battle(b, rt);
     sh_tokens_install(&rt->tokens, b, bus);
 
@@ -1051,8 +1072,10 @@ void sh_kit_runtime_uninstall(ShKitRuntime *rt) {
             ad->hook_count = 0;
         }
     }
+    const ShBattle *prev_b = rt->battle;
     sh_tokens_uninstall(&rt->tokens);
     rt_unbind(rt);
+    rt_fire_reset_cbs(prev_b, rt);
     rt->installed = false;
     rt->battle = NULL;
     rt->bus = NULL;
@@ -3026,10 +3049,18 @@ static bool has_trigger_enemy_or_ally(const ShBattle *b, ShUnit *u, const ShSkil
         }
         bool fly_ok = prof ? prof->can_hit_fly : true;
         bool g_only = prof ? prof->ground_only : false;
-        if (sk->trigger == SH_TRIG_CUSTOM_RANGE) { fly_ok = true; g_only = false; }
+        bool any_living_enemy = (sk->trigger == SH_TRIG_SKILL_RANGE);
+        if (sk->trigger == SH_TRIG_CUSTOM_RANGE || sk->trigger == SH_TRIG_SKILL_RANGE) {
+            fly_ok = true;
+            g_only = false;
+        }
         for (int32_t i = 0; i < b->enemy_count; i++) {
             const ShUnit *e = &b->units[b->enemy_slots[i]];
-            if (!sh_kit_can_target_enemy(b, u, e, fly_ok, g_only, false)) continue;
+            if (any_living_enemy) {
+                if (!e->alive || !e->deployed || e->hidden || e->kind == SH_KIND_DEVICE) continue;
+            } else {
+                if (!sh_kit_can_target_enemy(b, u, e, fly_ok, g_only, false)) continue;
+            }
             if (unit_on_key_bits(e, bits)) {
                 *out_has_target = true;
                 return true;
