@@ -472,6 +472,8 @@ typedef struct ShMatchState {
 
     ShSharedPool          pool;
     ShSharedItemPool      item_pool;
+    bool                  static_pool_split;
+    ShPoolGroup           pool_group;
     ShMatchPlayer         players[SH_MAX_PLAYER_CAPACITY];
 } ShMatchState;
 
@@ -485,6 +487,12 @@ SH_API ShMatchErr sh_match_init(ShMatchState *m, const ShMatchCatalog *catalog,
                                 const uint8_t *is_bot_flags,
                                 const ShSharedItemPool *init_item_pool,
                                 const uint8_t *banned_chess_flags);
+
+/* Enable 卡池静态初始化 (staticPoolSplit) on an initialized match (deals per-seat shares). */
+SH_API bool       sh_match_enable_static_pool_split(ShMatchState *m);
+SH_API void       sh_match_deinit(ShMatchState *m);
+SH_API ShSharedPool     *sh_match_pool_for(ShMatchState *m, int32_t seat_idx);
+SH_API ShSharedItemPool *sh_match_item_pool_for(ShMatchState *m, int32_t seat_idx);
 
 /* Deterministic prep operations */
 SH_API ShMatchErr sh_match_shop_refresh(ShMatchState *m, int32_t seat_idx,

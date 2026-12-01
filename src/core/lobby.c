@@ -228,7 +228,8 @@ static bool sh_parse_mode_id(const char *mode_id, uint8_t *out_mode, uint8_t *ou
 }
 
 static void jb_experimental(ShJsonBuf *jb, uint32_t exp_flags, uint8_t mode, uint8_t capacity,
-                            uint16_t hp_mul_x100, uint16_t atk_mul_x100) {
+                            uint16_t hp_mul_x100, uint16_t atk_mul_x100,
+                            const ShEnemyHpSeg *hp_plan, uint8_t hp_plan_len) {
     uint32_t f = sh_exp_canonicalize(exp_flags, mode, capacity);
     jb_lit(jb, "{\"revivalEnabled\":");
     jb_lit(jb, (f & SH_EXP_REVIVAL) ? "true" : "false");
@@ -241,7 +242,18 @@ static void jb_experimental(ShJsonBuf *jb, uint32_t exp_flags, uint8_t mode, uin
     if (f & SH_EXP_DISABLE_DUCK_LORD) jb_lit(jb, ",\"disableDuckLord\":true");
     if (f & SH_EXP_DISABLE_LAYER_CAP) jb_lit(jb, ",\"disableLayerCap\":true");
     if (f & SH_EXP_DISABLE_HIT_LIMIT) jb_lit(jb, ",\"disableHitLimit\":true");
-    if (hp_mul_x100 != 0 && hp_mul_x100 != 100) {
+    if (hp_plan && hp_plan_len >= 2u && hp_plan_len <= SH_MAX_HP_PLAN_SEGS) {
+        jb_lit(jb, ",\"enemyHpPlan\":[");
+        for (uint8_t i = 0u; i < hp_plan_len; i++) {
+            if (i > 0u) jb_char(jb, ',');
+            jb_char(jb, '[');
+            jb_u64(jb, hp_plan[i].from_round);
+            jb_char(jb, ',');
+            jb_mul_x100(jb, hp_plan[i].mul_x100);
+            jb_char(jb, ']');
+        }
+        jb_char(jb, ']');
+    } else if (hp_mul_x100 != 0 && hp_mul_x100 != 100) {
         jb_lit(jb, ",\"enemyHpMul\":");
         jb_mul_x100(jb, hp_mul_x100);
     }
@@ -255,6 +267,18 @@ static void jb_experimental(ShJsonBuf *jb, uint32_t exp_flags, uint8_t mode, uin
     if (f & SH_EXP_STATIC_POOL_SPLIT)  jb_lit(jb, ",\"staticPoolSplit\":true");
     if (f & SH_EXP_ELO)                jb_lit(jb, ",\"elo\":true");
     jb_char(jb, '}');
+}
+
+SH_API size_t sh_lobby_format_experimental_json(uint32_t exp_flags, uint8_t mode, uint8_t capacity,
+                                                uint16_t hp_mul_x100, uint16_t atk_mul_x100,
+                                                const ShEnemyHpSeg *hp_plan, uint8_t hp_plan_len,
+                                                char *buf, size_t cap) {
+    if (!buf || cap == 0u) return 0u;
+    ShJsonBuf jb = { buf, 0u, cap, false, false };
+    jb_experimental(&jb, exp_flags, mode, capacity, hp_mul_x100, atk_mul_x100, hp_plan, hp_plan_len);
+    if (jb.len < cap) buf[jb.len] = '\0';
+    else buf[cap - 1u] = '\0';
+    return jb.oom ? 0u : jb.len;
 }
 
 /* =========================================================================
@@ -324,25 +348,102 @@ SH_API bool sh_exp_rule_changed(uint32_t exp_flags, uint16_t hp_mul_x100, uint16
            norm_mul(atk_mul_x100) != 100u;
 }
 
-SH_API uint64_t sh_exp_option_key(uint32_t exp_flags, uint8_t capacity,
-                                  uint16_t hp_mul_x100, uint16_t atk_mul_x100) {
+SH_API bool sh_exp_valid_hp_plan(const ShEnemyHpSeg *plan, uint8_t len) {
+    if (len == 0u) return true;
+    if (!plan || len > SH_MAX_HP_PLAN_SEGS) return false;
+    uint8_t last = 0u;
+    for (uint8_t i = 0u; i < len; i++) {
+        uint8_t fr = plan[i].from_round;
+        if (fr < 1u || fr > 20u) return false;
+        if (i == 0u ? (fr != 1u) : (fr <= last)) return false;
+        if (plan[i].mul_x100 == 0u || !sh_exp_valid_multiplier(plan[i].mul_x100)) return false;
+        last = fr;
+    }
+    return true;
+}
+
+SH_API uint8_t sh_exp_canonical_hp_plan(const ShEnemyHpSeg *in, uint8_t in_len,
+                                        ShEnemyHpSeg *out, uint16_t *out_flat_mul) {
+    if (!in || in_len == 0u || !sh_exp_valid_hp_plan(in, in_len)) return 0u;
+    bool all_same = true;
+    for (uint8_t i = 1u; i < in_len; i++) {
+        if (in[i].mul_x100 != in[0].mul_x100) { all_same = false; break; }
+    }
+    if (all_same) {
+        if (out_flat_mul) *out_flat_mul = norm_mul(in[0].mul_x100);
+        return 0u;
+    }
+    if (out) {
+        for (uint8_t i = 0u; i < in_len; i++) {
+            out[i].from_round = in[i].from_round;
+            out[i].mul_x100 = norm_mul(in[i].mul_x100);
+        }
+    }
+    if (out_flat_mul) *out_flat_mul = 100u;
+    return in_len;
+}
+
+SH_API uint16_t sh_exp_hp_mul_for_round(uint16_t hp_mul_x100, const ShEnemyHpSeg *plan,
+                                        uint8_t plan_len, int32_t round) {
+    if (plan && plan_len >= 2u && plan_len <= SH_MAX_HP_PLAN_SEGS) {
+        int32_t r = (round >= 1) ? round : 1;
+        uint16_t m = norm_mul(plan[0].mul_x100);
+        for (uint8_t i = 0u; i < plan_len; i++) {
+            if (r >= (int32_t)plan[i].from_round) m = norm_mul(plan[i].mul_x100);
+        }
+        return m;
+    }
+    return norm_mul(hp_mul_x100);
+}
+
+static uint64_t hp_plan_hash28(const ShEnemyHpSeg *plan, uint8_t len) {
+    if (!plan || len < 2u || len > SH_MAX_HP_PLAN_SEGS) return 0u;
+    uint32_t h = 2166136261u;
+    for (uint8_t i = 0u; i < len; i++) {
+        h ^= (uint32_t)plan[i].from_round;
+        h *= 16777619u;
+        h ^= (uint32_t)(plan[i].mul_x100 & 0xFFu);
+        h *= 16777619u;
+        h ^= (uint32_t)((plan[i].mul_x100 >> 8) & 0xFFu);
+        h *= 16777619u;
+    }
+    uint64_t h28 = (uint64_t)(h & 0x0FFFFFFFu);
+    return h28 ? h28 : 1u;
+}
+
+SH_API uint64_t sh_exp_option_key_ex(uint32_t exp_flags, uint8_t capacity,
+                                     uint16_t hp_mul_x100, uint16_t atk_mul_x100,
+                                     const ShEnemyHpSeg *hp_plan, uint8_t hp_plan_len) {
     uint32_t f = sh_exp_canonicalize(exp_flags, SH_ROOM_COOP, capacity);
-    uint64_t hp = norm_mul(hp_mul_x100) & 0x3FFu;
+    uint16_t flat_hp = norm_mul(hp_mul_x100);
+    ShEnemyHpSeg cplan[SH_MAX_HP_PLAN_SEGS];
+    uint8_t clen = (hp_plan && hp_plan_len > 0u)
+                       ? sh_exp_canonical_hp_plan(hp_plan, hp_plan_len, cplan, &flat_hp)
+                       : 0u;
+    uint64_t hp = (clen >= 2u) ? 100u : (flat_hp & 0x3FFu);
     uint64_t atk = norm_mul(atk_mul_x100) & 0x3FFu;
     uint64_t cap = ((uint64_t)capacity) & 0x1Fu;
+    uint64_t ph = hp_plan_hash28(cplan, clen);
     /* Non-zero sentinel bit 63 ensures valid option keys never equal 0 (NONE). */
     return (UINT64_C(1) << 63) |
            ((uint64_t)f) |
            (cap << 10) |
            (hp << 15) |
-           (atk << 25);
+           (atk << 25) |
+           (ph << 35);
+}
+
+SH_API uint64_t sh_exp_option_key(uint32_t exp_flags, uint8_t capacity,
+                                  uint16_t hp_mul_x100, uint16_t atk_mul_x100) {
+    return sh_exp_option_key_ex(exp_flags, capacity, hp_mul_x100, atk_mul_x100, NULL, 0u);
 }
 
 SH_API bool sh_exp_key_is_ruled(uint64_t option_key) {
     uint32_t f = (uint32_t)(option_key & 0x3FFu);
     uint16_t hp = (uint16_t)((option_key >> 15) & 0x3FFu);
     uint16_t atk = (uint16_t)((option_key >> 25) & 0x3FFu);
-    return f != 0u || hp != 100u || atk != 100u;
+    uint64_t ph = (option_key >> 35) & 0x0FFFFFFFu;
+    return f != 0u || hp != 100u || atk != 100u || ph != 0u;
 }
 
 /* =========================================================================
@@ -1765,7 +1866,12 @@ SH_API int32_t sh_lobby_create_room(ShLobby *lobby, int32_t host_session_idx,
     r->source = opts->source;
     r->capacity = capacity;
     r->exp_flags = sh_exp_canonicalize(opts->exp_flags, mode, capacity);
-    r->enemy_hp_mul_x100 = norm_mul(opts->enemy_hp_mul_x100);
+    uint16_t flat_hp = norm_mul(opts->enemy_hp_mul_x100);
+    r->enemy_hp_plan_len = (opts->enemy_hp_plan_len > 0u)
+                               ? sh_exp_canonical_hp_plan(opts->enemy_hp_plan, opts->enemy_hp_plan_len,
+                                                          r->enemy_hp_plan, &flat_hp)
+                               : 0u;
+    r->enemy_hp_mul_x100 = flat_hp;
     r->enemy_atk_mul_x100 = norm_mul(opts->enemy_atk_mul_x100);
     r->version_hash = opts->version_hash;
     sh_strlcpy_safe(r->version_str, sizeof(r->version_str), ver_str);
@@ -1886,7 +1992,12 @@ SH_API int32_t sh_lobby_create_matchmade_room(ShLobby *lobby, const int32_t *ses
     r->source = SH_SRC_MATCHMAKING;
     r->capacity = capacity;
     r->exp_flags = sh_exp_canonicalize(opts->exp_flags, SH_ROOM_COOP, capacity);
-    r->enemy_hp_mul_x100 = norm_mul(opts->enemy_hp_mul_x100);
+    uint16_t flat_hp = norm_mul(opts->enemy_hp_mul_x100);
+    r->enemy_hp_plan_len = (opts->enemy_hp_plan_len > 0u)
+                               ? sh_exp_canonical_hp_plan(opts->enemy_hp_plan, opts->enemy_hp_plan_len,
+                                                          r->enemy_hp_plan, &flat_hp)
+                               : 0u;
+    r->enemy_hp_mul_x100 = flat_hp;
     r->enemy_atk_mul_x100 = norm_mul(opts->enemy_atk_mul_x100);
     r->version_hash = opts->version_hash;
     if (opts->version_str && opts->version_str[0]) {
@@ -2099,9 +2210,10 @@ SH_API ShLobbyErr sh_lobby_remove_bot(ShLobby *lobby, int32_t host_session_idx, 
     return SH_LOBBY_OK;
 }
 
-SH_API ShLobbyErr sh_lobby_set_experimental(ShLobby *lobby, int32_t host_session_idx,
-                                            uint32_t exp_flags, uint8_t new_capacity,
-                                            uint16_t enemy_hp_mul_x100, uint16_t enemy_atk_mul_x100) {
+SH_API ShLobbyErr sh_lobby_set_experimental_ex(ShLobby *lobby, int32_t host_session_idx,
+                                               uint32_t exp_flags, uint8_t new_capacity,
+                                               uint16_t enemy_hp_mul_x100, uint16_t enemy_atk_mul_x100,
+                                               const ShEnemyHpSeg *hp_plan, uint8_t hp_plan_len) {
     if (!lobby_valid_session(lobby, host_session_idx)) return SH_LOBBY_ERR_NOT_FOUND;
     const ShSession *host = &lobby->sessions[host_session_idx];
     if (host->room_idx < 0 || !lobby_valid_room(lobby, host->room_idx)) return SH_LOBBY_ERR_NOT_IN_ROOM;
@@ -2114,7 +2226,8 @@ SH_API ShLobbyErr sh_lobby_set_experimental(ShLobby *lobby, int32_t host_session
     uint8_t cap = new_capacity ? new_capacity : r->capacity;
     if (!sh_exp_valid_capacity(r->mode, cap) ||
         !sh_exp_valid_multiplier(enemy_hp_mul_x100) ||
-        !sh_exp_valid_multiplier(enemy_atk_mul_x100)) {
+        !sh_exp_valid_multiplier(enemy_atk_mul_x100) ||
+        !sh_exp_valid_hp_plan(hp_plan, hp_plan_len)) {
         return SH_LOBBY_ERR_BAD_MSG;
     }
     if (r->source != SH_SRC_PRIVATE) {
@@ -2129,13 +2242,22 @@ SH_API ShLobbyErr sh_lobby_set_experimental(ShLobby *lobby, int32_t host_session
 
     uint32_t cf = sh_exp_canonicalize(exp_flags, r->mode, cap);
     uint16_t hp = norm_mul(enemy_hp_mul_x100);
+    ShEnemyHpSeg cplan[SH_MAX_HP_PLAN_SEGS];
+    memset(cplan, 0, sizeof(cplan));
+    uint8_t clen = (hp_plan && hp_plan_len > 0u)
+                       ? sh_exp_canonical_hp_plan(hp_plan, hp_plan_len, cplan, &hp)
+                       : 0u;
     uint16_t atk = norm_mul(enemy_atk_mul_x100);
+    bool plan_changed = (r->enemy_hp_plan_len != clen) ||
+                        (clen > 0u && memcmp(r->enemy_hp_plan, cplan, clen * sizeof(ShEnemyHpSeg)) != 0);
     if (r->exp_flags != cf || r->capacity != cap ||
-        r->enemy_hp_mul_x100 != hp || r->enemy_atk_mul_x100 != atk) {
+        r->enemy_hp_mul_x100 != hp || r->enemy_atk_mul_x100 != atk || plan_changed) {
         r->exp_flags = cf;
         r->capacity = cap;
         r->enemy_hp_mul_x100 = hp;
         r->enemy_atk_mul_x100 = atk;
+        r->enemy_hp_plan_len = clen;
+        if (clen > 0u) memcpy(r->enemy_hp_plan, cplan, clen * sizeof(ShEnemyHpSeg));
         if (!room_is_listable(r)) r->listed = 0u;
         /* Un-ready all non-host active humans */
         for (uint8_t i = 0; i < r->capacity; i++) {
@@ -2148,6 +2270,13 @@ SH_API ShLobbyErr sh_lobby_set_experimental(ShLobby *lobby, int32_t host_session
         lobby_sync_listed(lobby, ridx);
     }
     return SH_LOBBY_OK;
+}
+
+SH_API ShLobbyErr sh_lobby_set_experimental(ShLobby *lobby, int32_t host_session_idx,
+                                            uint32_t exp_flags, uint8_t new_capacity,
+                                            uint16_t enemy_hp_mul_x100, uint16_t enemy_atk_mul_x100) {
+    return sh_lobby_set_experimental_ex(lobby, host_session_idx, exp_flags, new_capacity,
+                                        enemy_hp_mul_x100, enemy_atk_mul_x100, NULL, 0u);
 }
 
 SH_API ShLobbyErr sh_lobby_set_listed(ShLobby *lobby, int32_t host_session_idx, bool listed) {
@@ -3308,6 +3437,8 @@ static void lobby_refresh_listed_cache(ShLobby *lobby) {
         e.created_at_ms = r->created_at_ms;
         e.enemy_hp_mul_x100 = r->enemy_hp_mul_x100;
         e.enemy_atk_mul_x100 = r->enemy_atk_mul_x100;
+        e.enemy_hp_plan_len = r->enemy_hp_plan_len;
+        if (r->enemy_hp_plan_len > 0u) memcpy(e.enemy_hp_plan, r->enemy_hp_plan, r->enemy_hp_plan_len * sizeof(ShEnemyHpSeg));
         e.humans = r->active_human_count;
         e.filled = r->filled_count;
         e.capacity = r->capacity;
@@ -3376,7 +3507,8 @@ SH_API int32_t sh_lobby_emit_room_list_json(ShLobby *lobby, char *buf, size_t ca
             }
             jb_lit(&jb, ",\"experimental\":");
             jb_experimental(&jb, e->exp_flags, SH_ROOM_COOP, e->capacity,
-                            e->enemy_hp_mul_x100, e->enemy_atk_mul_x100);
+                            e->enemy_hp_mul_x100, e->enemy_atk_mul_x100,
+                            e->enemy_hp_plan, e->enemy_hp_plan_len);
             jb_char(&jb, '}');
         }
         jb_lit(&jb, "]}");
@@ -3507,7 +3639,8 @@ SH_API int32_t sh_lobby_emit_room_state_json(const ShLobby *lobby, int32_t room_
     jb_lit(&jb, ",\"source\":");
     jb_lit(&jb, (r->source == SH_SRC_MATCHMAKING) ? "\"matchmaking\"" : "\"private\"");
     jb_lit(&jb, ",\"experimental\":");
-    jb_experimental(&jb, r->exp_flags, r->mode, r->capacity, r->enemy_hp_mul_x100, r->enemy_atk_mul_x100);
+    jb_experimental(&jb, r->exp_flags, r->mode, r->capacity, r->enemy_hp_mul_x100, r->enemy_atk_mul_x100,
+                    r->enemy_hp_plan, r->enemy_hp_plan_len);
     jb_lit(&jb, ",\"revival\":{\"enabled\":");
     jb_lit(&jb, (r->mode == SH_ROOM_COOP && (r->exp_flags & SH_EXP_REVIVAL)) ? "true" : "false");
     jb_lit(&jb, "},\"content\":{\"cs\":");
@@ -4097,10 +4230,12 @@ static void mm_free_offer_slot(ShMatchmaker *mm, int32_t oidx) {
 
 static inline uint64_t mm_party_own_key(const ShMmParty *p, uint8_t required) {
     if (p->is_room_party) {
-        return sh_exp_option_key(p->exp_flags, p->caps[0], p->enemy_hp_mul_x100, p->enemy_atk_mul_x100);
+        return sh_exp_option_key_ex(p->exp_flags, p->caps[0], p->enemy_hp_mul_x100, p->enemy_atk_mul_x100,
+                                    p->enemy_hp_plan, p->enemy_hp_plan_len);
     }
     if (p->has_custom_config) {
-        return sh_exp_option_key(p->exp_flags, required, p->enemy_hp_mul_x100, p->enemy_atk_mul_x100);
+        return sh_exp_option_key_ex(p->exp_flags, required, p->enemy_hp_mul_x100, p->enemy_atk_mul_x100,
+                                    p->enemy_hp_plan, p->enemy_hp_plan_len);
     }
     return 0u;
 }
@@ -4208,6 +4343,15 @@ SH_API int32_t sh_mm_join(ShMatchmaker *mm, const ShMmJoinReq *req, int64_t now_
     bool has_custom = (!is_room) && ((asked & SH_RULE_CUSTOM) != 0u);
     uint32_t exp_flags = req->exp_flags & SH_EXP_ALL_VALID_MASK;
     uint16_t hp = norm_mul(req->enemy_hp_mul_x100);
+    ShEnemyHpSeg cplan[SH_MAX_HP_PLAN_SEGS];
+    memset(cplan, 0, sizeof(cplan));
+    if (!sh_exp_valid_hp_plan(req->enemy_hp_plan, req->enemy_hp_plan_len)) {
+        if (out_err) *out_err = SH_LOBBY_ERR_BAD_MSG;
+        return -1;
+    }
+    uint8_t clen = (req->enemy_hp_plan_len > 0u)
+                       ? sh_exp_canonical_hp_plan(req->enemy_hp_plan, req->enemy_hp_plan_len, cplan, &hp)
+                       : 0u;
     uint16_t atk = norm_mul(req->enemy_atk_mul_x100);
 
     if (has_custom) {
@@ -4218,7 +4362,7 @@ SH_API int32_t sh_mm_join(ShMatchmaker *mm, const ShMmJoinReq *req, int64_t now_
         /* Custom options must change at least one rule in EVERY requested capacity */
         for (uint8_t i = 0; i < ccnt; i++) {
             uint32_t cf = sh_exp_canonicalize(exp_flags, SH_ROOM_COOP, caps[i]);
-            if (!sh_exp_rule_changed(cf, hp, atk)) {
+            if (!sh_exp_rule_changed(cf, hp, atk) && clen < 2u) {
                 if (out_err) *out_err = SH_LOBBY_ERR_BAD_MSG;
                 return -1;
             }
@@ -4300,6 +4444,8 @@ SH_API int32_t sh_mm_join(ShMatchmaker *mm, const ShMmJoinReq *req, int64_t now_
     p->exp_flags = is_room ? sh_exp_canonicalize(exp_flags, SH_ROOM_COOP, caps[0]) : exp_flags;
     p->enemy_hp_mul_x100 = hp;
     p->enemy_atk_mul_x100 = atk;
+    p->enemy_hp_plan_len = clen;
+    if (clen > 0u) memcpy(p->enemy_hp_plan, cplan, clen * sizeof(ShEnemyHpSeg));
     p->size = req->member_count;
     p->is_room_party = is_room ? 1u : 0u;
     p->has_custom_config = has_custom ? 1u : 0u;
@@ -4475,6 +4621,15 @@ static int32_t mm_create_offer(ShMatchmaker *mm, const PopKey *pk, uint64_t opt_
     o->exp_flags = (uint32_t)(opt_key & 0x3FFu);
     o->enemy_hp_mul_x100 = (uint16_t)((opt_key >> 15) & 0x3FFu);
     o->enemy_atk_mul_x100 = (uint16_t)((opt_key >> 25) & 0x3FFu);
+    o->enemy_hp_plan_len = 0u;
+    for (uint8_t i = 0; i < party_cnt; i++) {
+        const ShMmParty *sp = &mm->parties[party_idxs[i]];
+        if (sp->enemy_hp_plan_len >= 2u && mm_party_own_key(sp, pk->required) == opt_key) {
+            o->enemy_hp_plan_len = sp->enemy_hp_plan_len;
+            memcpy(o->enemy_hp_plan, sp->enemy_hp_plan, sp->enemy_hp_plan_len * sizeof(ShEnemyHpSeg));
+            break;
+        }
+    }
 
     int64_t deadline = now_ms + mm->cfg.accept_ms;
     for (uint8_t i = 0; i < party_cnt; i++) {

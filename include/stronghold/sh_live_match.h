@@ -19,6 +19,7 @@
  * ========================================================================= */
 
 #include "stronghold/sh_bot.h"
+#include "stronghold/sh_lobby.h"
 #include "stronghold/sh_match.h"
 #include "stronghold/sh_net.h"
 #include "stronghold/sh_pool.h"
@@ -302,7 +303,27 @@ typedef struct ShLiveMatchConfig {
     const char *const           *seat_skins_json;    /* optional [num_players] */
     int64_t                      custom_check_ms;    /* default 30000 */
     bool                         has_diy_bring;      /* enter CUSTOM_CHECK after BAND_DRAFT */
+    /* Room experimental flags & enemy multipliers / round HP plan */
+    uint32_t                     exp_flags;
+    uint8_t                      room_capacity;
+    uint16_t                     enemy_hp_mul_x100;
+    uint16_t                     enemy_atk_mul_x100;
+    uint8_t                      enemy_hp_plan_len;
+    ShEnemyHpSeg                 enemy_hp_plan[SH_MAX_HP_PLAN_SEGS];
+    bool                         is_test;            /* room.test || (exp_flags & SH_EXP_CONSOLE) */
 } ShLiveMatchConfig;
+
+#define SH_TEST_PUBLIC_LOG_CAP 12u
+
+typedef struct ShTestLogEntry {
+    uint32_t seq;
+    char     player_id[SH_LIVE_ID_MAX];
+    char     cmd[20];
+    char     args_json[192];
+    int64_t  at_ms;
+    bool     ok;
+    char     code[32];
+} ShTestLogEntry;
 
 typedef struct ShLiveMatch {
     ShMatchState           match;
@@ -422,6 +443,15 @@ typedef struct ShLiveMatch {
     char                   seat_bond_plan_sub[SH_MAX_PLAYER_CAPACITY][4][SH_LIVE_ID_MAX];
     int32_t                seat_bond_plan_sub_cnt[SH_MAX_PLAYER_CAPACITY];
     int32_t                pending_bond_plan_seat;
+
+    /* Test console / 调控台 (m.public.test, testActions, testTimers, testLog) */
+    bool                   is_test;
+    uint32_t               test_seq;
+    uint32_t               test_actions;
+    ShTestLogEntry         test_log[SH_TEST_PUBLIC_LOG_CAP];
+    uint8_t                test_log_count;
+    char                   seat_test_bounty_key[SH_MAX_PLAYER_CAPACITY][20][48];
+    uint8_t                seat_test_bounty_cnt[SH_MAX_PLAYER_CAPACITY];
 } ShLiveMatch;
 
 /* =========================================================================
@@ -487,6 +517,12 @@ SH_API ShLiveErr     sh_live_match_apply_test_cmd(ShLiveMatch *lm, int32_t seat,
                                                   int64_t arg_int, bool has_int,
                                                   bool arg_bool, bool has_bool,
                                                   int64_t now_ms);
+SH_API ShLiveErr     sh_live_match_apply_test_cmd_ex(ShLiveMatch *lm, int32_t seat,
+                                                     const char *cmd, const char *arg_str,
+                                                     int64_t arg_int, bool has_int,
+                                                     bool arg_bool, bool has_bool,
+                                                     const char *args_json,
+                                                     int64_t now_ms);
 
 /* =========================================================================
  * Direct Wire-Exact JSON Emitters (snprintf-style overflow safe)

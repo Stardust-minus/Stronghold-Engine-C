@@ -1431,13 +1431,15 @@ ShMatchErr sh_match_shop_refresh(ShMatchState *m, int32_t seat_idx,
     memset(&ropts, 0, sizeof(ropts));
     ropts.max_tier = lvl;
     ropts.exact_tier = -1;
+    ShSharedPool *sp = sh_match_pool_for(m, seat_idx);
+    ShSharedItemPool *sip = sh_match_item_pool_for(m, seat_idx);
 
     for (int32_t i = 0; i < n_chess; i++) {
         if (keep_frozen && i < old_chess_n &&
             old_slots[i].kind == SH_SLOT_CHESS && !old_slots[i].bought && old_slots[i].locked) {
             p->shop[i] = old_slots[i];
         } else {
-            int32_t cid = sh_shared_pool_roll(&m->pool, &m->rng_shop, &ropts);
+            int32_t cid = sh_shared_pool_roll(sp, &m->rng_shop, &ropts);
             if (cid >= 0 && cid < m->catalog->num_chess) {
                 p->shop[i].chess_idx = (int16_t)cid;
                 p->shop[i].price = (int16_t)m->catalog->chess[cid].price;
@@ -1454,9 +1456,9 @@ ShMatchErr sh_match_shop_refresh(ShMatchState *m, int32_t seat_idx,
         if (keep_frozen && old_idx < SH_MATCH_SHOP_SLOTS &&
             old_slots[old_idx].kind == SH_SLOT_ITEM && !old_slots[old_idx].bought && old_slots[old_idx].locked) {
             p->shop[dst] = old_slots[old_idx];
-        } else if (m->item_pool.num_items > 0) {
-            int32_t iid = sh_shared_pool_roll_item(&m->pool, &m->item_pool, &m->rng_shop, lvl, NULL);
-            if (iid >= 0 && iid < m->item_pool.num_items) {
+        } else if (sip->num_items > 0) {
+            int32_t iid = sh_shared_pool_roll_item(sp, sip, &m->rng_shop, lvl, NULL);
+            if (iid >= 0 && iid < sip->num_items) {
                 p->shop[dst].chess_idx = (int16_t)iid;
                 p->shop[dst].price = (int16_t)m->catalog->item_prices[iid];
                 p->shop[dst].kind = SH_SLOT_ITEM;
@@ -1484,6 +1486,9 @@ ShMatchErr sh_match_shop_buy(ShMatchState *m, int32_t seat_idx, int32_t slot_idx
     if (p->gold < slot->price) return SH_MATCH_ERR_NO_GOLD;
     if (!has_hand_or_bench_room(p)) return SH_MATCH_ERR_HAND_FULL;
 
+    ShSharedPool *sp = sh_match_pool_for(m, seat_idx);
+    ShSharedItemPool *sip = sh_match_item_pool_for(m, seat_idx);
+
     if (slot->kind == SH_SLOT_CHESS) {
         int32_t cid = slot->chess_idx;
         if (cid < 0 || cid >= m->catalog->num_chess) return SH_MATCH_ERR_BAD_TARGET;
@@ -1492,7 +1497,7 @@ ShMatchErr sh_match_shop_buy(ShMatchState *m, int32_t seat_idx, int32_t slot_idx
         slot->bought = 1;
 
         /* Already-displayed shop cards may overdraw stock (exact pool.js invariant) */
-        int32_t taken = sh_shared_pool_take(&m->pool, cid, 1, true);
+        int32_t taken = sh_shared_pool_take(sp, cid, 1, true);
 
         ShMatchUnit u;
         clear_unit(&u);
@@ -1512,23 +1517,69 @@ ShMatchErr sh_match_shop_buy(ShMatchState *m, int32_t seat_idx, int32_t slot_idx
 
     if (slot->kind == SH_SLOT_ITEM) {
         int32_t iid = slot->chess_idx;
-        if (iid < 0 || iid >= m->item_pool.num_items) return SH_MATCH_ERR_BAD_TARGET;
+        if (iid < 0 || iid >= sip->num_items) return SH_MATCH_ERR_BAD_TARGET;
 
         p->gold -= slot->price;
         slot->bought = 1;
 
-        if (!sh_item_pool_can_gain(&m->item_pool, iid)) {
-            int32_t need = sh_item_pool_need(&m->item_pool, iid);
-            int32_t avail = sh_item_pool_left(&m->item_pool, iid);
+        if (!sh_item_pool_can_gain(sip, iid)) {
+            int32_t need = sh_item_pool_need(sip, iid);
+            int32_t avail = sh_item_pool_left(sip, iid);
             int32_t owe = need - (avail < need ? avail : need);
-            if (owe > 0) sh_item_pool_owe(&m->item_pool, iid, owe);
+            if (owe > 0) sh_item_pool_owe(sip, iid, owe);
         }
-        sh_item_pool_on_add(&m->item_pool, iid);
+        sh_item_pool_on_add(sip, iid);
         stow_item_idx(m, p, (int16_t)iid);
         return SH_MATCH_OK;
     }
 
     return SH_MATCH_ERR_BAD_SLOT;
+}
+
+SH_API ShSharedPool *sh_match_pool_for(ShMatchState *m, int32_t seat_idx) {
+    if (!m) return NULL;
+    if (m->static_pool_split && seat_idx >= 0 && seat_idx < m->num_players) {
+        ShSharedPool *sp = sh_pool_group_pool_for(&m->pool_group, seat_idx);
+        if (sp) return sp;
+    }
+    return &m->pool;
+}
+
+SH_API ShSharedItemPool *sh_match_item_pool_for(ShMatchState *m, int32_t seat_idx) {
+    if (!m) return NULL;
+    if (m->static_pool_split && seat_idx >= 0 && seat_idx < m->num_players) {
+        ShSharedItemPool *sip = sh_pool_group_item_pool_for(&m->pool_group, seat_idx);
+        if (sip) return sip;
+    }
+    return &m->item_pool;
+}
+
+SH_API bool sh_match_enable_static_pool_split(ShMatchState *m) {
+    if (!m || m->num_players < 2) return false;
+    if (m->static_pool_split) return true;
+    int32_t spids[SH_MAX_PLAYER_CAPACITY];
+    for (int32_t i = 0; i < m->num_players; i++) spids[i] = (int32_t)m->players[i].player_id;
+    if (!sh_pool_group_init(&m->pool_group, 0, spids, m->num_players, &m->pool, &m->item_pool)) {
+        return false;
+    }
+    if (!sh_split_pool_group(&m->pool_group, &m->rng_pool)) {
+        sh_pool_group_destroy(&m->pool_group);
+        return false;
+    }
+    m->static_pool_split = true;
+    /* Re-roll each player's initial shop from their own dealt pool share */
+    for (int32_t s = 0; s < m->num_players; s++) {
+        (void)sh_match_shop_refresh(m, s, false, true);
+    }
+    return true;
+}
+
+SH_API void sh_match_deinit(ShMatchState *m) {
+    if (!m) return;
+    if (m->static_pool_split) {
+        sh_pool_group_destroy(&m->pool_group);
+        m->static_pool_split = false;
+    }
 }
 
 static ShMatchUnit *find_unit_by_uid(ShMatchPlayer *p, uint32_t uid, int32_t *out_area) {
@@ -1576,8 +1627,9 @@ ShMatchErr sh_match_sell(ShMatchState *m, int32_t seat_idx, uint32_t uid) {
         if (eq_items[i] >= 0) stow_item_idx(m, p, eq_items[i]);
     }
 
-    if (copies > 0 && cid >= 0 && cid < m->pool.num_chess) {
-        sh_shared_pool_give(&m->pool, cid, copies);
+    ShSharedPool *sp = sh_match_pool_for(m, seat_idx);
+    if (copies > 0 && cid >= 0 && cid < sp->num_chess) {
+        sh_shared_pool_give(sp, cid, copies);
     }
 
     int32_t refund = 1;

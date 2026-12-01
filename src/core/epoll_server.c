@@ -1512,10 +1512,66 @@ static const char *lobby_err_code(ShLobbyErr err) {
     }
 }
 
-static void parse_experimental_obj(
+static bool js_parse_mul_x100_tok(const uint8_t *v, size_t vl, uint16_t *out) {
+    if (!v || !out || vl == 0u || vl > 16u) return false;
+    char tmp[24];
+    memcpy(tmp, v, vl);
+    tmp[vl] = '\0';
+    char *end = NULL;
+    double d = strtod(tmp, &end);
+    if (end != tmp + vl || d <= 0.0 || d > 1000.0) return false;
+    if (d <= 10.0) {
+        *out = (uint16_t)(d * 100.0 + 0.5);
+    } else {
+        *out = (uint16_t)(d + 0.5);
+    }
+    return true;
+}
+
+static bool parse_enemy_hp_plan_arr(
+    const uint8_t *arr, size_t alen,
+    ShEnemyHpSeg *out, uint8_t *out_len)
+{
+    if (!arr || alen < 2u || arr[0] != '[' || !out || !out_len) return false;
+    uint8_t n = 0u;
+    size_t pos = js_skip_ws(arr, alen, 1u);
+    while (pos < alen && arr[pos] != ']') {
+        if (n >= SH_MAX_HP_PLAN_SEGS) return false;
+        size_t ve = js_skip_value(arr, alen, pos);
+        if (ve == SIZE_MAX) return false;
+        const uint8_t *seg = arr + pos;
+        size_t slen = ve - pos;
+        if (slen < 2u || seg[0] != '[') return false;
+        size_t sp = js_skip_ws(seg, slen, 1u);
+        size_t f_end = js_skip_value(seg, slen, sp);
+        if (f_end == SIZE_MAX) return false;
+        int64_t from_r = 0;
+        if (!js_parse_i64(seg + sp, f_end - sp, &from_r) || from_r < 1 || from_r > 20) return false;
+        sp = js_skip_ws(seg, slen, f_end);
+        if (sp >= slen || seg[sp] != ',') return false;
+        sp = js_skip_ws(seg, slen, sp + 1u);
+        size_t m_end = js_skip_value(seg, slen, sp);
+        if (m_end == SIZE_MAX) return false;
+        uint16_t mul_x100 = 0u;
+        if (!js_parse_mul_x100_tok(seg + sp, m_end - sp, &mul_x100)) return false;
+        sp = js_skip_ws(seg, slen, m_end);
+        if (sp >= slen || seg[sp] != ']') return false;
+        out[n].from_round = (uint8_t)from_r;
+        out[n].mul_x100 = mul_x100;
+        n++;
+        pos = js_skip_ws(arr, alen, ve);
+        if (pos < alen && arr[pos] == ',') pos = js_skip_ws(arr, alen, pos + 1u);
+    }
+    if (!sh_exp_valid_hp_plan(out, n)) return false;
+    *out_len = n;
+    return true;
+}
+
+static bool parse_experimental_obj(
     const uint8_t *obj, size_t len,
     uint32_t *exp_flags, uint8_t *capacity,
-    uint16_t *hp_mul, uint16_t *atk_mul)
+    uint16_t *hp_mul, uint16_t *atk_mul,
+    ShEnemyHpSeg *hp_plan, uint8_t *hp_plan_len)
 {
     bool b = false;
     if ((js_get_bool(obj, len, "revivalEnabled", &b) || js_get_bool(obj, len, "revival", &b)) && b)
@@ -1539,6 +1595,32 @@ static void parse_experimental_obj(
     }
     if (hp_mul)  (void)js_get_mul_x100(obj, len, "enemyHpMul", hp_mul);
     if (atk_mul) (void)js_get_mul_x100(obj, len, "enemyAtkMul", atk_mul);
+
+    if (hp_plan && hp_plan_len) {
+        *hp_plan_len = 0u;
+        const uint8_t *pv = NULL;
+        size_t pl = 0u;
+        if (js_find_field(obj, len, "enemyHpPlan", &pv, &pl)) {
+            if (!(pl == 4u && memcmp(pv, "null", 4u) == 0)) {
+                ShEnemyHpSeg raw[SH_MAX_HP_PLAN_SEGS];
+                memset(raw, 0, sizeof(raw));
+                uint8_t raw_len = 0u;
+                if (!parse_enemy_hp_plan_arr(pv, pl, raw, &raw_len)) {
+                    return false;
+                }
+                uint16_t flat_mul = hp_mul ? *hp_mul : 100u;
+                uint8_t clen = sh_exp_canonical_hp_plan(raw, raw_len, hp_plan, &flat_mul);
+                if (clen >= 2u) {
+                    *hp_plan_len = clen;
+                    if (hp_mul) *hp_mul = 100u;
+                } else {
+                    *hp_plan_len = 0u;
+                    if (hp_mul) *hp_mul = flat_mul;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 static size_t json_escape_str(char *dst, size_t dst_cap, const char *src) {
@@ -3353,14 +3435,114 @@ static bool js_get_id_u32(const uint8_t *buf, size_t len, const char *key, uint3
     return false;
 }
 
+static const char *mm_reason_to_str(uint8_t reason) {
+    switch (reason) {
+        case SH_MM_REASON_CANCELLED:            return "cancelled";
+        case SH_MM_REASON_DISCONNECTED:         return "disconnected";
+        case SH_MM_REASON_EXPIRED:              return "expired";
+        case SH_MM_REASON_UNAVAILABLE:          return "unavailable";
+        case SH_MM_REASON_CONFIRMATION_TIMEOUT: return "confirmation_timeout";
+        case SH_MM_REASON_ALLOCATION_FAILED:    return "allocation_failed";
+        case SH_MM_REASON_ALLOCATION_TIMEOUT:   return "allocation_timeout";
+        case SH_MM_REASON_PEER_CANCELLED:       return "peer_cancelled";
+        case SH_MM_REASON_PEER_DISCONNECTED:    return "peer_disconnected";
+        case SH_MM_REASON_PEER_LEFT:            return "peer_left";
+        case SH_MM_REASON_MAINTENANCE:          return "maintenance";
+        case SH_MM_REASON_SHUTDOWN:             return "shutdown";
+        default:                                return NULL;
+    }
+}
+
+static const char *mm_non_default_version_str(uint32_t version_hash) {
+    static const char *const k_vers[] = {
+        "act2autochess@V2_1",
+        "act1autochess",
+        "act1autochess@V1_1",
+        "act3autochess@V3_1"
+    };
+    for (size_t i = 0u; i < sizeof(k_vers) / sizeof(k_vers[0]); i++) {
+        if (srv_fnv1a_32(k_vers[i], strlen(k_vers[i])) == version_hash) {
+            return k_vers[i];
+        }
+    }
+    return NULL;
+}
+
+static size_t mm_format_party_extras(
+    const ShMmParty *p, bool include_reason, char *buf, size_t cap)
+{
+    size_t pos = 0u;
+    if (!p || !buf || cap == 0u) return 0u;
+    buf[0] = '\0';
+    pos += (size_t)snprintf(buf + pos, cap - pos, ",\"joinedAt\":%lld", (long long)p->joined_at_ms);
+    const char *vstr = mm_non_default_version_str(p->version_hash);
+    if (vstr && pos < cap) {
+        pos += (size_t)snprintf(buf + pos, cap - pos, ",\"version\":\"%s\"", vstr);
+    }
+    if (p->cap_count > 1u && pos < cap) {
+        pos += (size_t)snprintf(buf + pos, cap - pos, ",\"capacities\":[");
+        for (uint8_t ci = 0u; ci < p->cap_count && ci < SH_MM_MAX_CAPS && pos < cap; ci++) {
+            pos += (size_t)snprintf(buf + pos, cap - pos, "%s%u", ci ? "," : "", (unsigned)p->caps[ci]);
+        }
+        if (pos < cap) pos += (size_t)snprintf(buf + pos, cap - pos, "]");
+    }
+    if (p->asked_mask != SH_RULE_WILDCARD_MASK && pos < cap) {
+        pos += (size_t)snprintf(buf + pos, cap - pos, ",\"rules\":[");
+        bool first = true;
+        if ((p->asked_mask & SH_RULE_STANDARD) != 0u && pos < cap) {
+            pos += (size_t)snprintf(buf + pos, cap - pos, "%s\"standard\"", first ? "" : ",");
+            first = false;
+        }
+        if ((p->asked_mask & SH_RULE_EXPERIMENTAL) != 0u && pos < cap) {
+            pos += (size_t)snprintf(buf + pos, cap - pos, "%s\"experimental\"", first ? "" : ",");
+            first = false;
+        }
+        if ((p->asked_mask & SH_RULE_CUSTOM) != 0u && pos < cap) {
+            pos += (size_t)snprintf(buf + pos, cap - pos, "%s\"custom\"", first ? "" : ",");
+            first = false;
+        }
+        if (pos < cap) pos += (size_t)snprintf(buf + pos, cap - pos, "]");
+    }
+    if (p->has_custom_config && pos < cap) {
+        char cfg_json[512];
+        sh_lobby_format_experimental_json(
+            p->exp_flags, SH_ROOM_COOP, SH_LOBBY_DEFAULT_CAPACITY,
+            p->enemy_hp_mul_x100, p->enemy_atk_mul_x100,
+            p->enemy_hp_plan, p->enemy_hp_plan_len,
+            cfg_json, sizeof(cfg_json));
+        pos += (size_t)snprintf(buf + pos, cap - pos, ",\"config\":%s", cfg_json);
+    }
+    if (p->is_room_party && p->room_code_key != 0u && pos < cap) {
+        char rcode[8];
+        sh_room_code_unpack(p->room_code_key, rcode);
+        pos += (size_t)snprintf(buf + pos, cap - pos, ",\"partyRoomCode\":\"%s\"", rcode);
+    }
+    if (include_reason && p->last_reason != SH_MM_REASON_NONE && pos < cap) {
+        const char *rs = mm_reason_to_str(p->last_reason);
+        if (rs) {
+            pos += (size_t)snprintf(buf + pos, cap - pos, ",\"reason\":\"%s\"", rs);
+        }
+    }
+    return pos;
+}
+
 static void notify_mm_offer_state(ShServer *srv, int32_t offer_idx, bool send_legacy_offer) {
     const ShMmOffer *off = sh_mm_get_offer(srv->mm, offer_idx);
     if (!off || !off->active) return;
 
     const char *dstr = diff_to_str(off->difficulty);
+    char off_exp[512];
+    sh_lobby_format_experimental_json(
+        off->exp_flags, SH_ROOM_COOP, off->required,
+        off->enemy_hp_mul_x100, off->enemy_atk_mul_x100,
+        off->enemy_hp_plan, off->enemy_hp_plan_len,
+        off_exp, sizeof(off_exp));
+
     for (uint8_t pi = 0; pi < off->party_count; pi++) {
         const ShMmParty *p = sh_mm_get_party(srv->mm, off->party_idxs[pi]);
         if (!p || !p->active) continue;
+        char extras[768];
+        mm_format_party_extras(p, false, extras, sizeof(extras));
         for (uint8_t mi = 0; mi < p->size; mi++) {
             uint32_t sid = p->member_session_ids[mi];
             int32_t sidx = sh_lobby_find_session_by_id(srv->lobby, sid);
@@ -3368,16 +3550,17 @@ static void notify_mm_offer_state(ShServer *srv, int32_t offer_idx, bool send_le
             int32_t cidx = srv->session_to_conn[sidx];
             if (cidx < 0 || !srv->conns[cidx].active) continue;
 
-            char qst[512];
+            char qst[1536];
             int qn = snprintf(
                 qst, sizeof(qst),
                 "{\"t\":\"queue.state\",\"state\":\"offered\",\"offerId\":\"o%u\",\"ticketId\":\"t%u\","
                 "\"difficulty\":\"%s\",\"required\":%u,\"acceptedCount\":%u,\"accepted\":%s,"
-                "\"acceptedCards\":[],\"experimental\":{},\"deadline\":%lld,\"expiresAt\":%lld}",
+                "\"acceptedCards\":[],\"experimental\":%s,\"deadline\":%lld,\"expiresAt\":%lld%s}",
                 off->offer_id, p->member_ticket_ids[mi], dstr,
                 (unsigned)off->required, (unsigned)off->accepted_count,
                 p->member_accepted[mi] ? "true" : "false",
-                (long long)off->deadline_ms, (long long)off->deadline_ms);
+                off_exp,
+                (long long)off->deadline_ms, (long long)off->deadline_ms, extras);
             if (qn > 0 && (size_t)qn < sizeof(qst)) {
                 (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT, (const uint8_t *)qst, (size_t)qn, false);
             }
@@ -3488,16 +3671,18 @@ static void srv_send_queue_state_for_session(ShServer *srv, int32_t cidx, uint32
             }
             (void)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "]");
         }
-        char qst[768];
+        char extras[768];
+        mm_format_party_extras(p, true, extras, sizeof(extras));
+        char qst[1536];
         int qn = snprintf(
             qst, sizeof(qst),
             "{\"t\":\"queue.state\",\"state\":\"queued\",\"ticketId\":\"t%u\","
             "\"partyId\":%u,\"difficulty\":\"%s\",\"required\":%u,"
             "\"waitingCount\":%u,\"partySize\":%u,"
-            "\"deadline\":%lld,\"expiresAt\":%lld%s}",
+            "\"deadline\":%lld,\"expiresAt\":%lld%s%s}",
             tid, p->party_id, diff_s, req_seats,
             max_pop, (unsigned)p->size,
-            (long long)p->expires_at_ms, (long long)p->expires_at_ms, multi_frag);
+            (long long)p->expires_at_ms, (long long)p->expires_at_ms, multi_frag, extras);
         if (qn > 0 && (size_t)qn < sizeof(qst)) {
             (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT, (const uint8_t *)qst, (size_t)qn, false);
         }
@@ -4831,8 +5016,12 @@ static void handle_ws_text(
                     return;
                 }
             }
-            parse_experimental_obj(exp_v, exp_vl, &opts.exp_flags, &opts.capacity,
-                                   &opts.enemy_hp_mul_x100, &opts.enemy_atk_mul_x100);
+            if (!parse_experimental_obj(exp_v, exp_vl, &opts.exp_flags, &opts.capacity,
+                                        &opts.enemy_hp_mul_x100, &opts.enemy_atk_mul_x100,
+                                        opts.enemy_hp_plan, &opts.enemy_hp_plan_len)) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid experimental options", &insp);
+                return;
+            }
             if ((opts.exp_flags & SH_EXP_PRIVATE_ONLY_MASK) != 0u) {
                 send_err_json(srv, idx, "BAD_MSG", "private-only experimental option not allowed at create", &insp);
                 return;
@@ -4995,18 +5184,29 @@ static void handle_ws_text(
         uint8_t new_cap = r ? r->capacity : SH_LOBBY_DEFAULT_CAPACITY;
         uint16_t hp_mul = 100u;
         uint16_t atk_mul = 100u;
+        ShEnemyHpSeg hp_plan[SH_MAX_HP_PLAN_SEGS];
+        memset(hp_plan, 0, sizeof(hp_plan));
+        uint8_t hp_plan_len = 0u;
 
         const uint8_t *exp_v = NULL;
         size_t exp_vl = 0u;
+        bool exp_ok = false;
         if (js_find_field(payload, payload_len, "experimental", &exp_v, &exp_vl) &&
             exp_vl >= 2u && exp_v[0] == '{') {
-            parse_experimental_obj(exp_v, exp_vl, &exp_flags, &new_cap, &hp_mul, &atk_mul);
+            exp_ok = parse_experimental_obj(exp_v, exp_vl, &exp_flags, &new_cap, &hp_mul, &atk_mul,
+                                            hp_plan, &hp_plan_len);
         } else {
-            parse_experimental_obj(payload, payload_len, &exp_flags, &new_cap, &hp_mul, &atk_mul);
+            exp_ok = parse_experimental_obj(payload, payload_len, &exp_flags, &new_cap, &hp_mul, &atk_mul,
+                                            hp_plan, &hp_plan_len);
+        }
+        if (!exp_ok) {
+            send_err_json(srv, idx, "BAD_MSG", "invalid experimental options", &insp);
+            return;
         }
 
-        ShLobbyErr err = sh_lobby_set_experimental(
-            srv->lobby, c->session_idx, exp_flags, new_cap, hp_mul, atk_mul);
+        ShLobbyErr err = sh_lobby_set_experimental_ex(
+            srv->lobby, c->session_idx, exp_flags, new_cap, hp_mul, atk_mul,
+            hp_plan, hp_plan_len);
         if (err != SH_LOBBY_OK) {
             send_err_json(srv, idx, lobby_err_code(err), "set experimental failed", &insp);
             return;
@@ -5895,6 +6095,16 @@ static void handle_ws_text(
         lcfg.state_delta = srv->delta;
         srv_apply_version_to_lcfg(srv, &lcfg, r->version_str, lcfg.match_id);
         lcfg.ai_picks_last = (r->ai_picks_last != 0u);
+        lcfg.is_test = (r->test != 0u) || ((r->exp_flags & SH_EXP_CONSOLE) != 0u);
+        lcfg.exp_flags = r->exp_flags;
+        lcfg.room_capacity = r->capacity;
+        lcfg.enemy_hp_mul_x100 = r->enemy_hp_mul_x100;
+        lcfg.enemy_atk_mul_x100 = r->enemy_atk_mul_x100;
+        lcfg.enemy_hp_plan_len = r->enemy_hp_plan_len;
+        if (r->enemy_hp_plan_len > 0u) {
+            memcpy(lcfg.enemy_hp_plan, r->enemy_hp_plan,
+                   (size_t)r->enemy_hp_plan_len * sizeof(ShEnemyHpSeg));
+        }
         const char *seat_lo[SH_MAX_PLAYER_CAPACITY] = {0};
         const char *seat_ops[SH_MAX_PLAYER_CAPACITY] = {0};
         const char *seat_no[SH_MAX_PLAYER_CAPACITY] = {0};
@@ -6103,17 +6313,28 @@ static void handle_ws_text(
             }
             char arg_str[64] = "";
             if (!js_get_string(av, al, "id", arg_str, sizeof(arg_str))) {
-                (void)js_get_string(av, al, "name", arg_str, sizeof(arg_str));
+                if (!js_get_string(av, al, "enemyKey", arg_str, sizeof(arg_str))) {
+                    (void)js_get_string(av, al, "name", arg_str, sizeof(arg_str));
+                }
             }
             int64_t arg_int = 0;
             bool has_int = js_get_i64(av, al, "amount", &arg_int) ||
                            js_get_i64(av, al, "value", &arg_int) ||
+                           js_get_i64(av, al, "layers", &arg_int) ||
+                           js_get_i64(av, al, "count", &arg_int) ||
                            js_get_i64(av, al, "round", &arg_int);
             bool arg_bool = false;
             bool has_bool = js_get_bool(av, al, "on", &arg_bool);
-            ShLiveErr terr = sh_live_match_apply_test_cmd(rm->lm, seat, cmd_s, arg_str,
-                                                          arg_int, has_int, arg_bool, has_bool, now_ms);
+            char args_raw[192] = "{}";
+            if (args_v && args_l >= 2u && args_v[0] == '{' && args_l < sizeof(args_raw)) {
+                memcpy(args_raw, args_v, args_l);
+                args_raw[args_l] = '\0';
+            }
+            ShLiveErr terr = sh_live_match_apply_test_cmd_ex(rm->lm, seat, cmd_s, arg_str,
+                                                             arg_int, has_int, arg_bool, has_bool,
+                                                             args_raw, now_ms);
             if (terr != SH_LIVE_OK) {
+                flush_match_dirty(srv, rm, now_ms);
                 send_err_json(srv, idx, live_err_code(terr), "test command rejected", &insp);
                 return;
             }
@@ -6277,8 +6498,12 @@ static void handle_ws_text(
         size_t exp_vl = 0u;
         if (js_find_field(payload, payload_len, "experimental", &exp_v, &exp_vl) &&
             exp_vl >= 2u && exp_v[0] == '{') {
-            parse_experimental_obj(exp_v, exp_vl, &req.exp_flags, NULL,
-                                   &req.enemy_hp_mul_x100, &req.enemy_atk_mul_x100);
+            if (!parse_experimental_obj(exp_v, exp_vl, &req.exp_flags, NULL,
+                                        &req.enemy_hp_mul_x100, &req.enemy_atk_mul_x100,
+                                        req.enemy_hp_plan, &req.enemy_hp_plan_len)) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid matchmaking experimental options", &insp);
+                return;
+            }
         }
 
         if (s->room_idx >= 0) {
@@ -6310,6 +6535,7 @@ static void handle_ws_text(
             }
             req.is_room_party = 1u;
             req.room_code_key = r->code_key;
+            req.version_hash = r->version_hash;
             req.diffs[0] = r->difficulty;
             req.diff_count = 1u;
             req.caps[0] = r->capacity;
@@ -6317,6 +6543,11 @@ static void handle_ws_text(
             req.exp_flags = r->exp_flags;
             req.enemy_hp_mul_x100 = r->enemy_hp_mul_x100;
             req.enemy_atk_mul_x100 = r->enemy_atk_mul_x100;
+            req.enemy_hp_plan_len = r->enemy_hp_plan_len;
+            if (r->enemy_hp_plan_len > 0u) {
+                memcpy(req.enemy_hp_plan, r->enemy_hp_plan,
+                       (size_t)r->enemy_hp_plan_len * sizeof(ShEnemyHpSeg));
+            }
             for (uint8_t i = 0; i < r->capacity; i++) {
                 if (r->seats[i].occupied && !r->seats[i].is_bot && r->seats[i].session_idx >= 0) {
                     const ShSession *ms = sh_lobby_get_session(srv->lobby, r->seats[i].session_idx);
@@ -6367,21 +6598,23 @@ static void handle_ws_text(
                 }
                 (void)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "]");
             }
+            char extras[768];
+            mm_format_party_extras(p, true, extras, sizeof(extras));
             for (uint8_t mi = 0; mi < p->size; mi++) {
                 int32_t msidx = sh_lobby_find_session_by_id(srv->lobby, p->member_session_ids[mi]);
                 if (msidx < 0 || (uint32_t)msidx >= srv->session_map_cap) continue;
                 int32_t mcidx = srv->session_to_conn[msidx];
                 if (mcidx < 0 || !srv->conns[mcidx].active) continue;
-                char qst[768];
+                char qst[1536];
                 int qn = snprintf(
                     qst, sizeof(qst),
                     "{\"t\":\"queue.state\",\"state\":\"queued\",\"ticketId\":\"t%u\","
                     "\"partyId\":%u,\"difficulty\":\"%s\",\"required\":%u,"
                     "\"waitingCount\":%u,\"partySize\":%u,"
-                    "\"deadline\":%lld,\"expiresAt\":%lld%s}",
+                    "\"deadline\":%lld,\"expiresAt\":%lld%s%s}",
                     p->member_ticket_ids[mi], p->party_id, diff_s, req_seats,
                     max_pop, (unsigned)p->size,
-                    (long long)p->expires_at_ms, (long long)p->expires_at_ms, multi_frag);
+                    (long long)p->expires_at_ms, (long long)p->expires_at_ms, multi_frag, extras);
                 if (qn > 0 && (size_t)qn < sizeof(qst)) {
                     (void)conn_send_ws_frame(srv, mcidx, SH_WS_OP_TEXT, (const uint8_t *)qst, (size_t)qn, false);
                 }
@@ -6514,7 +6747,18 @@ static void handle_ws_text(
                 opts.exp_flags = off->exp_flags;
                 opts.enemy_hp_mul_x100 = off->enemy_hp_mul_x100;
                 opts.enemy_atk_mul_x100 = off->enemy_atk_mul_x100;
+                opts.enemy_hp_plan_len = off->enemy_hp_plan_len;
+                if (off->enemy_hp_plan_len > 0u) {
+                    memcpy(opts.enemy_hp_plan, off->enemy_hp_plan,
+                           (size_t)off->enemy_hp_plan_len * sizeof(ShEnemyHpSeg));
+                }
                 opts.version_hash = off->version_hash;
+                char off_exp_j[512];
+                sh_lobby_format_experimental_json(
+                    off->exp_flags, SH_ROOM_COOP, off_req,
+                    off->enemy_hp_mul_x100, off->enemy_atk_mul_x100,
+                    off->enemy_hp_plan, off->enemy_hp_plan_len,
+                    off_exp_j, sizeof(off_exp_j));
 
                 ShLobbyErr cerr = SH_LOBBY_OK;
                 int32_t room_idx = sh_lobby_create_matchmade_room(
@@ -6529,12 +6773,12 @@ static void handle_ws_text(
                             if (msidx < 0 || (uint32_t)msidx >= srv->session_map_cap) continue;
                             int32_t mcidx = srv->session_to_conn[msidx];
                             if (mcidx < 0 || !srv->conns[mcidx].active) continue;
-                            char mmsg[320];
+                            char mmsg[896];
                             int mn = snprintf(
                                 mmsg, sizeof(mmsg),
                                 "{\"t\":\"queue.state\",\"state\":\"matched\",\"ticketId\":\"t%u\","
-                                "\"offerId\":\"o%u\",\"difficulty\":\"%s\",\"required\":%u,\"code\":\"%s\",\"experimental\":{}}",
-                                member_tids[k], off_id_u, diff_to_str(off_diff), (unsigned)off_req, mr->code);
+                                "\"offerId\":\"o%u\",\"difficulty\":\"%s\",\"required\":%u,\"code\":\"%s\",\"experimental\":%s}",
+                                member_tids[k], off_id_u, diff_to_str(off_diff), (unsigned)off_req, mr->code, off_exp_j);
                             if (mn > 0 && (size_t)mn < sizeof(mmsg)) {
                                 (void)conn_send_ws_frame(srv, mcidx, SH_WS_OP_TEXT, (const uint8_t *)mmsg, (size_t)mn, false);
                             }
@@ -6930,10 +7174,17 @@ static bool srv_coord_dispatch_remote_match(
     size_t pos = 0u;
     const char *ver_s = r->version_str[0] ? r->version_str : SH_DEFAULT_VERSION_ID;
     const char *mid_s = r->mode_id[0] ? r->mode_id : sh_lobby_mode_id(r->mode, r->difficulty);
+    char exp_j[512];
+    sh_lobby_format_experimental_json(
+        r->exp_flags, r->mode, r->capacity,
+        r->enemy_hp_mul_x100, r->enemy_atk_mul_x100,
+        r->enemy_hp_plan, r->enemy_hp_plan_len,
+        exp_j, sizeof(exp_j));
     pos += (size_t)snprintf(
         req + pos, req_cap - pos,
         "{\"matchId\":%u,\"roomCode\":\"%s\",\"mode\":\"%s\",\"difficulty\":\"%s\","
         "\"modeId\":\"%s\",\"version\":\"%s\",\"test\":%s,\"expFlags\":%u,"
+        "\"capacity\":%u,\"enemyHpMulX100\":%u,\"enemyAtkMulX100\":%u,\"experimental\":%s,"
         "\"aiPicksLast\":%s,\"soloUnlimited\":%s,\"timerScale\":%.4f,\"seats\":[",
         match_id, r->code,
         (r->mode == SH_ROOM_COOP) ? "coop" : "solo",
@@ -6942,6 +7193,10 @@ static bool srv_coord_dispatch_remote_match(
         ver_s,
         r->test ? "true" : "false",
         (unsigned)r->exp_flags,
+        (unsigned)r->capacity,
+        (unsigned)r->enemy_hp_mul_x100,
+        (unsigned)r->enemy_atk_mul_x100,
+        exp_j,
         r->ai_picks_last ? "true" : "false",
         r->solo_unlimited ? "true" : "false",
         (srv->cfg.timer_scale > 0.0) ? srv->cfg.timer_scale : 1.0);
@@ -8260,6 +8515,25 @@ static void srv_handle_cluster_prepare(
         if (js_get_bool(body, body_len, "test", &ptest)) r_mut->test = ptest;
         int64_t pexp = 0;
         if (js_get_i64(body, body_len, "expFlags", &pexp) && pexp >= 0) r_mut->exp_flags = (uint32_t)pexp;
+        int64_t pcap = 0;
+        if (js_get_i64(body, body_len, "capacity", &pcap) && pcap >= 1 && pcap <= SH_LOBBY_MAX_SEATS) {
+            r_mut->capacity = (uint8_t)pcap;
+        }
+        int64_t php = 0, patk = 0;
+        if (js_get_i64(body, body_len, "enemyHpMulX100", &php) && php >= 100 && php <= 1000) {
+            r_mut->enemy_hp_mul_x100 = (uint16_t)php;
+        }
+        if (js_get_i64(body, body_len, "enemyAtkMulX100", &patk) && patk >= 100 && patk <= 1000) {
+            r_mut->enemy_atk_mul_x100 = (uint16_t)patk;
+        }
+        const uint8_t *pexp_v = NULL;
+        size_t pexp_vl = 0u;
+        if (js_find_field(body, body_len, "experimental", &pexp_v, &pexp_vl) &&
+            pexp_vl >= 2u && pexp_v[0] == '{') {
+            (void)parse_experimental_obj(pexp_v, pexp_vl, &r_mut->exp_flags, &r_mut->capacity,
+                                         &r_mut->enemy_hp_mul_x100, &r_mut->enemy_atk_mul_x100,
+                                         r_mut->enemy_hp_plan, &r_mut->enemy_hp_plan_len);
+        }
         for (uint8_t si = 0u; si < r_mut->capacity && si < SH_LOBBY_MAX_SEATS; si++) {
             if (r_mut->seats[si].occupied && !r_mut->seats[si].is_bot) {
                 r_mut->seats[si].ready = 1u;
@@ -8387,6 +8661,16 @@ static void srv_handle_cluster_prepare(
     (void)js_get_bool(body, body_len, "aiPicksLast", &prep_ai_last);
     (void)js_get_bool(body, body_len, "soloUnlimited", &prep_solo_unlim);
     lcfg.ai_picks_last = prep_ai_last;
+    lcfg.is_test = (r->test != 0u) || ((r->exp_flags & SH_EXP_CONSOLE) != 0u);
+    lcfg.exp_flags = r->exp_flags;
+    lcfg.room_capacity = r->capacity;
+    lcfg.enemy_hp_mul_x100 = r->enemy_hp_mul_x100;
+    lcfg.enemy_atk_mul_x100 = r->enemy_atk_mul_x100;
+    lcfg.enemy_hp_plan_len = r->enemy_hp_plan_len;
+    if (r->enemy_hp_plan_len > 0u) {
+        memcpy(lcfg.enemy_hp_plan, r->enemy_hp_plan,
+               (size_t)r->enemy_hp_plan_len * sizeof(ShEnemyHpSeg));
+    }
     lcfg.opkit_registry = srv->opkit_registry;
     lcfg.start_ms = now_ms;
     lcfg.difficulty = diff_to_str(r->difficulty);

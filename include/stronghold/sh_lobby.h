@@ -281,6 +281,12 @@ typedef struct ShAiTakeoverVote {
 } ShAiTakeoverVote;
 
 #define SH_AI_TAKEOVER_MAX_VOTES 4u
+#define SH_MAX_HP_PLAN_SEGS      6u
+
+typedef struct ShEnemyHpSeg {
+    uint8_t  from_round; /* 1..20, first segment == 1, strictly ascending */
+    uint16_t mul_x100;   /* one of {100, 125, 150, 200, 250, 300, 500} */
+} ShEnemyHpSeg;
 
 typedef struct ShRoom {
     uint32_t code_key;
@@ -295,6 +301,8 @@ typedef struct ShRoom {
     uint64_t match_addrs[SH_LOBBY_MAX_SEATS];
     uint16_t enemy_hp_mul_x100;
     uint16_t enemy_atk_mul_x100;
+    uint8_t  enemy_hp_plan_len;
+    ShEnemyHpSeg enemy_hp_plan[SH_MAX_HP_PLAN_SEGS];
     uint8_t  mode;
     uint8_t  difficulty;
     uint8_t  source;
@@ -360,6 +368,8 @@ typedef struct ShRoomListEntry {
     int64_t  created_at_ms;
     uint16_t enemy_hp_mul_x100;
     uint16_t enemy_atk_mul_x100;
+    uint8_t  enemy_hp_plan_len;
+    ShEnemyHpSeg enemy_hp_plan[SH_MAX_HP_PLAN_SEGS];
     uint8_t  humans;
     uint8_t  filled;
     uint8_t  capacity;
@@ -387,6 +397,8 @@ typedef struct ShLobbyRoomCreateOpts {
     uint32_t exp_flags;
     uint16_t enemy_hp_mul_x100;
     uint16_t enemy_atk_mul_x100;
+    uint8_t  enemy_hp_plan_len;
+    ShEnemyHpSeg enemy_hp_plan[SH_MAX_HP_PLAN_SEGS];
     uint32_t version_hash;
     const char *version_str;
     const char *fixed_code;
@@ -451,6 +463,22 @@ SH_API ShLobbyErr sh_lobby_remove_bot(ShLobby *lobby, int32_t host_session_idx, 
 SH_API ShLobbyErr sh_lobby_set_experimental(ShLobby *lobby, int32_t host_session_idx,
                                             uint32_t exp_flags, uint8_t new_capacity,
                                             uint16_t enemy_hp_mul_x100, uint16_t enemy_atk_mul_x100);
+SH_API ShLobbyErr sh_lobby_set_experimental_ex(ShLobby *lobby, int32_t host_session_idx,
+                                               uint32_t exp_flags, uint8_t new_capacity,
+                                               uint16_t enemy_hp_mul_x100, uint16_t enemy_atk_mul_x100,
+                                               const ShEnemyHpSeg *hp_plan, uint8_t hp_plan_len);
+SH_API size_t     sh_lobby_format_experimental_json(uint32_t exp_flags, uint8_t mode, uint8_t capacity,
+                                                    uint16_t hp_mul_x100, uint16_t atk_mul_x100,
+                                                    const ShEnemyHpSeg *hp_plan, uint8_t hp_plan_len,
+                                                    char *buf, size_t cap);
+SH_API bool       sh_exp_valid_hp_plan(const ShEnemyHpSeg *plan, uint8_t len);
+SH_API uint8_t    sh_exp_canonical_hp_plan(const ShEnemyHpSeg *in, uint8_t in_len,
+                                           ShEnemyHpSeg *out, uint16_t *out_flat_mul);
+SH_API uint16_t   sh_exp_hp_mul_for_round(uint16_t hp_mul_x100, const ShEnemyHpSeg *plan,
+                                          uint8_t plan_len, int32_t round);
+SH_API uint64_t   sh_exp_option_key_ex(uint32_t exp_flags, uint8_t capacity,
+                                       uint16_t hp_mul_x100, uint16_t atk_mul_x100,
+                                       const ShEnemyHpSeg *hp_plan, uint8_t hp_plan_len);
 SH_API ShLobbyErr sh_lobby_set_listed(ShLobby *lobby, int32_t host_session_idx, bool listed);
 SH_API ShLobbyErr sh_lobby_set_queued(ShLobby *lobby, int32_t room_idx, bool queued);
 SH_API ShLobbyErr sh_lobby_set_manual_pending(ShLobby *lobby, int32_t room_idx, bool manual_pending);
@@ -547,6 +575,8 @@ typedef struct ShMmJoinReq {
     uint32_t exp_flags;
     uint16_t enemy_hp_mul_x100;
     uint16_t enemy_atk_mul_x100;
+    uint8_t  enemy_hp_plan_len;
+    ShEnemyHpSeg enemy_hp_plan[SH_MAX_HP_PLAN_SEGS];
 } ShMmJoinReq;
 
 typedef struct ShMmParty {
@@ -561,6 +591,8 @@ typedef struct ShMmParty {
     uint32_t exp_flags;
     uint16_t enemy_hp_mul_x100;
     uint16_t enemy_atk_mul_x100;
+    uint8_t  enemy_hp_plan_len;
+    ShEnemyHpSeg enemy_hp_plan[SH_MAX_HP_PLAN_SEGS];
     uint8_t  size;
     uint8_t  is_room_party;
     uint8_t  has_custom_config;
@@ -588,6 +620,8 @@ typedef struct ShMmOffer {
     uint32_t exp_flags;
     uint16_t enemy_hp_mul_x100;
     uint16_t enemy_atk_mul_x100;
+    uint8_t  enemy_hp_plan_len;
+    ShEnemyHpSeg enemy_hp_plan[SH_MAX_HP_PLAN_SEGS];
     int64_t  deadline_ms;
     uint8_t  difficulty;
     uint8_t  required;

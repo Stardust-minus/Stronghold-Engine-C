@@ -963,7 +963,7 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
         "\"serverNow\":",
         "\"modeId\":\"mode_single_funny\"",
         "\"difficulty\":\"FUNNY\"",
-        "\"experimental\":{}",
+        "\"experimental\":{\"revivalEnabled\":false,\"disableSharedPool\":false}",
         "\"stageId\":\"act1autochess_m01\"",
         "\"setupRevision\":0",
         "\"rerollVote\":null",
