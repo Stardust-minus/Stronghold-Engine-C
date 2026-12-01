@@ -173,6 +173,7 @@ typedef struct ShMatchCmd {
     uint32_t       replace_uid; /* optional replaceUid for g.equip */
     int32_t        to_area;     /* 0=unspecified, 1=board, 2=hand, 3=temp */
     int32_t        to_idx;      /* optional target hand/temp slot index (-1 if unset) */
+    char           diy_slots_json[256]; /* optional raw JSON array for g.diyBring.slots */
 } ShMatchCmd;
 
 /* =========================================================================
@@ -403,6 +404,14 @@ typedef struct ShLiveMatch {
     char                  *seat_not_owned_json[SH_MAX_PLAYER_CAPACITY];
     char                  *seat_diy_json[SH_MAX_PLAYER_CAPACITY];
     char                  *seat_skins_json[SH_MAX_PLAYER_CAPACITY];
+
+    /* Regulation solo split-choice bond draw (act3autochess@V3_1 INFO_CHECK) */
+    bool                   regulation_bond_draw;
+    bool                   has_bond_choice;
+    int32_t                bond_choice_group_len;
+    int32_t                bond_choice_groups[2][SH_MATCH_MAX_BONDS];
+    int32_t                bond_choice_picked;
+    uint32_t               base_drawn_bond_mask;
 } ShLiveMatch;
 
 /* =========================================================================

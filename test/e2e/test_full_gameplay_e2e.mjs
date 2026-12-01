@@ -388,8 +388,8 @@ try {
   p1.clear();
   p2.send({ t: 'g.speedVote', agree: true, rid: 8 });
   const sv2 = await p1.waitFor(m => m.t === 'm.public' && m.speedVote?.agreed?.length === 2);
-  check(sv2?.speedVote?.agreed?.length === 2 && sv2?.speedVote?.on === true && sv2?.speedVote?.speed === 2,
-    `2-human speedVote 2/2 -> on=true speed=2`);
+  check(sv2?.speedVote?.agreed?.length === 2 && sv2?.speedVote?.on === true && sv2?.speedVote?.speed === 4,
+    `2-human speedVote 2/2 -> on=true speed=4`);
 
   // Mid-COMBAT disconnect & reconnect for p2!
   p1.clear(); p2.clear();
