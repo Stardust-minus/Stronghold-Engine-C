@@ -1065,7 +1065,7 @@ static void test_extended_room_commands(void) {
     int32_t rn = sh_lobby_emit_room_state_json(lobby, ridx, 1000, buf, sizeof(buf));
     assert(rn > 0 && json_is_valid(buf));
     assert(strstr(buf, "\"version\":\"act2autochess\"") == NULL);
-    assert(strstr(buf, "\"modeId\":\"mode_multi_normal\"") != NULL);
+    assert(strstr(buf, "\"modeId\":") == NULL);
     assert(strstr(buf, "\"content\":{\"cs\":\"" SH_LOBBY_VANILLA_CS "\",\"vanilla\":true,\"plugins\":[]}") != NULL);
 
     /* setDifficulty */

@@ -75,6 +75,7 @@ typedef struct ShServerConfig {
     const char            *data_dir;           /* Optional game data directory (NULL uses built-in synthetic data) */
     const char            *shared_dir;         /* Optional /shared/ JS directory */
     const char            *sim_dir;            /* Optional /sim/ JS directory */
+    const char            *packs_dir;          /* Optional language packs directory (default: <repo>/packs) */
     uint32_t               max_conns;          /* 0 -> SH_SERVER_DEFAULT_MAX_CONNS (16384) */
     uint32_t               worker_threads;     /* Optional worker thread hint */
     size_t                 ws_max_payload;     /* 0 -> 64 KiB */
@@ -99,13 +100,27 @@ typedef struct ShServerConfig {
 
     /* Production cluster auth, ops, persistence & identity fields (all default NULL/0/false) */
     const char            *cluster_secret;     /* Shared cluster HMAC secret (--cluster-secret / ARK_CLUSTER_SECRET) */
+    const char            *cluster_secret_file;/* Shared cluster HMAC secret file (--cluster-secret-file / ARK_CLUSTER_SECRET_FILE) */
+    const char            *coordinator_host;   /* Coordinator host for ingress/game-node (--coordinator / ARK_COORDINATOR_HOST) */
+    uint16_t               coordinator_port;   /* Coordinator port (default 3000; --coordinator-port / ARK_COORDINATOR_PORT) */
+    const char            *game_nodes_csv;     /* Comma-separated id=host:port game nodes (--game-nodes / ARK_GAME_NODES) */
     const char            *identity_secret;    /* Identity keyring/secret (--identity-key / ARK_IDENTITY_SECRET) */
+    const char            *identity_key_file;  /* Identity keyring file (--identity-key-file / SP_IDENTITY_KEY_FILE) */
     const char            *result_secret;      /* Receipt keyring/secret (--result-key / ARK_RESULT_SECRET) */
+    const char            *result_key_file;    /* Receipt keyring file (--result-key-file / SP_RESULT_KEY_FILE) */
+    const char            *owner_file;         /* Owner mark JSON file (--owner-file / SP_OWNER_FILE) */
     const char            *limit_file;         /* OnlineLimit hot-reload JSON file (--limit-file / ARK_ONLINE_LIMIT_FILE) */
     const char            *redis_url;          /* Redis/Valkey URL (--redis-url / REDIS_URL) */
+    const char            *redis_password_file;/* Redis/Valkey password file (--redis-password-file / SP_REDIS_PASSWORD_FILE) */
     const char            *disk_persist_dir;   /* Atomic local disk persist dir (--disk-persist / ARK_PERSIST_DIR) */
     const char            *node_id;            /* Node identifier (--node-id, default "node-1") */
     const char            *build_tag;          /* Client build tag returned by /client-build & /healthz (--build-tag / SP_CLIENT_BUILD) */
+    const char            *versions_csv;       /* Enabled official versions CSV or "all" (--versions / SP_VERSIONS) */
+    const char            *version_default;    /* Default lobby version id (--version-default / SP_VERSION_DEFAULT) */
+    int64_t                version_vote_ms;    /* Version switch vote timeout ms (0 -> 60000) */
+    int64_t                version_retry_ms;   /* Cooldown after declined/expired vote ms (0 -> 5000) */
+    double                 timer_scale;        /* Optional live-match phase timer scale (0 -> 1.0) */
+    bool                   client_build_mode;  /* Serve public/build/index.html for / when SP_CLIENT=build */
     bool                   allow_healthz_on_all_roles; /* Default false: ingress/game-node return 404 on /healthz */
 } ShServerConfig;
 

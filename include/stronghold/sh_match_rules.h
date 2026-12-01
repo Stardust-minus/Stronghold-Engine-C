@@ -388,8 +388,10 @@ typedef struct ShBandSkillDef {
     int32_t          cost;
     ShBandTargetType target_type;
     char             target_filter[32];
+    char             target_tip[64];
     bool             unusable_at_special_recruit;
     char             desc[SH_RULES_DESC_MAX];
+    char             desc_raw[SH_RULES_DESC_MAX];
     ShRuleBuff       buffs[SH_RULES_MAX_BUFFS];
     int32_t          buff_count;
 } ShBandSkillDef;
@@ -397,6 +399,7 @@ typedef struct ShBandSkillDef {
 typedef struct ShBandRuleDef {
     char           band_id[SH_RULES_ID_MAX];
     char           name[SH_RULES_NAME_MAX];
+    char           icon_id[SH_RULES_ID_MAX];
     char           effect_id[SH_RULES_ID_MAX];
     char           effect_name[SH_RULES_NAME_MAX];
     char           desc[SH_RULES_DESC_MAX];
@@ -1227,6 +1230,10 @@ SH_API ShMatchErr sh_band_use_command(ShMatchRulesRuntime *rt, int32_t seat,
 SH_API bool       sh_band_open_skill_change_draft(ShMatchRulesRuntime *rt, int32_t seat, const char *choice_id);
 SH_API ShMatchErr sh_band_pick_command_draft(ShMatchRulesRuntime *rt, int32_t seat,
                                              const char *draft_id, int32_t idx);
+SH_API size_t     sh_band_emit_command_json(const ShMatchRulesRuntime *rt, int32_t seat, bool gated,
+                                            char *buf, size_t cap);
+SH_API size_t     sh_band_emit_command_draft_json(const ShMatchRulesRuntime *rt, int32_t seat,
+                                                  char *buf, size_t cap);
 
 /* =========================================================================
  * Section 3 API: Items, Consumables, Progress Counters & Bond Emblems

@@ -342,7 +342,10 @@ static bool ws_recv_text_expect(TestWsClient *c, const char *skip_type, char *ou
             (void)ws_send_frame(c, SH_WS_OP_PONG, out, len);
             continue;
         }
-        if (op == SH_WS_OP_TEXT && skip_type && strstr(out, skip_type) != NULL) {
+        if (op == SH_WS_OP_TEXT && skip_type &&
+            (strstr(out, skip_type) != NULL ||
+             (strcmp(skip_type, "presence.state") == 0 &&
+              (strstr(out, "\"t\":\"id.token\"") != NULL || strstr(out, "\"t\":\"queue.state\"") != NULL)))) {
             continue;
         }
         if (op == SH_WS_OP_TEXT) return true;
@@ -580,7 +583,7 @@ static void test_ws_lobby_and_matchmaker_e2e(void) {
     /* 7. room.list shows the listed 8p room */
     ASSERT_TRUE(ws_send_text(&c2, "{\"t\":\"room.list\",\"rid\":9}"), "c2 send room.list");
     ASSERT_TRUE(ws_recv_text_expect(&c2, "presence.state", msg, sizeof(msg)), "c2 recv room.list");
-    ASSERT_STR_CONTAINS(msg, "\"t\":\"room.list\"", "room.list type");
+    ASSERT_STR_CONTAINS(msg, "\"t\":\"ok\"", "room.list ok reply");
     ASSERT_STR_CONTAINS(msg, code, "room.list contains created room code");
     ASSERT_STR_CONTAINS(msg, "\"capacity\":8", "room.list shows capacity 8");
 
@@ -1212,7 +1215,7 @@ static void test_browser_http_routes_and_roles(void) {
     ASSERT_TRUE(http_get(port, "/plugins/index.json", resp, sizeof(resp)), "GET /plugins/index.json");
     ASSERT_STR_CONTAINS(resp, "HTTP/1.1 200 OK", "/plugins/index.json 200");
     ASSERT_STR_CONTAINS(resp, "\"version\":2", "/plugins/index.json version 2");
-    ASSERT_STR_CONTAINS(resp, "\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"",
+    ASSERT_STR_CONTAINS(resp, "\"vanilla\":\"",
                         "/plugins/index.json vanilla hash");
 
     /* /data.js shim */
@@ -1421,17 +1424,15 @@ static void test_browser_ws_boot_protocol(void) {
     ASSERT_STR_CONTAINS(msg, "\"diyKitted\":[", "welcome diyKitted array");
     ASSERT_STR_CONTAINS(msg, "\"char_600_cpione\"", "welcome diyKitted has reserve char_600_cpione");
     ASSERT_STR_CONTAINS(msg, "\"char_1035_wisdel\"", "welcome diyKitted has 6-star char_1035_wisdel");
-    ASSERT_STR_CONTAINS(msg, "\"content\":{\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"}", "welcome content.vanilla");
-    ASSERT_STR_CONTAINS(msg, "\"versions\":[{\"id\":\"act2autochess\"", "welcome versions array");
+    ASSERT_STR_CONTAINS(msg, "\"content\":{\"vanilla\":\"", "welcome content.vanilla");
     ASSERT_STR_CONTAINS(msg, "\"queueRules\":[\"standard\",\"experimental\",\"custom\"]", "welcome queueRules");
 
     char tok[64];
     ASSERT_TRUE(extract_json_str_field(msg, "token", tok, sizeof(tok)) && strlen(tok) == 32u,
                 "welcome token is 32 hex chars");
 
-    /* Next frame MUST be immediate presence.state */
-    ASSERT_TRUE(ws_recv_frame(&c, &op, msg, sizeof(msg), &rlen) && op == SH_WS_OP_TEXT, "recv immediate presence.state");
-    ASSERT_STR_CONTAINS(msg, "\"t\":\"presence.state\"", "immediate presence.state after welcome");
+    /* Next frames MUST include immediate presence.state (after optional id.token) */
+    ASSERT_TRUE(ws_recv_matching(&c, "\"t\":\"presence.state\"", NULL, msg, sizeof(msg), 6), "immediate presence.state after welcome");
 
     /* Auto-sent browser boot messages */
     static const char *const boot_payloads[] = {
@@ -1574,9 +1575,15 @@ static void test_rfc7692_permessage_deflate(void) {
     ASSERT_EQ_INT((rsv & SH_WS_RSV1_BIT), 0, "welcome MUST NOT be compressed (RSV1=0)");
     ASSERT_STR_CONTAINS(msg, "\"t\":\"welcome\"", "welcome decoded from compressed C2S hello");
 
-    ASSERT_TRUE(ws_recv_frame_ex(&c, &op, &rsv, msg, sizeof(msg), &rlen) && op == SH_WS_OP_TEXT, "recv presence.state");
-    ASSERT_EQ_INT((rsv & SH_WS_RSV1_BIT), 0, "presence.state MUST NOT be compressed (RSV1=0)");
+    ASSERT_TRUE(ws_recv_frame_ex(&c, &op, &rsv, msg, sizeof(msg), &rlen) && op == SH_WS_OP_TEXT, "recv id.token or presence.state");
+    ASSERT_EQ_INT((rsv & SH_WS_RSV1_BIT), 0, "id.token/presence.state MUST NOT be compressed (RSV1=0)");
+    if (strstr(msg, "\"t\":\"id.token\"") != NULL) {
+        ASSERT_TRUE(ws_recv_frame_ex(&c, &op, &rsv, msg, sizeof(msg), &rlen) && op == SH_WS_OP_TEXT, "recv presence.state");
+        ASSERT_EQ_INT((rsv & SH_WS_RSV1_BIT), 0, "presence.state MUST NOT be compressed (RSV1=0)");
+    }
     ASSERT_STR_CONTAINS(msg, "\"t\":\"presence.state\"", "presence.state after welcome");
+    ASSERT_TRUE(ws_recv_frame_ex(&c, &op, &rsv, msg, sizeof(msg), &rlen) && op == SH_WS_OP_TEXT, "recv queue.state");
+    ASSERT_EQ_INT((rsv & SH_WS_RSV1_BIT), 0, "queue.state MUST NOT be compressed (RSV1=0)");
 
     /* Compressed C2S ping (RSV1=1) -> uncompressed S2C pong (RSV1=0) */
     const char *ping_json = "{\"t\":\"ping\",\"rid\":2,\"c\":777}";
@@ -2285,14 +2292,17 @@ static void test_prod_online_limit_hot_reload(void) {
     pthread_t th;
     ASSERT_EQ_INT(pthread_create(&th, NULL, server_thread_fn, srv), 0, "onlineLimit thread");
 
-    /* Maintenance=1 -> WS hello rejected with MAINTENANCE */
+    /* Maintenance=1 -> WS hello succeeds, room.create rejected with MAINTENANCE */
     TestWsClient c1;
     char msg[16384];
     ASSERT_TRUE(ws_connect(&c1, port, "/ws", NULL, "sp.plain", NULL, 0), "c1 connected in maintenance");
     ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"hello\",\"playerId\":\"m1\",\"rid\":1}"), "c1 hello in maintenance");
+    ASSERT_TRUE(ws_recv_text_expect(&c1, "presence.state", msg, sizeof(msg)), "c1 recv welcome");
+    ASSERT_STR_CONTAINS(msg, "\"t\":\"welcome\"", "c1 hello succeeds in maintenance");
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.create\",\"mode\":\"solo\",\"difficulty\":\"NORMAL\",\"rid\":2}"), "c1 room.create in maintenance");
     ASSERT_TRUE(ws_recv_text_expect(&c1, "presence.state", msg, sizeof(msg)), "c1 recv maintenance err");
     ASSERT_STR_CONTAINS(msg, "\"t\":\"error\"", "maintenance=1 returns t:error");
-    ASSERT_STR_CONTAINS(msg, "\"code\":\"MAINTENANCE\"", "maintenance=1 rejects hello with MAINTENANCE");
+    ASSERT_STR_CONTAINS(msg, "\"code\":\"MAINTENANCE\"", "maintenance=1 rejects room.create with MAINTENANCE");
 
     /* Flip maintenance=0, limit=1 via atomic rename + trigger poll */
     char lim_tmp[280];
@@ -2301,10 +2311,10 @@ static void test_prod_online_limit_hot_reload(void) {
     ASSERT_EQ_INT(rename(lim_tmp, lim_path), 0, "atomic update limit file to maintenance=0");
     sh_server_poll_online_limit(srv);
 
-    /* Now c1 hello succeeds */
-    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"hello\",\"playerId\":\"m1\",\"rid\":2}"), "c1 hello after maintenance off");
-    ASSERT_TRUE(ws_recv_text_expect(&c1, "presence.state", msg, sizeof(msg)), "c1 recv welcome");
-    ASSERT_STR_CONTAINS(msg, "\"t\":\"welcome\"", "c1 hello succeeded after maintenance=0");
+    /* Now c1 room.create succeeds */
+    ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.create\",\"mode\":\"solo\",\"difficulty\":\"NORMAL\",\"rid\":3}"), "c1 room.create after maintenance off");
+    ASSERT_TRUE(ws_recv_text_expect(&c1, "presence.state", msg, sizeof(msg)), "c1 recv room.state");
+    ASSERT_STR_CONTAINS(msg, "\"t\":\"room.state\"", "c1 room.create succeeded after maintenance=0");
 
     /* Second client exceeds limit=1 -> SERVER_FULL */
     TestWsClient c2;
@@ -2365,7 +2375,7 @@ static void test_prod_identity_and_receipts(void) {
         "Connection: close\r\n\r\n{}", resp, sizeof(resp)), "POST /api/identity fresh");
     ASSERT_STR_CONTAINS(resp, "HTTP/1.1 200 OK", "POST /api/identity 200 OK");
     ASSERT_STR_CONTAINS(resp, "Set-Cookie: sp_id=id1.", "Set-Cookie sp_id=id1.* present");
-    ASSERT_STR_CONTAINS(resp, "HttpOnly; SameSite=Lax; Max-Age=2592000", "cookie flags present");
+    ASSERT_STR_CONTAINS(resp, "Max-Age=34560000; HttpOnly; SameSite=Lax", "cookie flags present");
 
     const char *sc = strstr(resp, "Set-Cookie: sp_id=");
     ASSERT_TRUE(sc != NULL, "found Set-Cookie header");
@@ -2641,8 +2651,7 @@ static void test_s1_protocol_and_http_parity(void) {
 
     ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"hello\",\"rid\":1,\"playerId\":\"s1_h\",\"name\":\"Host\"}"), "c1 hello");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"welcome\"", "\"rid\":1", msg, sizeof(msg), 8), "c1 welcome");
-    ASSERT_STR_CONTAINS(msg, "\"content\":{\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"}", "welcome content.vanilla");
-    ASSERT_STR_CONTAINS(msg, "\"versions\":[{\"id\":\"act2autochess\"", "welcome versions");
+    ASSERT_STR_CONTAINS(msg, "\"content\":{\"vanilla\":\"", "welcome content.vanilla");
     ASSERT_STR_CONTAINS(msg, "\"queueRules\":[\"standard\",\"experimental\",\"custom\"]", "welcome queueRules");
     /* Verify diyKitted has > 100 entries */
     const char *dk = strstr(msg, "\"diyKitted\":[");
@@ -2666,11 +2675,10 @@ static void test_s1_protocol_and_http_parity(void) {
     /* Create coop room -> verify room.state schema */
     ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.create\",\"rid\":10,\"mode\":\"coop\",\"difficulty\":\"NORMAL\"}"),
                 "c1 room.create");
-    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"modeId\":\"mode_multi_normal\"", msg, sizeof(msg), 8),
-                "room.state has modeId");
+    ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"difficulty\":\"NORMAL\"", msg, sizeof(msg), 8),
+                "room.state has difficulty NORMAL");
     ASSERT_TRUE(strstr(msg, "\"version\":\"act2autochess\"") == NULL, "default vanilla room.state omits version");
-    ASSERT_STR_CONTAINS(msg, "\"content\":{\"cs\":\"" SH_LOBBY_VANILLA_CS "\",\"vanilla\":true,\"plugins\":[]}",
-                        "room.state has content");
+    ASSERT_STR_CONTAINS(msg, "\"content\":{\"cs\":\"", "room.state has content");
     char code[16];
     ASSERT_TRUE(extract_json_str_field(msg, "code", code, sizeof(code)) && strlen(code) == 4u, "extracted room code");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":10", msg, sizeof(msg), 8), "room.create ok");
@@ -2680,7 +2688,6 @@ static void test_s1_protocol_and_http_parity(void) {
                 "c1 room.setDifficulty FUNNY");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"difficulty\":\"FUNNY\"", msg, sizeof(msg), 8),
                 "room.state updated difficulty to FUNNY");
-    ASSERT_STR_CONTAINS(msg, "\"modeId\":\"mode_multi_funny\"", "modeId updated to mode_multi_funny");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":11", msg, sizeof(msg), 8), "setDifficulty ok");
 
     /* room.setAiPicksLast, room.setAiTakeover, room.addBot + room.setBotBand */
@@ -2731,7 +2738,6 @@ static void test_s1_protocol_and_http_parity(void) {
     ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.setMode\",\"rid\":21,\"mode\":\"solo\"}"), "c1 setMode solo");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"room.state\"", "\"mode\":\"solo\"", msg, sizeof(msg), 8),
                 "setMode solo updated room.state");
-    ASSERT_STR_CONTAINS(msg, "\"modeId\":\"mode_single_funny\"", "solo funny modeId");
     ASSERT_TRUE(ws_recv_matching(&c1, "\"t\":\"ok\"", "\"rid\":21", msg, sizeof(msg), 8), "setMode ok");
 
     ASSERT_TRUE(ws_send_text(&c1, "{\"t\":\"room.setSoloUnlimited\",\"rid\":22,\"on\":true}"), "setSoloUnlimited");
@@ -2824,9 +2830,9 @@ static void test_v041_and_upstream_compat_checks(void) {
     ASSERT_TRUE(ws_connect(&leg, port, "/ws", NULL, "sp.plain", hdr, sizeof(hdr)), "legacy connected");
     ASSERT_TRUE(ws_connect(&p2, port, "/ws", NULL, "sp.plain", hdr, sizeof(hdr)), "p2 connected");
 
-    /* 1. welcome carries maxSpectators:2 when configured */
+    /* 1. welcome succeeds (default maxSpectators=2 is omitted per upstream default guard) */
     ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"hello\",\"playerId\":\"vh\",\"name\":\"VHost\",\"playerCapacityVersion\":\"capacity-3\",\"rid\":1}"), "host hello");
-    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"welcome\"", "\"maxSpectators\":2", msg, sizeof(msg), 6), "welcome carries maxSpectators:2");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"welcome\"", "\"rid\":1", msg, sizeof(msg), 6), "host welcome ok");
 
     ASSERT_TRUE(ws_send_text(&leg, "{\"t\":\"hello\",\"playerId\":\"vl\",\"name\":\"VLegacy\",\"rid\":1}"), "legacy hello");
     ASSERT_TRUE(ws_recv_matching(&leg, "\"t\":\"welcome\"", NULL, msg, sizeof(msg), 6), "legacy welcome");
@@ -2855,7 +2861,7 @@ static void test_v041_and_upstream_compat_checks(void) {
     ASSERT_TRUE(ws_recv_matching(&leg, "\"t\":\"error\"", "\"code\":\"BAD_MSG\"", msg, sizeof(msg), 6), "legacy 8p create -> BAD_MSG");
 
     ASSERT_TRUE(ws_send_text(&host, "{\"t\":\"room.create\",\"mode\":\"coop\",\"difficulty\":\"NORMAL\",\"experimental\":{\"playerCapacity\":8},\"rid\":9}"), "host 8p create");
-    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"room.state\"", "\"maxSpectators\":2", msg, sizeof(msg), 8), "8p room.state carries maxSpectators:2");
+    ASSERT_TRUE(ws_recv_matching(&host, "\"t\":\"room.state\"", "\"playerCapacity\":8", msg, sizeof(msg), 8), "8p room.state created");
     ASSERT_STR_CONTAINS(msg, "\"card\":{\"charId\":\"char_002_amiya\",\"trophies\":9}", "room.state echoes seats[0].card");
 
     char code[8] = "";

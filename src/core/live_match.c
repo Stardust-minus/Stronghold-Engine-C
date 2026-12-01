@@ -99,16 +99,17 @@ static const int32_t SH_DEFAULT_RANGED_RANGE[16] = {
 
 const char *sh_phase_name(ShMatchPhase phase) {
     switch (phase) {
-        case SH_PHASE_INFO_CHECK:  return "INFO_CHECK";
-        case SH_PHASE_BAND_DRAFT:  return "BAND_DRAFT";
-        case SH_PHASE_SP_DRAFT:    return "SP_DRAFT";
-        case SH_PHASE_ROUND_START: return "ROUND_START";
-        case SH_PHASE_PREP:        return "PREP";
-        case SH_PHASE_COMBAT:      return "COMBAT";
-        case SH_PHASE_SETTLE:      return "SETTLE";
-        case SH_PHASE_RESULT:      return "RESULT";
-        case SH_PHASE_ENDED:       return "ENDED";
-        default:                   return "ENDED";
+        case SH_PHASE_INFO_CHECK:   return "INFO_CHECK";
+        case SH_PHASE_BAND_DRAFT:   return "BAND_DRAFT";
+        case SH_PHASE_CUSTOM_CHECK: return "CUSTOM_CHECK";
+        case SH_PHASE_SP_DRAFT:     return "SP_DRAFT";
+        case SH_PHASE_ROUND_START:  return "ROUND_START";
+        case SH_PHASE_PREP:         return "PREP";
+        case SH_PHASE_COMBAT:       return "COMBAT";
+        case SH_PHASE_SETTLE:       return "SETTLE";
+        case SH_PHASE_RESULT:       return "RESULT";
+        case SH_PHASE_ENDED:        return "ENDED";
+        default:                    return "ENDED";
     }
 }
 
@@ -460,6 +461,8 @@ static const char *seat_status_str(const ShLiveMatch *lm, int32_t seat) {
             return p->ready ? "ready" : "deciding";
         case SH_PHASE_BAND_DRAFT:
             return ls->band_id >= 0 ? "ready" : "deciding";
+        case SH_PHASE_CUSTOM_CHECK:
+            return ls->diy_bring_confirmed ? "ready" : "deciding";
         case SH_PHASE_SP_DRAFT:
             return ls->sp_id >= 0 ? "ready" : "deciding";
         case SH_PHASE_ROUND_START:
@@ -971,6 +974,7 @@ void sh_live_match_config_default(ShLiveMatchConfig *cfg) {
     cfg->max_ticks_per_step = SH_LIVE_DEFAULT_MAX_TICKS_STEP;
     cfg->info_check_ms = SH_LIVE_DEFAULT_INFO_CHECK_MS;
     cfg->band_draft_ms = SH_LIVE_DEFAULT_BAND_DRAFT_MS;
+    cfg->custom_check_ms = 30000;
     cfg->sp_draft_ms = SH_LIVE_DEFAULT_SP_DRAFT_MS;
     cfg->prep_ms = SH_LIVE_DEFAULT_PREP_MS;
     cfg->combat_timeout_ms = SH_LIVE_DEFAULT_COMBAT_LIMIT_MS;
@@ -1018,6 +1022,7 @@ ShLiveErr sh_live_match_init(ShLiveMatch *lm, const ShLiveMatchConfig *cfg) {
     if (lm->cfg.battle_time_limit <= 0.0) lm->cfg.battle_time_limit = SH_LIVE_DEFAULT_BATTLE_LIMIT_S;
     if (lm->cfg.info_check_ms <= 0) lm->cfg.info_check_ms = SH_LIVE_DEFAULT_INFO_CHECK_MS;
     if (lm->cfg.band_draft_ms <= 0) lm->cfg.band_draft_ms = SH_LIVE_DEFAULT_BAND_DRAFT_MS;
+    if (lm->cfg.custom_check_ms <= 0) lm->cfg.custom_check_ms = 30000;
     if (lm->cfg.sp_draft_ms <= 0) lm->cfg.sp_draft_ms = SH_LIVE_DEFAULT_SP_DRAFT_MS;
     if (lm->cfg.prep_ms <= 0) lm->cfg.prep_ms = SH_LIVE_DEFAULT_PREP_MS;
     if (lm->cfg.combat_timeout_ms <= 0) lm->cfg.combat_timeout_ms = SH_LIVE_DEFAULT_COMBAT_LIMIT_MS;
@@ -1201,6 +1206,32 @@ ShLiveErr sh_live_match_init(ShLiveMatch *lm, const ShLiveMatchConfig *cfg) {
     sh_wire_tracker_init(&lm->wire, 1.0, lm->cfg.snap_hz, cfg->start_ms);
     sh_ev_ring_init(&lm->events);
 
+    if (cfg->version_str && cfg->version_str[0]) {
+        copy_str_bounded(lm->version_str, sizeof(lm->version_str), cfg->version_str);
+    }
+    if (cfg->cs_str && cfg->cs_str[0]) {
+        copy_str_bounded(lm->cs_str, sizeof(lm->cs_str), cfg->cs_str);
+    }
+    lm->ai_picks_last = cfg->ai_picks_last;
+    for (int32_t s = 0; s < cfg->num_players && s < SH_MAX_PLAYER_CAPACITY; s++) {
+        if (lm->match.players[s].is_bot) continue;
+        if (cfg->seat_loadout_json && cfg->seat_loadout_json[s] && cfg->seat_loadout_json[s][0]) {
+            lm->seat_loadout_json[s] = strdup(cfg->seat_loadout_json[s]);
+        }
+        if (cfg->seat_ops_json && cfg->seat_ops_json[s] && cfg->seat_ops_json[s][0]) {
+            lm->seat_ops_json[s] = strdup(cfg->seat_ops_json[s]);
+        }
+        if (cfg->seat_not_owned_json && cfg->seat_not_owned_json[s] && cfg->seat_not_owned_json[s][0]) {
+            lm->seat_not_owned_json[s] = strdup(cfg->seat_not_owned_json[s]);
+        }
+        if (cfg->seat_diy_json && cfg->seat_diy_json[s] && cfg->seat_diy_json[s][0]) {
+            lm->seat_diy_json[s] = strdup(cfg->seat_diy_json[s]);
+        }
+        if (cfg->seat_skins_json && cfg->seat_skins_json[s] && cfg->seat_skins_json[s][0]) {
+            lm->seat_skins_json[s] = strdup(cfg->seat_skins_json[s]);
+        }
+    }
+
     lm->last_tick_ms = cfg->start_ms;
     enter_phase(lm, SH_PHASE_INFO_CHECK, cfg->start_ms);
     return SH_LIVE_OK;
@@ -1210,6 +1241,11 @@ void sh_live_match_deinit(ShLiveMatch *lm) {
     if (!lm) return;
     for (int32_t s = 0; s < SH_MAX_PLAYER_CAPACITY; s++) {
         free_seat_combat_storage(lm, s);
+        free(lm->seat_loadout_json[s]);   lm->seat_loadout_json[s] = NULL;
+        free(lm->seat_ops_json[s]);       lm->seat_ops_json[s] = NULL;
+        free(lm->seat_not_owned_json[s]); lm->seat_not_owned_json[s] = NULL;
+        free(lm->seat_diy_json[s]);       lm->seat_diy_json[s] = NULL;
+        free(lm->seat_skins_json[s]);     lm->seat_skins_json[s] = NULL;
     }
     if (lm->rules_rt) {
         sh_match_rules_runtime_destroy(lm->rules_rt);
@@ -1269,6 +1305,48 @@ void sh_live_match_set_player_identity(ShLiveMatch *lm, int32_t seat,
     if (name && name[0] != '\0') {
         copy_str_bounded(lm->player_names[seat], sizeof(lm->player_names[seat]), name);
     }
+}
+
+ShLiveErr sh_live_match_set_seat_loadout(ShLiveMatch *lm, int32_t seat,
+                                         const char *loadout_json, const char *ops_json) {
+    if (!seat_valid(lm, seat)) return SH_LIVE_ERR_INVALID_SEAT;
+    if (lm->phase != SH_PHASE_INFO_CHECK) return SH_LIVE_ERR_WRONG_PHASE;
+    free(lm->seat_loadout_json[seat]);
+    lm->seat_loadout_json[seat] = (loadout_json && loadout_json[0]) ? strdup(loadout_json) : NULL;
+    free(lm->seat_ops_json[seat]);
+    lm->seat_ops_json[seat] = (ops_json && ops_json[0]) ? strdup(ops_json) : NULL;
+    lm->dirty_private_mask |= (UINT32_C(1) << (uint32_t)seat);
+    return SH_LIVE_OK;
+}
+
+ShLiveErr sh_live_match_set_seat_skins(ShLiveMatch *lm, int32_t seat,
+                                       const char *skins_json) {
+    if (!seat_valid(lm, seat)) return SH_LIVE_ERR_INVALID_SEAT;
+    if (lm->phase != SH_PHASE_INFO_CHECK) return SH_LIVE_ERR_WRONG_PHASE;
+    free(lm->seat_skins_json[seat]);
+    lm->seat_skins_json[seat] = (skins_json && skins_json[0]) ? strdup(skins_json) : NULL;
+    lm->dirty_private_mask |= (UINT32_C(1) << (uint32_t)seat);
+    return SH_LIVE_OK;
+}
+
+ShLiveErr sh_live_match_adopt_ai_seat(ShLiveMatch *lm, int32_t seat,
+                                      const char *new_name) {
+    if (!seat_valid(lm, seat)) return SH_LIVE_ERR_INVALID_SEAT;
+    ShMatchPlayer *p = &lm->match.players[seat];
+    ShLiveSeat *ls = &lm->seats[seat];
+    if (!p->is_bot || ls->left || p->eliminated || lm->phase != SH_PHASE_PREP) {
+        return SH_LIVE_ERR_WRONG_PHASE;
+    }
+    p->is_bot = 0u;
+    p->ready = 0u;
+    ls->connected = true;
+    ls->autoplay = false;
+    if (new_name && new_name[0]) {
+        copy_str_bounded(lm->player_names[seat], sizeof(lm->player_names[seat]), new_name);
+    }
+    lm->dirty_public = true;
+    lm->dirty_private_mask |= (UINT32_C(1) << (uint32_t)seat);
+    return SH_LIVE_OK;
 }
 
 /* =========================================================================
@@ -1997,6 +2075,38 @@ static void start_combat_phase(ShLiveMatch *lm, int64_t now_ms) {
     lm->seq++;
 }
 
+static bool all_alive_seats_confirmed_diy(const ShLiveMatch *lm) {
+    for (int32_t s = 0; s < lm->match.num_players; s++) {
+        if (seat_alive(lm, s) && !lm->seats[s].diy_bring_confirmed) return false;
+    }
+    return true;
+}
+
+static void finish_custom_check_transition(ShLiveMatch *lm, int64_t now_ms) {
+    if (lm->data_store && !live_is_sp_round(lm, 1)) {
+        enter_phase(lm, SH_PHASE_ROUND_START, now_ms);
+    } else {
+        enter_phase(lm, SH_PHASE_SP_DRAFT, now_ms);
+    }
+}
+
+static void finish_band_draft_transition(ShLiveMatch *lm, int64_t now_ms) {
+    sync_team_lp_from_seats(lm);
+    if (lm->rules_rt) {
+        for (int32_t s = 0; s < lm->match.num_players; s++) {
+            if (seat_alive(lm, s)) sh_band_sync_command(lm->rules_rt, s);
+        }
+    }
+    if (lm->cfg.has_diy_bring) {
+        enter_phase(lm, SH_PHASE_CUSTOM_CHECK, now_ms);
+        if (all_alive_seats_confirmed_diy(lm)) {
+            finish_custom_check_transition(lm, now_ms);
+        }
+    } else {
+        finish_custom_check_transition(lm, now_ms);
+    }
+}
+
 static void enter_phase(ShLiveMatch *lm, ShMatchPhase next_phase, int64_t now_ms) {
     lm->phase = next_phase;
     lm->match.phase = (uint32_t)next_phase;
@@ -2011,6 +2121,17 @@ static void enter_phase(ShLiveMatch *lm, ShMatchPhase next_phase, int64_t now_ms
         case SH_PHASE_BAND_DRAFT:
             clear_all_ready(lm);
             lm->phase_deadline_ms = untimed ? 0 : (now_ms + lm->cfg.band_draft_ms);
+            break;
+        case SH_PHASE_CUSTOM_CHECK:
+            clear_all_ready(lm);
+            lm->phase_deadline_ms = untimed ? 0 : (now_ms + lm->cfg.custom_check_ms);
+            for (int32_t s = 0; s < lm->match.num_players; s++) {
+                if (!seat_alive(lm, s)) continue;
+                if (lm->match.players[s].is_bot || lm->seats[s].autoplay) {
+                    lm->seats[s].diy_bring_confirmed = true;
+                    copy_str_bounded(lm->seats[s].diy_bring_json, sizeof(lm->seats[s].diy_bring_json), "[]");
+                }
+            }
             break;
         case SH_PHASE_SP_DRAFT:
             clear_all_ready(lm);
@@ -2457,12 +2578,7 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
         if (all_alive_humans_picked_band(lm)) {
             sh_live_match_run_bots(lm, now_ms);
             if (all_alive_seats_picked_band(lm)) {
-                sync_team_lp_from_seats(lm);
-                if (lm->data_store && !live_is_sp_round(lm, 1)) {
-                    enter_phase(lm, SH_PHASE_ROUND_START, now_ms);
-                } else {
-                    enter_phase(lm, SH_PHASE_SP_DRAFT, now_ms);
-                }
+                finish_band_draft_transition(lm, now_ms);
             }
         }
         return SH_LIVE_OK;
@@ -2495,7 +2611,7 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
         p->ready = 1;
         if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
         mark_dirty_seat(lm, seat, true);
-        if (count_alive_seats(lm) == 0 && lm->phase < SH_PHASE_RESULT) {
+        if (count_alive_seats(lm) == 0 && lm->phase != SH_PHASE_RESULT && lm->phase != SH_PHASE_ENDED) {
             lm->victory = false;
             enter_phase(lm, SH_PHASE_RESULT, now_ms);
         } else if (lm->phase == SH_PHASE_PREP && all_alive_humans_ready(lm)) {
@@ -2530,12 +2646,7 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
             if (lm->phase == SH_PHASE_BAND_DRAFT && all_alive_humans_picked_band(lm)) {
                 sh_live_match_run_bots(lm, now_ms);
                 if (all_alive_seats_picked_band(lm)) {
-                    sync_team_lp_from_seats(lm);
-                    if (lm->data_store && !live_is_sp_round(lm, 1)) {
-                        enter_phase(lm, SH_PHASE_ROUND_START, now_ms);
-                    } else {
-                        enter_phase(lm, SH_PHASE_SP_DRAFT, now_ms);
-                    }
+                    finish_band_draft_transition(lm, now_ms);
                 }
             }
             return SH_LIVE_OK;
@@ -3251,8 +3362,20 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
         }
 
         case SH_CMD_DIY_BRING: {
+            if (lm->cfg.has_diy_bring && lm->phase != SH_PHASE_CUSTOM_CHECK) {
+                return SH_LIVE_ERR_WRONG_PHASE;
+            }
+            if (ls->diy_bring_confirmed) return SH_LIVE_ERR_WRONG_PHASE;
+            ls->diy_bring_confirmed = true;
+            copy_str_bounded(ls->diy_bring_json, sizeof(ls->diy_bring_json), "[]");
             if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
-            mark_dirty_seat(lm, seat, false);
+            mark_dirty_seat(lm, seat, true);
+            if (lm->phase == SH_PHASE_CUSTOM_CHECK) {
+                sh_live_match_run_bots(lm, now_ms);
+                if (all_alive_seats_confirmed_diy(lm)) {
+                    finish_custom_check_transition(lm, now_ms);
+                }
+            }
             return SH_LIVE_OK;
         }
 
@@ -4860,6 +4983,10 @@ int32_t sh_live_match_run_bots(ShLiveMatch *lm, int64_t now_ms) {
 
             case SH_PHASE_BAND_DRAFT:
                 if (ls->band_id < 0) {
+                    if (lm->ai_picks_last && !all_alive_humans_picked_band(lm) &&
+                        !(lm->phase_deadline_ms > 0 && now_ms >= lm->phase_deadline_ms)) {
+                        break;
+                    }
                     int32_t nb = lm->cfg.num_bands > 0 ? lm->cfg.num_bands : 1;
                     int32_t bpick = sh_rng_int(&lm->match.rng_misc, nb);
                     const char *chosen_str = NULL;
@@ -4877,6 +5004,15 @@ int32_t sh_live_match_run_bots(ShLiveMatch *lm, int64_t now_ms) {
                     }
                     apply_seat_band(lm, s, bpick, chosen_str);
                     p->ready = 1;
+                    mark_dirty_seat(lm, s, true);
+                    acted++;
+                }
+                break;
+
+            case SH_PHASE_CUSTOM_CHECK:
+                if (!ls->diy_bring_confirmed) {
+                    ls->diy_bring_confirmed = true;
+                    copy_str_bounded(ls->diy_bring_json, sizeof(ls->diy_bring_json), "[]");
                     mark_dirty_seat(lm, s, true);
                     acted++;
                 }
@@ -5319,6 +5455,14 @@ size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
     jbuf_str(&jb, lm->mode_id);
     JBUF_LIT(&jb, ",\"difficulty\":");
     jbuf_str(&jb, lm->difficulty);
+    if (lm->version_str[0] != '\0' && strcmp(lm->version_str, "act2autochess") != 0) {
+        JBUF_LIT(&jb, ",\"version\":");
+        jbuf_str(&jb, lm->version_str);
+    }
+    if (lm->cs_str[0] != '\0') {
+        JBUF_LIT(&jb, ",\"cs\":");
+        jbuf_str(&jb, lm->cs_str);
+    }
     JBUF_LIT(&jb, ",\"experimental\":{},\"stageId\":");
     jbuf_str(&jb, lm->stage_id);
     JBUF_LIT(&jb, ",\"setupRevision\":");
@@ -6068,7 +6212,45 @@ size_t sh_live_match_emit_private_json(const ShLiveMatch *lm, int32_t seat,
     }
     JBUF_LIT(&jb, "],\"nextEnemies\":");
     emit_next_enemies_array(&jb, lm, seat);
-    JBUF_LIT(&jb, ",\"loadout\":{},\"skins\":{},\"ops\":{},\"standIns\":[],\"diy\":{},\"diyBanned\":[],\"diyBring\":[]");
+    JBUF_LIT(&jb, ",\"loadout\":");
+    jbuf_raw(&jb, (lm->seat_loadout_json[seat] && lm->seat_loadout_json[seat][0]) ? lm->seat_loadout_json[seat] : "{}",
+             strlen((lm->seat_loadout_json[seat] && lm->seat_loadout_json[seat][0]) ? lm->seat_loadout_json[seat] : "{}"));
+    JBUF_LIT(&jb, ",\"skins\":");
+    jbuf_raw(&jb, (lm->seat_skins_json[seat] && lm->seat_skins_json[seat][0]) ? lm->seat_skins_json[seat] : "{}",
+             strlen((lm->seat_skins_json[seat] && lm->seat_skins_json[seat][0]) ? lm->seat_skins_json[seat] : "{}"));
+    JBUF_LIT(&jb, ",\"ops\":");
+    jbuf_raw(&jb, (lm->seat_ops_json[seat] && lm->seat_ops_json[seat][0]) ? lm->seat_ops_json[seat] : "{}",
+             strlen((lm->seat_ops_json[seat] && lm->seat_ops_json[seat][0]) ? lm->seat_ops_json[seat] : "{}"));
+    JBUF_LIT(&jb, ",\"standIns\":");
+    jbuf_raw(&jb, (lm->seat_not_owned_json[seat] && lm->seat_not_owned_json[seat][0]) ? lm->seat_not_owned_json[seat] : "[]",
+             strlen((lm->seat_not_owned_json[seat] && lm->seat_not_owned_json[seat][0]) ? lm->seat_not_owned_json[seat] : "[]"));
+    JBUF_LIT(&jb, ",\"diy\":");
+    jbuf_raw(&jb, (lm->seat_diy_json[seat] && lm->seat_diy_json[seat][0]) ? lm->seat_diy_json[seat] : "{}",
+             strlen((lm->seat_diy_json[seat] && lm->seat_diy_json[seat][0]) ? lm->seat_diy_json[seat] : "{}"));
+    JBUF_LIT(&jb, ",\"diyBanned\":[],\"diyBring\":");
+    if (ls->diy_bring_confirmed) {
+        const char *dbj = ls->diy_bring_json[0] ? ls->diy_bring_json : "[]";
+        jbuf_raw(&jb, dbj, strlen(dbj));
+    } else {
+        JBUF_LIT(&jb, "null");
+    }
+    if (lm->rules_rt) {
+        char cmd_buf[4096];
+        bool cmd_gated = (lm->phase != SH_PHASE_PREP || p->ready != 0 || !alive);
+        size_t cmd_len = sh_band_emit_command_json(lm->rules_rt, seat, cmd_gated, cmd_buf, sizeof(cmd_buf));
+        if (cmd_len > 0u && cmd_len < sizeof(cmd_buf)) {
+            JBUF_LIT(&jb, ",\"command\":");
+            jbuf_raw(&jb, cmd_buf, cmd_len);
+        } else {
+            JBUF_LIT(&jb, ",\"command\":null");
+        }
+        char cd_buf[2048];
+        size_t cd_len = sh_band_emit_command_draft_json(lm->rules_rt, seat, cd_buf, sizeof(cd_buf));
+        if (cd_len > 0u && cd_len < sizeof(cd_buf)) {
+            JBUF_LIT(&jb, ",\"commandDraft\":");
+            jbuf_raw(&jb, cd_buf, cd_len);
+        }
+    }
     if (lm->phase == SH_PHASE_PREP && alive) {
         JBUF_LIT(&jb, ",\"layerForecast\":");
         emit_layer_forecast_obj(&jb, lm, seat);
@@ -6131,6 +6313,14 @@ size_t sh_live_match_emit_b_start_json(const ShLiveMatch *lm, int32_t seat,
     jbuf_str(&jb, lm->mode_id);
     JBUF_LIT(&jb, ",\"difficulty\":");
     jbuf_str(&jb, lm->difficulty);
+    if (lm->version_str[0] != '\0' && strcmp(lm->version_str, "act2autochess") != 0) {
+        JBUF_LIT(&jb, ",\"version\":");
+        jbuf_str(&jb, lm->version_str);
+    }
+    if (lm->cs_str[0] != '\0') {
+        JBUF_LIT(&jb, ",\"cs\":");
+        jbuf_str(&jb, lm->cs_str);
+    }
     JBUF_LIT(&jb, ",\"round\":");
     jbuf_i64(&jb, lm->round);
     JBUF_LIT(&jb, ",\"seed\":");
@@ -6445,6 +6635,14 @@ size_t sh_live_match_emit_result_json(const ShLiveMatch *lm, char *buf, size_t c
     jbuf_str(&jb, lm->mode_id);
     JBUF_LIT(&jb, ",\"difficulty\":");
     jbuf_str(&jb, lm->difficulty);
+    if (lm->version_str[0] != '\0' && strcmp(lm->version_str, "act2autochess") != 0) {
+        JBUF_LIT(&jb, ",\"version\":");
+        jbuf_str(&jb, lm->version_str);
+    }
+    if (lm->cs_str[0] != '\0') {
+        JBUF_LIT(&jb, ",\"cs\":");
+        jbuf_str(&jb, lm->cs_str);
+    }
     JBUF_LIT(&jb, ",\"stageId\":");
     jbuf_str(&jb, lm->stage_id);
     JBUF_LIT(&jb, ",\"bossId\":");
@@ -7782,7 +7980,7 @@ void sh_live_match_tick(ShLiveMatch *lm, int64_t now_ms,
         return;
     }
 
-    bool deadline_hit = (lm->phase_deadline_ms > 0 && now_ms >= lm->phase_deadline_ms);
+    bool deadline_hit = (!lm->timers_paused && lm->phase_deadline_ms > 0 && now_ms >= lm->phase_deadline_ms);
 
     switch (lm->phase) {
         case SH_PHASE_INFO_CHECK:
@@ -7827,12 +8025,23 @@ void sh_live_match_tick(ShLiveMatch *lm, int64_t now_ms,
                 }
             }
             if (all_alive_seats_picked_band(lm)) {
-                sync_team_lp_from_seats(lm);
-                if (lm->data_store && !live_is_sp_round(lm, 1)) {
-                    enter_phase(lm, SH_PHASE_ROUND_START, now_ms);
-                } else {
-                    enter_phase(lm, SH_PHASE_SP_DRAFT, now_ms);
+                finish_band_draft_transition(lm, now_ms);
+            }
+            break;
+
+        case SH_PHASE_CUSTOM_CHECK:
+            sh_live_match_run_bots(lm, now_ms);
+            if (deadline_hit) {
+                for (int32_t s = 0; s < lm->match.num_players; s++) {
+                    if (seat_alive(lm, s) && !lm->seats[s].diy_bring_confirmed) {
+                        lm->seats[s].diy_bring_confirmed = true;
+                        copy_str_bounded(lm->seats[s].diy_bring_json, sizeof(lm->seats[s].diy_bring_json), "[]");
+                        mark_dirty_seat(lm, s, true);
+                    }
                 }
+            }
+            if (all_alive_seats_confirmed_diy(lm)) {
+                finish_custom_check_transition(lm, now_ms);
             }
             break;
 
@@ -8280,4 +8489,158 @@ ShLiveErr sh_live_match_checkpoint_load(ShLiveMatch *lm,
     lm->dirty_public = true;
     mark_dirty_all_priv(lm);
     return SH_LIVE_OK;
+}
+
+SH_API ShLiveErr sh_live_match_apply_test_cmd(ShLiveMatch *lm, int32_t seat,
+                                              const char *cmd, const char *arg_str,
+                                              int64_t arg_int, bool has_int,
+                                              bool arg_bool, bool has_bool,
+                                              int64_t now_ms) {
+    if (!lm || !seat_valid(lm, seat) || !cmd || !cmd[0]) return SH_LIVE_ERR_BAD_CMD;
+    ShMatchPlayer *p = &lm->match.players[seat];
+    ShLiveSeat *ls = &lm->seats[seat];
+    if (strcmp(cmd, "timers") == 0) {
+        if (!has_bool) return SH_LIVE_ERR_BAD_CMD;
+        lm->timers_paused = !arg_bool;
+        if (!arg_bool) {
+            lm->phase_deadline_ms = 0;
+        } else if (lm->phase_deadline_ms == 0) {
+            lm->phase_deadline_ms = now_ms + 30000;
+        }
+        lm->dirty_public = true;
+        return SH_LIVE_OK;
+    }
+    if (strcmp(cmd, "funds") == 0) {
+        if (!has_int || arg_int < 0 || arg_int > 9999) return SH_LIVE_ERR_BAD_CMD;
+        p->gold = (int32_t)arg_int;
+        mark_dirty_seat(lm, seat, true);
+        return SH_LIVE_OK;
+    }
+    if (strcmp(cmd, "lp") == 0) {
+        if (!has_int || arg_int < 0 || arg_int > 999) return SH_LIVE_ERR_BAD_CMD;
+        p->hp = (int32_t)arg_int;
+        mark_dirty_seat(lm, seat, true);
+        return SH_LIVE_OK;
+    }
+    if (strcmp(cmd, "hp") == 0 || strcmp(cmd, "teamLp") == 0) {
+        if (!has_int || arg_int < 0 || arg_int > 999) return SH_LIVE_ERR_BAD_CMD;
+        lm->team_lp = (int32_t)arg_int;
+        if (lm->team_lp > lm->team_max_lp) lm->team_max_lp = lm->team_lp;
+        lm->dirty_public = true;
+        return SH_LIVE_OK;
+    }
+    if (strcmp(cmd, "round") == 0) {
+        if (!has_int || arg_int < 1 || arg_int > lm->max_rounds + 2) return SH_LIVE_ERR_BAD_CMD;
+        lm->round = (int32_t)arg_int;
+        lm->match.round = (int32_t)arg_int;
+        lm->dirty_public = true;
+        mark_dirty_all_priv(lm);
+        return SH_LIVE_OK;
+    }
+    if (strcmp(cmd, "phase") == 0) {
+        if (!arg_str || !arg_str[0]) return SH_LIVE_ERR_BAD_CMD;
+        ShMatchPhase np = lm->phase;
+        if (strcmp(arg_str, "INFO_CHECK") == 0)       np = SH_PHASE_INFO_CHECK;
+        else if (strcmp(arg_str, "BAND_DRAFT") == 0)  np = SH_PHASE_BAND_DRAFT;
+        else if (strcmp(arg_str, "CUSTOM_CHECK") == 0) np = SH_PHASE_CUSTOM_CHECK;
+        else if (strcmp(arg_str, "SP_DRAFT") == 0)    np = SH_PHASE_SP_DRAFT;
+        else if (strcmp(arg_str, "PREP") == 0)        np = SH_PHASE_PREP;
+        else if (strcmp(arg_str, "COMBAT") == 0)      { start_combat_phase(lm, now_ms); return SH_LIVE_OK; }
+        else if (strcmp(arg_str, "RESULT") == 0)      { lm->victory = true; enter_phase(lm, SH_PHASE_RESULT, now_ms); return SH_LIVE_OK; }
+        else return SH_LIVE_ERR_BAD_CMD;
+        enter_phase(lm, np, now_ms);
+        return SH_LIVE_OK;
+    }
+    if (strcmp(cmd, "level") == 0) {
+        if (p->level < 6) {
+            p->level++;
+            p->xp = 0;
+            if (lm->rules_rt) sh_band_sync_command(lm->rules_rt, seat);
+            mark_dirty_seat(lm, seat, true);
+        }
+        return SH_LIVE_OK;
+    }
+    if (strcmp(cmd, "strategy") == 0) {
+        if (!arg_str || !arg_str[0]) return SH_LIVE_ERR_BAD_CMD;
+        int32_t bi = lm->rules_catalog ? sh_rules_find_band(lm->rules_catalog, arg_str) : -1;
+        apply_seat_band(lm, seat, bi >= 0 ? bi : 0, arg_str);
+        if (lm->rules_rt) {
+            sh_band_sync_command(lm->rules_rt, seat);
+            if (lm->phase == SH_PHASE_PREP) sh_band_begin_command_prep(lm->rules_rt, seat);
+        }
+        mark_dirty_seat(lm, seat, true);
+        if (lm->phase == SH_PHASE_BAND_DRAFT) {
+            p->ready = 1;
+            if (all_alive_humans_picked_band(lm)) {
+                sh_live_match_run_bots(lm, now_ms);
+                if (all_alive_seats_picked_band(lm)) {
+                    finish_band_draft_transition(lm, now_ms);
+                }
+            }
+        }
+        return SH_LIVE_OK;
+    }
+    if (strcmp(cmd, "chess") == 0) {
+        if (!arg_str || !arg_str[0] || !lm->data_store) return SH_LIVE_ERR_BAD_SLOT;
+        int32_t did = -1;
+        for (int32_t ci = 0; ci < lm->data_store->chess_count; ci++) {
+            if (strcmp(lm->data_store->chess[ci].chess_id, arg_str) == 0) { did = ci; break; }
+        }
+        if (did < 0) return SH_LIVE_ERR_BAD_SLOT;
+        ShMatchUnit u;
+        memset(&u, 0, sizeof(u));
+        u.uid = ++lm->match.next_uid;
+        u.chess_idx = (int16_t)did;
+        u.r = -1; u.c = -1;
+        u.star = 1u;
+        u.kind = SH_PIECE_CHESS;
+        u.active = 1u;
+        for (int32_t ei = 0; ei < SH_MATCH_MAX_EQUIP; ei++) u.items[ei] = -1;
+        for (int32_t hi = 0; hi < SH_MATCH_HAND_SLOTS; hi++) {
+            if (!p->hand[hi].active) {
+                p->hand[hi] = u;
+                sync_seat_bonds(lm, seat);
+                mark_dirty_seat(lm, seat, true);
+                return SH_LIVE_OK;
+            }
+        }
+        for (int32_t bi = 0; bi < SH_MATCH_BENCH_SLOTS; bi++) {
+            if (!p->bench[bi].active) {
+                p->bench[bi] = u;
+                sync_seat_bonds(lm, seat);
+                mark_dirty_seat(lm, seat, true);
+                return SH_LIVE_OK;
+            }
+        }
+        return SH_LIVE_ERR_BAD_SLOT;
+    }
+    if (strcmp(cmd, "item") == 0) {
+        if (!arg_str || !arg_str[0]) return SH_LIVE_ERR_BAD_SLOT;
+        int32_t iid = -1;
+        int32_t nitems = lm->match.item_pool.num_items;
+        if (lm->cfg.item_id_strs) {
+            for (int32_t k = 0; k < nitems; k++) {
+                if (lm->cfg.item_id_strs[k] && strcmp(lm->cfg.item_id_strs[k], arg_str) == 0) { iid = k; break; }
+            }
+        }
+        if (iid < 0) return SH_LIVE_ERR_BAD_SLOT;
+        for (int32_t k = 0; k < SH_MATCH_HAND_SLOTS; k++) {
+            if (!p->hand[k].active) {
+                ShMatchUnit u;
+                memset(&u, 0, sizeof(u));
+                u.uid = ++lm->match.next_uid;
+                u.chess_idx = (int16_t)iid;
+                u.r = -1; u.c = -1;
+                u.kind = SH_PIECE_ITEM;
+                u.active = 1u;
+                for (int32_t ei = 0; ei < SH_MATCH_MAX_EQUIP; ei++) u.items[ei] = -1;
+                p->hand[k] = u;
+                mark_dirty_seat(lm, seat, true);
+                return SH_LIVE_OK;
+            }
+        }
+        return SH_LIVE_ERR_BAD_SLOT;
+    }
+    (void)ls;
+    return SH_LIVE_ERR_BAD_CMD;
 }

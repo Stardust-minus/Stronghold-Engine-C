@@ -42,15 +42,16 @@ extern "C" {
 #define SH_LIVE_CHECKPOINT_VERSION  UINT32_C(1)
 
 typedef enum ShMatchPhase {
-    SH_PHASE_INFO_CHECK  = 0,
-    SH_PHASE_BAND_DRAFT  = 1,
-    SH_PHASE_SP_DRAFT    = 2,
-    SH_PHASE_ROUND_START = 3,
-    SH_PHASE_PREP        = 4,
-    SH_PHASE_COMBAT      = 5,
-    SH_PHASE_SETTLE      = 6,
-    SH_PHASE_RESULT      = 7,
-    SH_PHASE_ENDED       = 8
+    SH_PHASE_INFO_CHECK   = 0,
+    SH_PHASE_BAND_DRAFT   = 1,
+    SH_PHASE_SP_DRAFT     = 2,
+    SH_PHASE_ROUND_START  = 3,
+    SH_PHASE_PREP         = 4,
+    SH_PHASE_COMBAT       = 5,
+    SH_PHASE_SETTLE       = 6,
+    SH_PHASE_RESULT       = 7,
+    SH_PHASE_ENDED        = 8,
+    SH_PHASE_CUSTOM_CHECK = 9
 } ShMatchPhase;
 
 /* Forward declarations for full gameplay rules & 1:1 combat subsystems
@@ -216,6 +217,8 @@ typedef struct ShLiveSeat {
     bool           pending_death;
     bool           speed_vote;
     int32_t        emitted_unit_count;
+    bool           diy_bring_confirmed;
+    char           diy_bring_json[256];
 } ShLiveSeat;
 
 typedef struct ShLiveMatchConfig {
@@ -281,6 +284,18 @@ typedef struct ShLiveMatchConfig {
     const char                  *data_dir;           /* optional data dir for SP_DRAFT/rules catalog */
     const ShMatchRulesCatalog   *rules_catalog;      /* optional borrowed shared ShMatchRulesCatalog */
     const ShOpKitRegistry       *opkit_registry;     /* optional borrowed shared ShOpKitRegistry */
+
+    /* Official version, content hash, aiPicksLast & per-seat settings JSON */
+    const char                  *version_str;        /* optional official version id (NULL = act2autochess) */
+    const char                  *cs_str;             /* optional 64-hex content hash */
+    bool                         ai_picks_last;      /* co-op: AI picks bands/SP after all humans */
+    const char *const           *seat_loadout_json;  /* optional [num_players] */
+    const char *const           *seat_ops_json;      /* optional [num_players] */
+    const char *const           *seat_not_owned_json;/* optional [num_players] */
+    const char *const           *seat_diy_json;      /* optional [num_players] */
+    const char *const           *seat_skins_json;    /* optional [num_players] */
+    int64_t                      custom_check_ms;    /* default 30000 */
+    bool                         has_diy_bring;      /* enter CUSTOM_CHECK after BAND_DRAFT */
 } ShLiveMatchConfig;
 
 typedef struct ShLiveMatch {
@@ -379,6 +394,15 @@ typedef struct ShLiveMatch {
     uint32_t               seat_unit_stats_pending_mask;
     int32_t                pending_emote_seat;
     char                   pending_emote_id[32];
+    char                   version_str[48];
+    char                   cs_str[65];
+    bool                   ai_picks_last;
+    bool                   timers_paused;
+    char                  *seat_loadout_json[SH_MAX_PLAYER_CAPACITY];
+    char                  *seat_ops_json[SH_MAX_PLAYER_CAPACITY];
+    char                  *seat_not_owned_json[SH_MAX_PLAYER_CAPACITY];
+    char                  *seat_diy_json[SH_MAX_PLAYER_CAPACITY];
+    char                  *seat_skins_json[SH_MAX_PLAYER_CAPACITY];
 } ShLiveMatch;
 
 /* =========================================================================
@@ -399,6 +423,14 @@ SH_API void          sh_live_match_unbind_socket(ShLiveMatch *lm, int32_t seat);
 SH_API void          sh_live_match_set_player_identity(ShLiveMatch *lm, int32_t seat,
                                                        const char *player_id_str,
                                                        const char *name);
+
+/* Live INFO_CHECK updates for player loadout/ops and skins; spectator-to-AI handover */
+SH_API ShLiveErr     sh_live_match_set_seat_loadout(ShLiveMatch *lm, int32_t seat,
+                                                    const char *loadout_json, const char *ops_json);
+SH_API ShLiveErr     sh_live_match_set_seat_skins(ShLiveMatch *lm, int32_t seat,
+                                                  const char *skins_json);
+SH_API ShLiveErr     sh_live_match_adopt_ai_seat(ShLiveMatch *lm, int32_t seat,
+                                                 const char *new_name);
 
 /* =========================================================================
  * C2S Command Execution & Direct Raw JSON g.* Routing
@@ -429,6 +461,13 @@ SH_API int32_t       sh_live_match_run_bots(ShLiveMatch *lm, int64_t now_ms);
  * m.public/m.private/m.result frames via emit_fn. */
 SH_API void          sh_live_match_tick(ShLiveMatch *lm, int64_t now_ms,
                                         ShMatchEmitFn emit_fn, void *emit_ctx);
+
+/* Applies a test-mode command (g.test { cmd, args }) in test/console rooms. */
+SH_API ShLiveErr     sh_live_match_apply_test_cmd(ShLiveMatch *lm, int32_t seat,
+                                                  const char *cmd, const char *arg_str,
+                                                  int64_t arg_int, bool has_int,
+                                                  bool arg_bool, bool has_bool,
+                                                  int64_t now_ms);
 
 /* =========================================================================
  * Direct Wire-Exact JSON Emitters (snprintf-style overflow safe)

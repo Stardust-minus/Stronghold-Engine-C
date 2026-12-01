@@ -5,6 +5,7 @@
 #include "stronghold/sh_live_match.h"
 #include "stronghold/sh_match_rules.h"
 #include "stronghold/sh_cluster.h"
+#include "stronghold/sh_cluster_proxy.h"
 #include "stronghold/sh_persist.h"
 
 /* Isolate sh_data.h typedef/enum names that also exist in sh_match.h / sh_lobby.h / sh_content.h */
@@ -25,6 +26,8 @@
 #undef SH_DIFF_ABYSS
 
 #include "stronghold/sh_kits_shared.h"
+#include "stronghold/sh_versions.h"
+#include "stronghold/sh_settings.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -303,10 +306,12 @@ static void slab_free(ShBufSlab *slab, uint8_t *blk) {
  * ========================================================================= */
 
 typedef enum ShConnState {
-    SH_CONN_FREE    = 0,
-    SH_CONN_HTTP    = 1,
-    SH_CONN_WS      = 2,
-    SH_CONN_CLUSTER = 3
+    SH_CONN_FREE       = 0,
+    SH_CONN_HTTP       = 1,
+    SH_CONN_WS         = 2,
+    SH_CONN_CLUSTER    = 3,
+    SH_CONN_COORD_LINK = 4,
+    SH_CONN_GAME_LINK  = 5
 } ShConnState;
 
 typedef struct ShConn {
@@ -315,6 +320,8 @@ typedef struct ShConn {
     uint8_t         state;         /* ShConnState */
     bool            active;
     bool            alive;
+    bool            is_virtual;    /* Coordinator virtual client routed via SH_CONN_CLUSTER */
+    bool            ws_is_client;  /* Ingress outbound client-side WS (mask outgoing, accept unmasked incoming) */
     bool            epoll_out_armed;
     bool            close_after_tx;
     bool            corked;
@@ -325,6 +332,12 @@ typedef struct ShConn {
     bool            frag_compressed;
     bool            deflate_enabled;
     uint8_t         deflate_srv_wb;
+
+    /* Cluster link / game-node relay linkage */
+    int32_t         link_parent_idx; /* Virtual conn -> ingress link idx; GAME_LINK -> browser client idx */
+    uint32_t        link_remote_id;  /* Ingress conn_id for virtual conn */
+    int32_t         game_conn_idx;   /* Ingress browser client -> bound SH_CONN_GAME_LINK idx (-1 if lobby) */
+    char            remote_ip[64];
 
     /* RX buffer */
     uint8_t        *rx_buf;
@@ -357,15 +370,59 @@ typedef struct ShConn {
     uint32_t        session_id;
     uint64_t        addr_hash;
     ShConnRateLimit rl;
+    double          rl_gen_tokens;
+    double          rl_heavy_tokens;
+    int64_t         rl_gen_last_ms;
+    int64_t         rl_heavy_last_ms;
+    uint32_t        rl_drops;
+    int64_t         rl_drop_win_ms;
     ShLaneBundle    lanes;
     char            subprotocol[SH_SERVER_SUBPROTO_MAX];
 
     /* Cluster game / HTTP body / signed identity state */
     bool            is_cluster_game;
     bool            has_identity;
+    bool            identity_fresh;
     size_t          http_max_rx;
     char            identity_sub[23];
+    char            identity_tok[SH_IDENTITY_MAX_LEN + 1u];
+    int64_t         last_netq_ms;
 } ShConn;
+
+typedef struct ShNetQGroup {
+    char     isp[24];
+    char     device[16];
+    uint8_t  lanes;
+    uint32_t seconds;
+    uint32_t reports;
+} ShNetQGroup;
+
+typedef struct ShVersionBundle {
+    bool                 loaded;
+    const ShDataStore   *ds;
+    const char          *data_dir;
+    ShGameData          *gd;
+    ShMatchRulesCatalog *rules_catalog;
+    ShMatchCatalog       catalog;
+    ShSharedItemPool     init_item_pool;
+    bool                 has_item_pool;
+    int32_t              chess_def_ids[SH_MAX_CHESS_DEFS];
+    bool                 has_chess_def_ids;
+    const char          *item_id_ptrs[SH_MAX_ITEM_DEFS];
+    const char          *bond_id_ptrs[SH_MATCH_MAX_BONDS];
+    const char          *band_id_ptrs[SH_DATA_MAX_BANDS];
+    int32_t              active_stage_idxs[SH_DATA_MAX_STAGES];
+    int32_t              active_stage_count;
+    const ShGrid        *default_grid;
+    ShWaveTemplate      *round_waves[SH_SRV_MAX_ROUND_WAVES];
+    int32_t              round_wave_count;
+    ShWaveTemplate      *boss_wave;
+    bool                 has_diy_bring;
+    int64_t              info_check_ms;
+    int64_t              band_draft_ms;
+    int64_t              custom_check_ms;
+    int64_t              sp_draft_ms;
+} ShVersionBundle;
 
 typedef struct ShRoomMatch {
     ShLiveMatch    *lm;
@@ -376,6 +433,13 @@ typedef struct ShRoomMatch {
     bool            cluster_bound;
     bool            receipt_emitted;
     ShTicketClaims  ticket_claims;
+    ShTicketClaims  seat_ticket_claims[SH_MAX_PLAYER_CAPACITY];
+    bool            seat_ticket_valid[SH_MAX_PLAYER_CAPACITY];
+    bool            remote_match;
+    int32_t         remote_node_idx;
+    uint32_t        remote_match_id;
+    char            remote_room_code[8];
+    char            remote_tickets[SH_MAX_PLAYER_CAPACITY][SH_TICKET_MAX_BYTES + 1u];
     ShMatchPhase    last_cp_phase;
     int32_t         last_cp_round;
 } ShRoomMatch;
@@ -407,7 +471,13 @@ struct ShServer {
     bool            has_sim_root;
     char            sim_root[PATH_MAX];
     size_t          sim_root_len;
+    bool            has_packs_root;
+    char            packs_root[PATH_MAX];
+    size_t          packs_root_len;
     bool            data_dir_explicit;
+    ShVersionSets  *versions;
+    ShSettingsCatalog *settings_cats[SH_OFFICIAL_VERSION_COUNT];
+    ShVersionBundle   *ver_bundles[SH_OFFICIAL_VERSION_COUNT];
 
     /* Slab-allocated connection pool + O(1) maps */
     ShConn         *conns;
@@ -484,16 +554,54 @@ struct ShServer {
     /* Production cluster auth, keyrings, OnlineLimit & persistence */
     char                  node_id[SH_TICKET_MAX_STR + 1];
     bool                  has_cluster_auth;
+    uint8_t               cluster_key[SH_SHA256_BLOCK_SIZE];
+    size_t                cluster_key_len;
     ShTicketAuthority     ticket_auth;
     ShRpcAuth             rpc_auth;
     ShLinkAuth            link_auth;
+    ShLinkAuth            coord_link_auth; /* Ingress -> coordinator link auth (scope = "coordinator") */
+    ShRpcAuth             coord_rpc_auth;  /* Game-node -> coordinator RPC auth (scope = "coordinator") */
+    ShClusterNode         game_nodes[SH_CPROXY_MAX_NODES];
+    uint32_t              game_node_count;
+    uint32_t              game_node_rr;
+    char                  coord_host[SH_CPROXY_HOST_MAX];
+    uint16_t              coord_port;
+    int32_t               coord_link_idx;
+    int64_t               last_coord_retry_ms;
+    int64_t               last_coord_ping_ms;
+    uint32_t              remote_matches;
     ShKeyring             id_ring;
     ShKeyring             rc_ring;
+    bool                  id_keys_from_file;
+    bool                  rc_keys_from_file;
+    uint32_t              id_issued_cnt;
+    uint32_t              rc_issued_cnt;
     bool                  has_online_limit;
     ShOnlineLimit         online_limit;
+    bool                  last_maintenance;
+    uint64_t              maint_presence_seq;
     atomic_bool           force_limit_poll;
     atomic_uint_least64_t limit_poll_gen;
     uint64_t              prepared_matches;
+
+    /* Owner mark file (SP_OWNER_FILE) */
+    bool                  has_owner_file;
+    char                  owner_key_sha256[65];
+    char                  owner_reserved[32][64];
+    uint32_t              owner_reserved_count;
+
+    /* Reconnect & net.q telemetry for /healthz */
+    uint32_t              hello_resumed;
+    uint32_t              hello_fresh;
+    uint32_t              hello_unknown_token;
+    uint32_t              hello_in_use;
+    uint32_t              dep_afk_online;
+    uint32_t              dep_afk_offline;
+    uint32_t              dep_kicked;
+    uint32_t              dep_expired;
+    ShNetQGroup           netq_groups[64];
+    uint32_t              netq_group_count;
+    uint32_t              netq_reports;
 
     ShPersister          *persister;
     uint8_t              *cp_buf;
@@ -607,6 +715,20 @@ static void conn_update_epoll(ShServer *srv, ShConn *c) {
 
 static void broadcast_room_state(ShServer *srv, int32_t room_idx, int64_t now_ms);
 static void conn_close(ShServer *srv, int32_t idx);
+static void conn_process_ws(ShServer *srv, int32_t idx);
+static void srv_ingress_ensure_coord_link(ShServer *srv, int64_t now_ms);
+static void srv_coord_send_bind_to_conn(
+    ShServer *srv, int32_t cidx, const ShClusterNode *gn,
+    uint32_t match_id, int32_t seat, const char *ticket);
+static void srv_coord_reissue_and_send_bind(
+    ShServer *srv, int32_t cidx, const ShRoomMatch *rm,
+    int32_t seat, int32_t sidx, int64_t now_ms);
+static void srv_coord_send_unbind_to_conn(ShServer *srv, int32_t cidx, uint32_t match_id);
+static void srv_gamenode_notify_ended(ShServer *srv, const char *room_code, uint32_t match_id);
+static bool srv_coord_dispatch_remote_match(
+    ShServer *srv, int32_t room_idx, const ShRoom *r,
+    const int32_t *seat_sessions, int32_t num_players,
+    uint32_t match_id, int64_t now_ms);
 
 static bool tx_ring_grow(ShServer *srv, ShConn *c, size_t need_total) {
     if (need_total > srv->cfg.hard_buffer_bytes) return false;
@@ -821,21 +943,83 @@ static ShWsDeflateCtx *srv_get_deflate_ctx(ShServer *srv, uint8_t wb) {
     return srv->deflate_ctxs[wb];
 }
 
+static bool conn_is_ws_like(uint8_t st) {
+    return st == SH_CONN_WS || st == SH_CONN_CLUSTER ||
+           st == SH_CONN_COORD_LINK || st == SH_CONN_GAME_LINK;
+}
+
 static bool conn_send_ws_frame_ex(
     ShServer *srv, int32_t idx, uint8_t opcode, bool rsv1,
     const uint8_t *payload, size_t payload_len, bool droppable_snap)
 {
+    if (idx < 0 || (uint32_t)idx >= srv->max_conns) return false;
     ShConn *c = &srv->conns[idx];
-    if (!c->active || (c->state != SH_CONN_WS && c->state != SH_CONN_CLUSTER)) return false;
+    if (!c->active || !conn_is_ws_like(c->state)) return false;
 
-    if (droppable_snap && (c->tx_len + payload_len + 10u > srv->cfg.snap_drop_bytes)) {
+    /* Coordinator virtual client: wrap TEXT payload in SH_LINK_OP_DATA over parent ingress link */
+    if (c->is_virtual) {
+        if (opcode != SH_WS_OP_TEXT || c->link_parent_idx < 0) return false;
+        size_t need = payload_len + 32u;
+        uint8_t stack_buf[4096];
+        uint8_t *buf = stack_buf;
+        if (need > sizeof(stack_buf)) {
+            buf = (uint8_t *)malloc(need);
+            if (!buf) return false;
+        }
+        size_t elen = sh_link_encode_data(buf, need, c->link_remote_id, payload, payload_len);
+        bool ok = false;
+        if (elen > 0u) {
+            ok = conn_send_ws_frame_ex(srv, c->link_parent_idx, SH_WS_OP_BIN, false, buf, elen, droppable_snap);
+        }
+        if (buf != stack_buf) free(buf);
+        return ok;
+    }
+
+    if (droppable_snap && (c->tx_len + payload_len + 14u > srv->cfg.snap_drop_bytes)) {
         srv->stats.dropped_snaps++;
         return false;
     }
-    if (c->tx_len + payload_len + 10u > srv->cfg.hard_buffer_bytes) {
+    if (c->tx_len + payload_len + 14u > srv->cfg.hard_buffer_bytes) {
         srv->stats.backpressure_closes++;
         conn_close(srv, idx);
         return false;
+    }
+
+    /* Outbound client-side WS (ingress -> coordinator / game-node): RFC 6455 requires masking */
+    if (c->ws_is_client) {
+        uint8_t hdr[14];
+        size_t hlen = sh_ws_encode_header(hdr, opcode, true, rsv1, (uint64_t)payload_len);
+        hdr[1] |= 0x80u; /* MASK bit */
+        uint8_t mkey[4] = { 0x5Au, 0xA5u, 0x3Cu, 0xC3u };
+        uint32_t r = (uint32_t)(srv->stats.tx_frames + (uint64_t)idx * 2654435761u + 1u);
+        mkey[0] ^= (uint8_t)(r & 0xFFu);
+        mkey[1] ^= (uint8_t)((r >> 8) & 0xFFu);
+        mkey[2] ^= (uint8_t)((r >> 16) & 0xFFu);
+        mkey[3] ^= (uint8_t)((r >> 24) & 0xFFu);
+        memcpy(hdr + hlen, mkey, 4u);
+        hlen += 4u;
+
+        uint8_t stack_m[4096];
+        uint8_t *mbuf = stack_m;
+        if (payload_len > sizeof(stack_m)) {
+            mbuf = (uint8_t *)malloc(payload_len);
+            if (!mbuf) return false;
+        }
+        uint32_t mkey_u32 = ((uint32_t)mkey[0] << 24) | ((uint32_t)mkey[1] << 16) |
+                            ((uint32_t)mkey[2] << 8)  | (uint32_t)mkey[3];
+        if (payload_len > 0u) {
+            memcpy(mbuf, payload, payload_len);
+            sh_ws_mask_inplace(mbuf, payload_len, mkey_u32);
+        }
+        bool ok = true;
+        if (!conn_send_raw(srv, idx, hdr, hlen) ||
+            (payload_len > 0u && !conn_send_raw(srv, idx, mbuf, payload_len))) {
+            ok = false;
+        } else {
+            srv->stats.tx_frames++;
+        }
+        if (mbuf != stack_m) free(mbuf);
+        return ok;
     }
 
     uint8_t hdr[10];
@@ -899,8 +1083,23 @@ static bool conn_send_ws_frame(
 }
 
 static void conn_send_ws_close(ShServer *srv, int32_t idx, uint16_t code, const char *reason) {
+    if (idx < 0 || (uint32_t)idx >= srv->max_conns) return;
     ShConn *c = &srv->conns[idx];
-    if (!c->active || (c->state != SH_CONN_WS && c->state != SH_CONN_CLUSTER)) return;
+    if (!c->active || !conn_is_ws_like(c->state)) return;
+    if (c->is_virtual) {
+        if (c->link_parent_idx >= 0) {
+            uint8_t cbuf[256];
+            size_t rlen = reason ? strlen(reason) : 0u;
+            if (rlen > 123u) rlen = 123u;
+            size_t elen = sh_link_encode_close(
+                cbuf, sizeof(cbuf), c->link_remote_id, code,
+                (const uint8_t *)(reason ? reason : ""), rlen);
+            if (elen > 0u) {
+                (void)conn_send_ws_frame(srv, c->link_parent_idx, SH_WS_OP_BIN, cbuf, elen, false);
+            }
+        }
+        return;
+    }
     uint8_t buf[128];
     size_t len = 0u;
     if (code >= 1000u) {
@@ -928,6 +1127,10 @@ static void conn_close(ShServer *srv, int32_t idx) {
     int32_t sidx = c->session_idx;
     uint32_t sid = c->session_id;
     uint32_t cid = c->conn_id;
+    bool was_virtual = c->is_virtual;
+    int32_t prev_parent = c->link_parent_idx;
+    uint32_t prev_remote_id = c->link_remote_id;
+    int32_t prev_game_conn = c->game_conn_idx;
 
     hb_wheel_remove(srv, idx);
 
@@ -984,6 +1187,12 @@ static void conn_close(ShServer *srv, int32_t idx) {
     c->state = SH_CONN_FREE;
     c->session_idx = -1;
     c->session_id = 0u;
+    c->is_virtual = false;
+    c->ws_is_client = false;
+    c->link_parent_idx = -1;
+    c->link_remote_id = 0u;
+    c->game_conn_idx = -1;
+    c->remote_ip[0] = '\0';
     c->epoll_out_armed = false;
     c->close_after_tx = false;
     c->corked = false;
@@ -995,8 +1204,58 @@ static void conn_close(ShServer *srv, int32_t idx) {
     if (srv->stats.active_conns > 0u) srv->stats.active_conns--;
     if (prev_state == SH_CONN_WS && srv->stats.ws_conns > 0u) srv->stats.ws_conns--;
     if (prev_state == SH_CONN_CLUSTER && srv->stats.cluster_conns > 0u) srv->stats.cluster_conns--;
+    if (prev_state == SH_CONN_COORD_LINK && srv->coord_link_idx == idx) {
+        srv->coord_link_idx = -1;
+    }
 
     srv->conn_free[srv->conn_free_top++] = idx;
+
+    /* Cluster link teardown cascades */
+    if (prev_state == SH_CONN_CLUSTER) {
+        /* Ingress link dropped on coordinator: close all virtual clients owned by this link */
+        for (uint32_t vi = 0u; vi < srv->max_conns; vi++) {
+            if (srv->conns[vi].active && srv->conns[vi].is_virtual &&
+                srv->conns[vi].link_parent_idx == idx) {
+                srv->conns[vi].link_parent_idx = -1;
+                conn_close(srv, (int32_t)vi);
+            }
+        }
+    } else if (prev_state == SH_CONN_COORD_LINK) {
+        /* Coordinator link dropped on ingress: close all proxied browser clients so they reconnect cleanly */
+        for (uint32_t ci = 0u; ci < srv->max_conns; ci++) {
+            if (srv->conns[ci].active && srv->conns[ci].state == SH_CONN_WS) {
+                conn_send_ws_close(srv, (int32_t)ci, 1013u, "coordinator link lost");
+                conn_close(srv, (int32_t)ci);
+            }
+        }
+    } else if (prev_state == SH_CONN_GAME_LINK) {
+        if (prev_parent >= 0 && (uint32_t)prev_parent < srv->max_conns &&
+            srv->conns[prev_parent].active && srv->conns[prev_parent].game_conn_idx == idx) {
+            srv->conns[prev_parent].game_conn_idx = -1;
+        }
+    } else if (prev_state == SH_CONN_WS) {
+        if (was_virtual && prev_parent >= 0) {
+            uint8_t cbuf[64];
+            size_t elen = sh_link_encode_close(cbuf, sizeof(cbuf), prev_remote_id, 1000u, (const uint8_t *)"", 0u);
+            if (elen > 0u) {
+                (void)conn_send_ws_frame(srv, prev_parent, SH_WS_OP_BIN, cbuf, elen, false);
+            }
+        }
+        if (srv->cfg.role == SH_ROLE_INGRESS) {
+            if (srv->coord_link_idx >= 0) {
+                uint8_t cbuf[64];
+                size_t elen = sh_link_encode_close(cbuf, sizeof(cbuf), cid, 1000u, (const uint8_t *)"", 0u);
+                if (elen > 0u) {
+                    (void)conn_send_ws_frame(srv, srv->coord_link_idx, SH_WS_OP_BIN, cbuf, elen, false);
+                }
+            }
+            if (prev_game_conn >= 0 && (uint32_t)prev_game_conn < srv->max_conns &&
+                srv->conns[prev_game_conn].active) {
+                srv->conns[prev_game_conn].link_parent_idx = -1;
+                conn_close(srv, prev_game_conn);
+            }
+        }
+    }
 
     /* Clean up subsystem state (safe after slot freed; no re-entry into this slot) */
     sh_delta_socket_remove(srv->delta, cid);
@@ -1025,7 +1284,7 @@ static void conn_close(ShServer *srv, int32_t idx) {
                 (void)sh_lobby_set_connected(srv->lobby, sidx, false, now_ms);
                 broadcast_room_state(srv, ridx, now_ms);
             } else {
-                sh_lobby_unregister_session(srv->lobby, sidx, now_ms);
+                (void)sh_lobby_set_connected(srv->lobby, sidx, false, now_ms);
             }
         }
     }
@@ -1297,18 +1556,23 @@ static void send_err_json(
     if (!code || !code[0]) code = "INTERNAL";
     if (strncmp(code, "ERR.", 4) == 0) code += 4;
     char esc_msg[256];
-    json_escape_str(esc_msg, sizeof(esc_msg), (msg && msg[0]) ? msg : code);
-    char buf[512];
+    char esc_det[256];
+    const char *ui_msg = (strcmp(code, "MAINTENANCE") == 0)
+        ? "\xe6\x9c\x8d\xe5\x8a\xa1\xe5\x99\xa8\xe5\x8d\xb3\xe5\xb0\x86\xe7\xbb\xb4\xe6\x8a\xa4\xef\xbc\x8c\xe6\x9a\x82\xe5\x81\x9c\xe5\xbc\x80\xe5\x90\xaf\xe6\x96\xb0\xe7\x9a\x84\xe6\xa8\xa1\xe6\x8b\x9f"
+        : ((msg && msg[0]) ? msg : code);
+    json_escape_str(esc_msg, sizeof(esc_msg), ui_msg);
+    json_escape_str(esc_det, sizeof(esc_det), (msg && msg[0]) ? msg : code);
+    char buf[768];
     int n = 0;
     if (insp && insp->has_rid && insp->rid_raw_len > 0u && insp->rid_raw_len < 64u) {
         n = snprintf(buf, sizeof(buf),
-                     "{\"t\":\"error\",\"code\":\"%s\",\"msg\":\"%s\",\"rid\":%.*s}",
-                     code, esc_msg,
+                     "{\"t\":\"error\",\"code\":\"%s\",\"msg\":\"%s\",\"detail\":\"%s\",\"rid\":%.*s}",
+                     code, esc_msg, esc_det,
                      (int)insp->rid_raw_len, (const char *)insp->rid_raw_ptr);
     } else {
         n = snprintf(buf, sizeof(buf),
-                     "{\"t\":\"error\",\"code\":\"%s\",\"msg\":\"%s\"}",
-                     code, esc_msg);
+                     "{\"t\":\"error\",\"code\":\"%s\",\"msg\":\"%s\",\"detail\":\"%s\"}",
+                     code, esc_msg, esc_det);
     }
     if (n > 0 && (size_t)n < sizeof(buf)) {
         (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)buf, (size_t)n, false);
@@ -1472,52 +1736,379 @@ static ShWaveTemplate *srv_build_synth_wave(bool is_boss) {
     return sh_wave_template_create(entries, n);
 }
 
-static int cmp_cstr_ptr(const void *a, const void *b) {
-    const char *sa = *(const char *const *)a;
-    const char *sb = *(const char *const *)b;
-    return strcmp(sa, sb);
+static bool srv_is_kitted_cb(const void *ctx, const char *char_id) {
+    (void)ctx;
+    return sh_settings_is_kitted_char(char_id);
+}
+
+static const ShSettingsCatalog *srv_settings_cat_for(ShServer *srv, const ShRoom *r) {
+    if (!srv) return NULL;
+    const char *ver = (r && r->version_str[0]) ? r->version_str
+                    : (srv->versions ? sh_versions_default_id(srv->versions) : SH_DEFAULT_VERSION_ID);
+    uint32_t slot = 0u;
+    const char *vdir = srv->has_data_root ? srv->data_root : srv->cfg.data_dir;
+    if (srv->versions) {
+        static const char *const k_ids[SH_OFFICIAL_VERSION_COUNT] = {
+            "act2autochess", "act2autochess@V2_1", "act1autochess",
+            "act1autochess@V1_1", "act3autochess@V3_1"
+        };
+        for (uint32_t i = 0; i < SH_OFFICIAL_VERSION_COUNT; i++) {
+            if (strcmp(ver, k_ids[i]) == 0) { slot = i; break; }
+        }
+        const ShVersionEntry *ve = sh_versions_find(srv->versions, ver);
+        if (ve && ve->abs_dir[0]) vdir = ve->abs_dir;
+    }
+    if (!srv->settings_cats[slot] && vdir && vdir[0]) {
+        const char *root_data = srv->has_data_root ? srv->data_root : srv->cfg.data_dir;
+        srv->settings_cats[slot] = sh_settings_catalog_load(vdir, root_data);
+    }
+    return srv->settings_cats[slot];
 }
 
 static void srv_build_diy_kitted_json(ShServer *srv) {
     free(srv->diy_kitted_json);
     srv->diy_kitted_json = NULL;
     srv->diy_kitted_len = 0u;
+    srv->diy_kitted_json = sh_settings_diy_kitted_json_alloc(&srv->diy_kitted_len);
+}
 
-    const char *ids[SH_OPKIT_REG_CAP];
-    size_t count = 0u;
-    if (srv->opkit_registry) {
-        for (size_t i = 0u; i < SH_OPKIT_REG_CAP; i++) {
-            const ShOpKitRegSlot *sl = &srv->opkit_registry->char_slots[i];
-            if (sl->occupied && sl->key[0] != '\0') {
-                ids[count++] = sl->key;
+static void srv_version_bundle_destroy(ShVersionBundle *vb) {
+    if (!vb) return;
+    for (int32_t i = 0; i < vb->round_wave_count; i++) {
+        if (vb->round_waves[i]) {
+            sh_wave_template_destroy(vb->round_waves[i]);
+            vb->round_waves[i] = NULL;
+        }
+    }
+    vb->round_wave_count = 0;
+    if (vb->boss_wave) {
+        sh_wave_template_destroy(vb->boss_wave);
+        vb->boss_wave = NULL;
+    }
+    if (vb->gd) {
+        sh_gd_destroy(vb->gd);
+        vb->gd = NULL;
+    }
+    if (vb->rules_catalog) {
+        sh_match_rules_catalog_destroy(vb->rules_catalog);
+        vb->rules_catalog = NULL;
+    }
+    free(vb);
+}
+
+static void srv_load_config_extras(const char *data_dir, ShMatchCatalog *cat, ShVersionBundle *vb) {
+    if (!data_dir || !data_dir[0] || !cat) return;
+    char cpath[PATH_MAX];
+    int cn = snprintf(cpath, sizeof(cpath), "%s/config.json", data_dir);
+    if (cn <= 0 || (size_t)cn >= sizeof(cpath)) return;
+    FILE *f = fopen(cpath, "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > 2 * 1024 * 1024) { fclose(f); return; }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(f); return; }
+    size_t nr = fread(buf, 1u, (size_t)sz, f);
+    fclose(f);
+    buf[nr] = '\0';
+
+    const uint8_t *modes_v = NULL;
+    size_t modes_l = 0u;
+    if (js_find_field(buf, nr, "modes", &modes_v, &modes_l) && modes_v && modes_l > 2u) {
+        const uint8_t *m_v = NULL;
+        size_t m_l = 0u;
+        if (!js_find_field(modes_v, modes_l, "mode_single_normal", &m_v, &m_l)) {
+            (void)js_find_field(modes_v, modes_l, "mode_multi_normal", &m_v, &m_l);
+        }
+        if (m_v && m_l > 2u) {
+            const uint8_t *ss_v = NULL;
+            size_t ss_l = 0u;
+            if (js_find_field(m_v, m_l, "shopSlots", &ss_v, &ss_l) && ss_v && ss_l > 2u) {
+                for (int lv = 1; lv <= SH_MAX_TIERS; lv++) {
+                    char lk[4];
+                    snprintf(lk, sizeof(lk), "%d", lv);
+                    const uint8_t *lv_v = NULL;
+                    size_t lv_l = 0u;
+                    if (js_find_field(ss_v, ss_l, lk, &lv_v, &lv_l) && lv_v && lv_l > 2u) {
+                        int64_t ch = 0, it = 0;
+                        if (js_get_i64(lv_v, lv_l, "chess", &ch) && ch >= 1 && ch <= SH_MATCH_SHOP_SLOTS) {
+                            cat->shop_chess_by_level[lv] = (uint8_t)ch;
+                        }
+                        if (js_get_i64(lv_v, lv_l, "item", &it) && it >= 0 && it <= SH_MATCH_SHOP_SLOTS) {
+                            cat->shop_item_by_level[lv] = (uint8_t)it;
+                        }
+                    }
+                }
             }
         }
     }
-    if (count > 1u) {
-        qsort(ids, count, sizeof(ids[0]), cmp_cstr_ptr);
+    if (vb) {
+        const uint8_t *dbl_v = NULL;
+        size_t dbl_l = 0u;
+        if (js_find_field(buf, nr, "diyBringLimits", &dbl_v, &dbl_l) && dbl_v && dbl_l > 2u && dbl_v[0] == '{') {
+            vb->has_diy_bring = true;
+        }
+        const uint8_t *tm_v = NULL;
+        size_t tm_l = 0u;
+        if (js_find_field(buf, nr, "timers", &tm_v, &tm_l) && tm_v && tm_l > 2u) {
+            int64_t v = 0;
+            if (js_get_i64(tm_v, tm_l, "infoCheck", &v) && v > 0) vb->info_check_ms = v * 1000;
+            if (js_get_i64(tm_v, tm_l, "bandDraft", &v) && v > 0) vb->band_draft_ms = v * 1000;
+            if (js_get_i64(tm_v, tm_l, "spFirst", &v) && v > 0)   vb->sp_draft_ms   = v * 1000;
+        }
+        if (vb->info_check_ms <= 0)   vb->info_check_ms   = 25000;
+        if (vb->band_draft_ms <= 0)   vb->band_draft_ms   = 50000;
+        if (vb->custom_check_ms <= 0) vb->custom_check_ms = 30000;
+        if (vb->sp_draft_ms <= 0)     vb->sp_draft_ms     = 30000;
+    }
+    free(buf);
+}
+
+static ShVersionBundle *srv_version_bundle_build(const ShDataStore *ds, const char *data_dir) {
+    if (!ds) return NULL;
+    ShVersionBundle *vb = (ShVersionBundle *)calloc(1u, sizeof(ShVersionBundle));
+    if (!vb) return NULL;
+
+    sh_match_catalog_default(&vb->catalog);
+    srv_load_config_extras(data_dir, &vb->catalog, vb);
+    for (int32_t i = 0; i < SH_MAX_CHESS_DEFS; i++) vb->chess_def_ids[i] = -1;
+    vb->ds = ds;
+    vb->data_dir = data_dir;
+    vb->rules_catalog = data_dir ? sh_match_rules_catalog_load_dir(data_dir) : sh_match_rules_catalog_create_default();
+    vb->gd = sh_gd_create(ds->chess_count > 64 ? ds->chess_count : 64);
+    if (!vb->gd) {
+        srv_version_bundle_destroy(vb);
+        return NULL;
     }
 
-    size_t total = 2u; /* "[]" */
-    for (size_t i = 0u; i < count; i++) {
-        total += strlen(ids[i]) + 3u; /* "\"...\"," */
-    }
-    char *buf = (char *)malloc(total + 16u);
-    if (!buf) return;
+    if (ds->config.refresh_price > 0)    vb->catalog.refresh_price = ds->config.refresh_price;
+    if (ds->config.default_start_lp > 0) vb->catalog.default_hp = ds->config.default_start_lp;
+    if (ds->config.deploy_cap > 0)       vb->catalog.default_deploy_cap = ds->config.deploy_cap;
+    vb->catalog.xp_cost = 0;
+    vb->catalog.xp_per_buy = 0;
+    memset(vb->catalog.xp_to_level, 0, sizeof(vb->catalog.xp_to_level));
 
-    size_t pos = 0u;
-    buf[pos++] = '[';
-    for (size_t i = 0u; i < count; i++) {
-        if (i > 0u) buf[pos++] = ',';
-        buf[pos++] = '"';
-        size_t n = strlen(ids[i]);
-        memcpy(buf + pos, ids[i], n);
-        pos += n;
-        buf[pos++] = '"';
+    int32_t nb = ds->bond_count;
+    if (nb > SH_MATCH_MAX_BONDS) nb = SH_MATCH_MAX_BONDS;
+    vb->catalog.num_bonds = nb;
+    for (int32_t b = 0; b < nb; b++) {
+        const ShDataBondDef *sb = &ds->bonds[b];
+        vb->bond_id_ptrs[b] = sb->bond_id;
+        ShBondDef *db = &vb->catalog.bonds[b];
+        db->is_core = sb->is_core ? 1u : 0u;
+        int32_t w = sb->weight > 0 ? sb->weight : 1;
+        db->weight = (uint8_t)(w > 255 ? 255 : w);
+        db->count_mode = sb->counts_golden_only
+                             ? SH_BOND_MODE_BOARD_ALL_ELITE
+                             : (sb->counts_hand ? SH_BOND_MODE_BOARD_AND_DECK : SH_BOND_MODE_BOARD);
+        int32_t tc = sb->threshold_count;
+        if (tc > 4) tc = 4;
+        db->threshold_cnt = (uint8_t)tc;
+        for (int32_t t = 0; t < tc; t++) {
+            int32_t tv = sb->thresholds[t] > 0 ? sb->thresholds[t] : 2;
+            db->thresholds[t] = (uint8_t)(tv > 255 ? 255 : tv);
+        }
     }
-    buf[pos++] = ']';
-    buf[pos] = '\0';
-    srv->diy_kitted_json = buf;
-    srv->diy_kitted_len = pos;
+
+    vb->catalog.num_chess = 0;
+    for (int32_t i = 0; i < ds->chess_count; i++) {
+        const ShDataChessDef *ch = &ds->chess[i];
+        ShUnitDefEntry ue;
+        memset(&ue, 0, sizeof(ue));
+        ue.def_id = i + 1;
+        snprintf(ue.id_str, sizeof(ue.id_str), "%s", ch->chess_id);
+        ue.base = ch->base;
+        ue.profile = ch->profile;
+        ue.skill = ch->skill;
+        int32_t rc = ch->rel_range_count;
+        if (rc > SH_MAX_RANGE_CELLS) rc = SH_MAX_RANGE_CELLS;
+        if (rc > 0) memcpy(ue.rel_range_rc, ch->rel_range_rc, (size_t)(rc * 2) * sizeof(int32_t));
+        ue.rel_range_count = rc;
+        int32_t tier = (ch->tier >= 1 && ch->tier <= SH_MAX_TIERS) ? ch->tier : 1;
+        ue.tier = (uint8_t)tier;
+        int32_t pc = ch->pool_copies > 0 ? ch->pool_copies : 12;
+        if (pc > 255) pc = 255;
+        ue.pool_copies = (uint8_t)pc;
+        ue.bond_count = 0;
+        for (int32_t b = 0; b < ch->bond_count && ue.bond_count < SH_UNIT_MAX_BONDS; b++) {
+            int32_t bidx = sh_data_find_bond(ds, ch->bond_ids[b]);
+            if (bidx >= 0 && bidx < vb->catalog.num_bonds) {
+                ue.bond_ids[ue.bond_count++] = (uint8_t)bidx;
+            }
+        }
+        int32_t did = sh_gd_register_unit(vb->gd, &ue);
+        if (!ch->is_golden && !ch->is_diy && ch->visible && ch->pool_copies > 0 &&
+            vb->catalog.num_chess < SH_MAX_CHESS_DEFS) {
+            int32_t ci = vb->catalog.num_chess++;
+            ShChessDef *mc = &vb->catalog.chess[ci];
+            memset(mc, 0, sizeof(*mc));
+            mc->tier = ue.tier;
+            int32_t price = ch->price > 0 ? ch->price : tier;
+            if (price > 255) price = 255;
+            mc->price = (uint8_t)price;
+            mc->sell_price = 1u;
+            mc->elite_sell = 1u;
+            mc->pool_copies = ue.pool_copies;
+            mc->merge_count = (strcmp(ch->chess_id, "chess_char_2_11_a") == 0) ? 2u : 3u;
+            mc->position = ch->position_ground ? 0u : 1u;
+            mc->bond_count = ue.bond_count;
+            for (uint8_t b = 0; b < ue.bond_count; b++) mc->bonds[b] = ue.bond_ids[b];
+            vb->chess_def_ids[ci] = did;
+        }
+    }
+    vb->has_chess_def_ids = (vb->catalog.num_chess > 0);
+
+    if (ds->item_count > 0) {
+        int32_t ni = ds->item_count < SH_MAX_ITEM_DEFS ? ds->item_count : SH_MAX_ITEM_DEFS;
+        int32_t base_caps[SH_MAX_ITEM_DEFS];
+        uint8_t tiers[SH_MAX_ITEM_DEFS];
+        uint8_t is_gold[SH_MAX_ITEM_DEFS];
+        int16_t base_idx[SH_MAX_ITEM_DEFS];
+        int16_t give_bond[SH_MAX_ITEM_DEFS];
+        uint8_t shop_elig[SH_MAX_ITEM_DEFS];
+        for (int32_t i = 0; i < ni; i++) {
+            const ShItemDef *it = &ds->items[i];
+            vb->item_id_ptrs[i] = it->id;
+            int32_t t = (it->tier >= 1 && it->tier <= SH_MAX_TIERS) ? it->tier : 1;
+            tiers[i] = (uint8_t)t;
+            int32_t icap = ds->config.item_pool_copies_by_tier[t];
+            base_caps[i] = (icap > 0) ? icap : 6;
+            is_gold[i] = it->is_golden ? 1u : 0u;
+            int32_t bidx = it->base_id[0] ? sh_data_find_item(ds, it->base_id) : i;
+            base_idx[i] = (int16_t)((bidx >= 0 && bidx < ni) ? bidx : i);
+            int32_t gb = it->give_bond_id[0] ? sh_data_find_bond(ds, it->give_bond_id) : -1;
+            give_bond[i] = (int16_t)((gb >= 0 && gb < SH_MATCH_MAX_BONDS) ? gb : -1);
+            shop_elig[i] = (!it->hide_in_shop && !it->is_golden) ? 1u : 0u;
+            int32_t iprice = it->price > 0 ? it->price : 2;
+            vb->catalog.item_prices[i] = (uint8_t)(iprice > 255 ? 255 : iprice);
+        }
+        if (sh_item_pool_init(&vb->init_item_pool, ni, base_caps, tiers,
+                              is_gold, base_idx, give_bond, shop_elig, 1.0)) {
+            vb->has_item_pool = true;
+        }
+    }
+
+    int32_t nbands = ds->band_count;
+    if (nbands > SH_DATA_MAX_BANDS) nbands = SH_DATA_MAX_BANDS;
+    for (int32_t i = 0; i < nbands; i++) vb->band_id_ptrs[i] = ds->bands[i].band_id;
+
+    for (int32_t i = 0; i < ds->stage_count && vb->active_stage_count < SH_DATA_MAX_STAGES; i++) {
+        if (ds->stages[i].active) vb->active_stage_idxs[vb->active_stage_count++] = i;
+    }
+    if (vb->active_stage_count == 0 && ds->stage_count > 0) {
+        vb->active_stage_idxs[vb->active_stage_count++] = 0;
+    }
+    if (vb->active_stage_count > 0) vb->default_grid = &ds->stages[vb->active_stage_idxs[0]].grid;
+
+    for (int32_t i = 0; i < ds->wave_count; i++) {
+        const ShWaveDef *wd = &ds->waves[i];
+        if (wd->spawn_count <= 0 || wd->route_count <= 0 || wd->solo) continue;
+        if (wd->kind == SH_BATTLE_NORMAL && vb->round_wave_count < SH_SRV_MAX_ROUND_WAVES) {
+            ShWaveTemplate *wt = sh_data_build_wave_template(ds, i, 0, 1.0, 1.0);
+            if (wt) vb->round_waves[vb->round_wave_count++] = wt;
+        } else if (wd->kind == SH_BATTLE_BOSS && !vb->boss_wave) {
+            vb->boss_wave = sh_data_build_wave_template(ds, i, 0, 1.0, 1.0);
+        }
+    }
+    vb->loaded = true;
+    return vb;
+}
+
+static const ShVersionBundle *srv_get_version_bundle(ShServer *srv, const char *version_id) {
+    if (!srv || !srv->versions || !version_id || !version_id[0]) return NULL;
+    if (strcmp(version_id, SH_LOBBY_DEFAULT_VERSION) == 0) return NULL;
+    const ShVersionEntry *ve = sh_versions_find(srv->versions, version_id);
+    if (!ve) return NULL;
+    static const char *const k_vids[SH_OFFICIAL_VERSION_COUNT] = {
+        "act2autochess", "act2autochess@V2_1", "act1autochess", "act1autochess@V1_1", "act3autochess@V3_1"
+    };
+    int32_t vidx = -1;
+    for (uint32_t i = 0u; i < SH_OFFICIAL_VERSION_COUNT; i++) {
+        if (strcmp(k_vids[i], ve->id) == 0) { vidx = (int32_t)i; break; }
+    }
+    if (vidx < 0 || (uint32_t)vidx >= SH_OFFICIAL_VERSION_COUNT) return NULL;
+    if (!srv->ver_bundles[vidx]) {
+        ShDataStore *vds = sh_versions_get_ds(srv->versions, ve->id);
+        if (!vds) return NULL;
+        srv->ver_bundles[vidx] = srv_version_bundle_build(vds, ve->abs_dir[0] ? ve->abs_dir : NULL);
+    }
+    return srv->ver_bundles[vidx];
+}
+
+static void srv_apply_version_to_lcfg(
+    ShServer *srv, ShLiveMatchConfig *lcfg, const char *version_str, uint32_t match_id)
+{
+    const char *vid = (version_str && version_str[0]) ? version_str : SH_DEFAULT_VERSION_ID;
+    const ShVersionBundle *vb = srv_get_version_bundle(srv, vid);
+    if (vb && vb->loaded) {
+        lcfg->catalog = &vb->catalog;
+        lcfg->init_item_pool = vb->has_item_pool ? &vb->init_item_pool : NULL;
+        lcfg->gd = vb->gd;
+        lcfg->chess_def_ids = vb->has_chess_def_ids ? vb->chess_def_ids : NULL;
+        if (vb->ds && vb->active_stage_count > 0) {
+            int32_t st_idx = vb->active_stage_idxs[match_id % (uint32_t)vb->active_stage_count];
+            lcfg->shared_grid = &vb->ds->stages[st_idx].grid;
+            lcfg->stage_id = vb->ds->stages[st_idx].id;
+        } else {
+            lcfg->shared_grid = vb->default_grid ? vb->default_grid : srv->default_grid;
+        }
+        lcfg->shared_wave = (vb->round_wave_count > 0) ? vb->round_waves[0] : NULL;
+        lcfg->boss_wave = vb->boss_wave;
+        lcfg->round_waves = (vb->round_wave_count > 0)
+                                ? (const ShWaveTemplate *const *)vb->round_waves
+                                : NULL;
+        lcfg->round_wave_count = vb->round_wave_count;
+        lcfg->data_store = (ShDataStore *)vb->ds;
+        lcfg->data_dir = vb->data_dir;
+        lcfg->rules_catalog = vb->rules_catalog ? vb->rules_catalog : srv->rules_catalog;
+        lcfg->has_diy_bring = vb->has_diy_bring;
+        if (vb->info_check_ms > 0)   lcfg->info_check_ms   = vb->info_check_ms;
+        if (vb->band_draft_ms > 0)   lcfg->band_draft_ms   = vb->band_draft_ms;
+        if (vb->custom_check_ms > 0) lcfg->custom_check_ms = vb->custom_check_ms;
+        if (vb->sp_draft_ms > 0)     lcfg->sp_draft_ms     = vb->sp_draft_ms;
+        lcfg->prep_ms = 65000;
+        if (vb->ds) {
+            if (vb->has_item_pool)         lcfg->item_id_strs = vb->item_id_ptrs;
+            if (vb->catalog.num_bonds > 0) lcfg->bond_id_strs = vb->bond_id_ptrs;
+            if (vb->ds->band_count > 0) {
+                lcfg->num_bands = vb->ds->band_count;
+                lcfg->band_id_strs = vb->band_id_ptrs;
+            }
+        }
+    } else {
+        lcfg->catalog = &srv->catalog;
+        lcfg->init_item_pool = srv->has_item_pool ? &srv->init_item_pool : NULL;
+        lcfg->gd = srv->gd;
+        lcfg->chess_def_ids = srv->has_chess_def_ids ? srv->chess_def_ids : NULL;
+        if (srv->ds && srv->active_stage_count > 0) {
+            int32_t st_idx = srv->active_stage_idxs[match_id % (uint32_t)srv->active_stage_count];
+            lcfg->shared_grid = &srv->ds->stages[st_idx].grid;
+            lcfg->stage_id = srv->ds->stages[st_idx].id;
+        } else {
+            lcfg->shared_grid = srv->default_grid;
+        }
+        lcfg->shared_wave = (srv->round_wave_count > 0) ? srv->round_waves[0] : NULL;
+        lcfg->boss_wave = srv->boss_wave;
+        lcfg->round_waves = (srv->round_wave_count > 0)
+                                ? (const ShWaveTemplate *const *)srv->round_waves
+                                : NULL;
+        lcfg->round_wave_count = srv->round_wave_count;
+        lcfg->data_store = srv->ds;
+        lcfg->data_dir = (srv->cfg.data_dir && srv->cfg.data_dir[0]) ? srv->cfg.data_dir
+                       : (srv->has_data_root ? srv->data_root : NULL);
+        lcfg->rules_catalog = srv->rules_catalog;
+        if (srv->ds) {
+            if (srv->has_item_pool)         lcfg->item_id_strs = srv->item_id_ptrs;
+            if (srv->catalog.num_bonds > 0) lcfg->bond_id_strs = srv->bond_id_ptrs;
+            if (srv->ds->band_count > 0) {
+                lcfg->num_bands = srv->ds->band_count;
+                lcfg->band_id_strs = srv->band_id_ptrs;
+            }
+        }
+    }
+    lcfg->version_str = vid;
+    lcfg->cs_str = srv->versions ? sh_versions_cs_of(srv->versions, vid) : SH_LOBBY_VANILLA_CS;
 }
 
 static bool srv_init_game_data(ShServer *srv) {
@@ -1870,7 +2461,7 @@ static bool room_match_ensure(ShServer *srv, int32_t room_idx) {
 }
 
 static int32_t room_match_find_seat(const ShRoomMatch *rm, int32_t session_idx) {
-    if (!rm || !rm->lm || session_idx < 0) return -1;
+    if (!rm || (!rm->lm && !rm->remote_match) || session_idx < 0) return -1;
     for (int32_t s = 0; s < rm->seat_count; s++) {
         if (rm->seat_sessions[s] == session_idx) return s;
     }
@@ -1896,11 +2487,28 @@ static const char *srv_persist_backend_str(const ShServer *srv) {
     }
 }
 
-static bool srv_init_keyring(ShKeyring *ring, const char *secret_opt, const char *default_label) {
+static bool srv_init_keyring_ex(ShKeyring *ring, const char *file_path,
+                                const char *secret_opt, const char *default_label,
+                                bool *out_from_file) {
+    if (out_from_file) *out_from_file = false;
     if (!ring || !default_label) return false;
+    if (file_path && file_path[0] != '\0') {
+        FILE *f = fopen(file_path, "rb");
+        if (f) {
+            char fbuf[4096];
+            size_t n = fread(fbuf, 1u, sizeof(fbuf) - 1u, f);
+            fclose(f);
+            fbuf[n] = '\0';
+            if (n > 0u && sh_keyring_parse(ring, fbuf, n)) {
+                if (out_from_file) *out_from_file = true;
+                return true;
+            }
+        }
+    }
     if (secret_opt && secret_opt[0] != '\0') {
         size_t slen = strlen(secret_opt);
         if (sh_keyring_parse(ring, secret_opt, slen)) {
+            if (out_from_file) *out_from_file = true;
             return true;
         }
         if (slen >= SH_SHA256_DIGEST_SIZE) {
@@ -1915,6 +2523,139 @@ static bool srv_init_keyring(ShKeyring *ring, const char *secret_opt, const char
     if (!sh_keyring_init(ring, default_label, rnd, sizeof(rnd))) return false;
     ring->ephemeral = true;
     return true;
+}
+
+static void owner_name_normalize(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!in) return;
+    size_t j = 0u;
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p && j + 3u < cap) {
+        unsigned char b = *p;
+        /* Skip ASCII whitespace */
+        if (b <= 0x20u) { p++; continue; }
+        /* ASCII uppercase -> lowercase */
+        if (b >= 'A' && b <= 'Z') { out[j++] = (char)(b + 32u); p++; continue; }
+        if (b < 0x80u) { out[j++] = (char)b; p++; continue; }
+        /* UTF-8 ß (C3 9F) -> ss */
+        if (b == 0xC3u && p[1] == 0x9Fu) {
+            out[j++] = 's'; out[j++] = 's'; p += 2; continue;
+        }
+        /* UTF-8 zero-width spaces: E2 80 8B..8D, E2 80 AF, EF BB BF */
+        if ((b == 0xE2u && p[1] == 0x80u && (p[2] == 0x8Bu || p[2] == 0x8Cu || p[2] == 0x8Du || p[2] == 0xAFu)) ||
+            (b == 0xEFu && p[1] == 0xBBu && p[2] == 0xBFu) ||
+            (b == 0xE3u && p[1] == 0x80u && p[2] == 0x80u)) {
+            p += 3; continue;
+        }
+        /* Fullwidth ASCII FF01..FF5E: EF BC 81..BF -> 21..5F, EF BD 80..9E -> 60..7E */
+        if (b == 0xEFu && p[1] == 0xBCu && p[2] >= 0x81u && p[2] <= 0xBFu) {
+            unsigned char ch = (unsigned char)(p[2] - 0x60u);
+            if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32u);
+            out[j++] = (char)ch; p += 3; continue;
+        }
+        if (b == 0xEFu && p[1] == 0xBDu && p[2] >= 0x80u && p[2] <= 0x9Eu) {
+            unsigned char ch = (unsigned char)(p[2] - 0x20u);
+            if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32u);
+            out[j++] = (char)ch; p += 3; continue;
+        }
+        out[j++] = (char)b;
+        p++;
+    }
+    out[j] = '\0';
+}
+
+static void srv_load_owner_file(ShServer *srv, const char *path) {
+    srv->has_owner_file = false;
+    srv->owner_key_sha256[0] = '\0';
+    srv->owner_reserved_count = 0u;
+    if (!path || !path[0]) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    uint8_t buf[8192];
+    size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+    fclose(f);
+    if (n < 2u) return;
+    buf[n] = '\0';
+    char hash[80] = "";
+    if (!js_get_string(buf, n, "keySha256", hash, sizeof(hash)) || strlen(hash) != 64u) return;
+    for (size_t i = 0u; i < 64u; i++) {
+        char ch = hash[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) return;
+        srv->owner_key_sha256[i] = (char)tolower((unsigned char)ch);
+    }
+    srv->owner_key_sha256[64] = '\0';
+    const uint8_t *nv = NULL; size_t nl = 0u;
+    if (js_find_field(buf, n, "names", &nv, &nl) && nl >= 2u && nv[0] == '[') {
+        size_t p = js_skip_ws(nv, nl, 1u);
+        while (p < nl && nv[p] != ']' && srv->owner_reserved_count < 32u) {
+            size_t ve = js_skip_value(nv, nl, p);
+            if (ve == SIZE_MAX) break;
+            char raw_n[64] = "", norm_n[64] = "";
+            if (nv[p] == '"' && js_unescape_string(nv + p, ve - p, raw_n, sizeof(raw_n))) {
+                owner_name_normalize(raw_n, norm_n, sizeof(norm_n));
+                if (norm_n[0]) {
+                    snprintf(srv->owner_reserved[srv->owner_reserved_count++], 64u, "%s", norm_n);
+                }
+            }
+            p = js_skip_ws(nv, nl, ve);
+            if (p < nl && nv[p] == ',') p = js_skip_ws(nv, nl, p + 1u);
+        }
+    }
+    srv->has_owner_file = true;
+}
+
+static bool srv_owner_verify(const ShServer *srv, const char *key) {
+    if (!srv || !srv->has_owner_file || !key || !key[0]) return false;
+    uint8_t digest[SH_SHA256_DIGEST_SIZE];
+    sh_sha256((const uint8_t *)key, strlen(key), digest);
+    static const char hx[] = "0123456789abcdef";
+    char got[65];
+    for (size_t i = 0u; i < SH_SHA256_DIGEST_SIZE; i++) {
+        got[i * 2u] = hx[(digest[i] >> 4) & 0x0Fu];
+        got[i * 2u + 1u] = hx[digest[i] & 0x0Fu];
+    }
+    got[64] = '\0';
+    unsigned diff = 0u;
+    for (size_t i = 0u; i < 64u; i++) diff |= (unsigned)(got[i] ^ srv->owner_key_sha256[i]);
+    return diff == 0u;
+}
+
+static bool srv_owner_is_reserved(const ShServer *srv, const char *name) {
+    if (!srv || !srv->has_owner_file || !name || !name[0]) return false;
+    char norm[64];
+    owner_name_normalize(name, norm, sizeof(norm));
+    if (!norm[0]) return false;
+    for (uint32_t i = 0u; i < srv->owner_reserved_count; i++) {
+        if (strcmp(srv->owner_reserved[i], norm) == 0) return true;
+    }
+    return false;
+}
+
+static void srv_sync_maintenance(ShServer *srv, int64_t now_ms, bool force) {
+    if (!srv || !srv->has_online_limit) return;
+    (void)sh_online_limit_poll(&srv->online_limit, now_ms, force);
+    bool cur = srv->online_limit.values.maintenance;
+    ShLobbyCaps caps = srv->cfg.has_lobby_caps ? srv->cfg.lobby_caps : (ShLobbyCaps){0};
+    caps.online_limit = (srv->online_limit.values.limit > 0) ? (uint32_t)srv->online_limit.values.limit : caps.online_limit;
+    caps.maintenance = cur ? 1u : 0u;
+    sh_lobby_set_caps(srv->lobby, &caps);
+    if (cur != srv->last_maintenance) {
+        srv->last_maintenance = cur;
+        srv->maint_presence_seq++;
+        uint64_t seq = sh_lobby_presence_seq(srv->lobby) + srv->maint_presence_seq;
+        char pbuf[256];
+        int32_t plen = sh_lobby_emit_presence_json(srv->lobby, seq, now_ms, pbuf, sizeof(pbuf));
+        if (plen > 0) {
+            for (uint32_t ci = 0u; ci < srv->max_conns; ci++) {
+                ShConn *cn = &srv->conns[ci];
+                if (cn->active && cn->state == SH_CONN_WS && cn->session_idx >= 0) {
+                    (void)conn_send_ws_frame(srv, (int32_t)ci, SH_WS_OP_TEXT,
+                                             (const uint8_t *)pbuf, (size_t)plen, false);
+                }
+            }
+        }
+    }
 }
 
 static void srv_persist_match_checkpoint(ShServer *srv, ShRoomMatch *rm) {
@@ -2003,6 +2744,7 @@ static void srv_emit_match_receipts(ShServer *srv, ShRoomMatch *rm, int64_t now_
         char rc_tok[SH_RECEIPT_MAX_LEN + 1u];
         size_t rlen = sh_receipt_issue(&srv->rc_ring, &rc, now_ms, rc_tok, sizeof(rc_tok));
         if (rlen == 0u) continue;
+        srv->rc_issued_cnt++;
 
         char msg[SH_RECEIPT_MAX_LEN + 64u];
         int mn = snprintf(msg, sizeof(msg), "{\"t\":\"m.receipt\",\"receipt\":\"%s\"}", rc_tok);
@@ -2029,21 +2771,80 @@ static void room_match_dispose(ShServer *srv, int32_t room_idx) {
 }
 
 static void room_match_finish(ShServer *srv, int32_t room_idx, int64_t now_ms) {
-    if (srv && srv->persister && room_idx >= 0 && (uint32_t)room_idx < srv->room_match_cap) {
+    char notify_code[8] = "";
+    uint32_t notify_mid = 0u;
+    bool need_gn_notify = false;
+    if (srv && room_idx >= 0 && (uint32_t)room_idx < srv->room_match_cap) {
         ShRoomMatch *rm = &srv->room_matches[room_idx];
         if (rm->lm) {
-            char cp_id[48];
-            snprintf(cp_id, sizeof(cp_id), "m%u", rm->lm->cfg.match_id);
-            (void)sh_persister_del_checkpoint(srv->persister, cp_id);
+            if (srv->cfg.role == SH_ROLE_GAME_NODE && rm->prepared) {
+                const ShRoom *rgn = sh_lobby_get_room(srv->lobby, room_idx);
+                if (rgn) snprintf(notify_code, sizeof(notify_code), "%s", rgn->code);
+                notify_mid = rm->lm->cfg.match_id;
+                need_gn_notify = true;
+            }
+            /* Capture post-match result replay for connected/non-left human seats */
+            const ShRoom *r0 = sh_lobby_get_room(srv->lobby, room_idx);
+            uint32_t hmask = 0u;
+            if (r0) {
+                for (uint8_t si = 0u; si < r0->capacity && si < SH_LOBBY_MAX_SEATS; si++) {
+                    if (r0->seats[si].occupied && !r0->seats[si].is_bot && !r0->seats[si].left) {
+                        hmask |= (UINT32_C(1) << si);
+                    }
+                }
+            }
+            if (hmask != 0u) {
+                char *pbuf = (char *)malloc(32768u);
+                char *rbuf = (char *)malloc(32768u);
+                if (pbuf && rbuf) {
+                    size_t pl = sh_live_match_emit_public_json(rm->lm, now_ms, pbuf, 32768u);
+                    size_t rl = sh_live_match_emit_result_json(rm->lm, rbuf, 32768u);
+                    if (pl > 0u && pl < 32768u && rl > 0u && rl < 32768u) {
+                        sh_lobby_set_result_replay(srv->lobby, room_idx, pbuf, rbuf, hmask);
+                    }
+                }
+                free(pbuf);
+                free(rbuf);
+            }
+            if (srv->persister) {
+                char cp_id[48];
+                snprintf(cp_id, sizeof(cp_id), "m%u", rm->lm->cfg.match_id);
+                (void)sh_persister_del_checkpoint(srv->persister, cp_id);
+                (void)sh_persister_save_lobby_head(
+                    srv->persister,
+                    (srv->cfg.role == SH_ROLE_STANDALONE) ? "local" : "cluster",
+                    now_ms);
+            }
         }
-        (void)sh_persister_save_lobby_head(
-            srv->persister,
-            (srv->cfg.role == SH_ROLE_STANDALONE) ? "local" : "cluster",
-            now_ms);
     }
     room_match_dispose(srv, room_idx);
     (void)sh_lobby_end_match(srv->lobby, room_idx, now_ms);
     broadcast_room_state(srv, room_idx, now_ms);
+    if (need_gn_notify) {
+        srv_gamenode_notify_ended(srv, notify_code, notify_mid);
+    }
+}
+
+static void srv_send_result_replay(ShServer *srv, int32_t idx, int32_t room_idx, const ShSession *s) {
+    if (!srv || !s || s->is_spectator || s->seat_idx < 0 || s->seat_idx >= SH_LOBBY_MAX_SEATS) return;
+    const ShRoom *r = sh_lobby_get_room(srv->lobby, room_idx);
+    if (!r || r->in_match) return;
+    if ((r->result_replay_mask & (UINT32_C(1) << (uint32_t)s->seat_idx)) == 0u) return;
+    if (r->last_result_pub_json && r->last_result_pub_json[0]) {
+        (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT,
+                                 (const uint8_t *)r->last_result_pub_json,
+                                 strlen(r->last_result_pub_json), false);
+    }
+    if (r->last_result_json && r->last_result_json[0]) {
+        (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT,
+                                 (const uint8_t *)r->last_result_json,
+                                 strlen(r->last_result_json), false);
+    }
+    char lbuf[1024];
+    int32_t ln = sh_lobby_emit_likes_mine_json(srv->lobby, room_idx, s->player_id, lbuf, sizeof(lbuf));
+    if (ln > 0) {
+        (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)lbuf, (size_t)ln, false);
+    }
 }
 
 static bool json_tmp_ensure(ShServer *srv, size_t need) {
@@ -2412,22 +3213,175 @@ static void notify_mm_offer(ShServer *srv, int32_t offer_idx) {
     notify_mm_offer_state(srv, offer_idx, true);
 }
 
+static void conn_rl_init(ShServer *srv, ShConn *c, int64_t now_ms) {
+    const ShRateLimitConfig *rcfg = srv->cfg.has_rate_limit_cfg ? &srv->cfg.rate_limit_cfg : NULL;
+    sh_ratelimit_init(&c->rl, (uint64_t)now_ms, rcfg);
+    c->rl_gen_tokens = (double)(rcfg ? rcfg->rate_burst : (uint16_t)SH_NET_RATE_BURST);
+    c->rl_heavy_tokens = (double)(rcfg ? rcfg->heavy_burst : (uint16_t)SH_NET_HEAVY_BURST);
+    c->rl_gen_last_ms = now_ms;
+    c->rl_heavy_last_ms = now_ms;
+    c->rl_drops = 0u;
+    c->rl_drop_win_ms = now_ms;
+}
+
+static ShRateLimitResult conn_rl_take_general(ShServer *srv, ShConn *c, int64_t now_ms) {
+    if (srv->cfg.disable_rate_limit) return SH_RL_ALLOW;
+    const ShRateLimitConfig *rcfg = srv->cfg.has_rate_limit_cfg ? &srv->cfg.rate_limit_cfg : NULL;
+    double rate = (double)(rcfg ? rcfg->rate_per_sec : (uint16_t)SH_NET_RATE_PER_SEC) / 1000.0;
+    double burst = (double)(rcfg ? rcfg->rate_burst : (uint16_t)SH_NET_RATE_BURST);
+    uint32_t abuse_lim = rcfg ? rcfg->abuse_drops_per_sec : (uint32_t)SH_NET_ABUSE_DROPS_PER_SEC;
+    if (now_ms > c->rl_gen_last_ms) {
+        c->rl_gen_tokens += (double)(now_ms - c->rl_gen_last_ms) * rate;
+        if (c->rl_gen_tokens > burst) c->rl_gen_tokens = burst;
+        c->rl_gen_last_ms = now_ms;
+    }
+    if (c->rl_gen_tokens >= 1.0) {
+        c->rl_gen_tokens -= 1.0;
+        return SH_RL_ALLOW;
+    }
+    if (now_ms >= c->rl_drop_win_ms && (now_ms - c->rl_drop_win_ms) >= 1000) {
+        c->rl_drop_win_ms = now_ms;
+        c->rl_drops = 0u;
+    }
+    c->rl_drops++;
+    if (c->rl_drops > abuse_lim) return SH_RL_CLOSE_ABUSE;
+    return SH_RL_DENY_GENERAL;
+}
+
+static bool conn_rl_take_heavy(ShServer *srv, ShConn *c, int64_t now_ms) {
+    if (srv->cfg.disable_rate_limit) return true;
+    const ShRateLimitConfig *rcfg = srv->cfg.has_rate_limit_cfg ? &srv->cfg.rate_limit_cfg : NULL;
+    double rate = (double)(rcfg ? rcfg->heavy_per_sec : (uint16_t)SH_NET_HEAVY_PER_SEC) / 1000.0;
+    double burst = (double)(rcfg ? rcfg->heavy_burst : (uint16_t)SH_NET_HEAVY_BURST);
+    if (now_ms > c->rl_heavy_last_ms) {
+        c->rl_heavy_tokens += (double)(now_ms - c->rl_heavy_last_ms) * rate;
+        if (c->rl_heavy_tokens > burst) c->rl_heavy_tokens = burst;
+        c->rl_heavy_last_ms = now_ms;
+    }
+    if (c->rl_heavy_tokens >= 1.0) {
+        c->rl_heavy_tokens -= 1.0;
+        return true;
+    }
+    return false;
+}
+
+static void srv_send_queue_state_for_session(ShServer *srv, int32_t cidx, uint32_t session_id) {
+    if (!srv || cidx < 0 || !srv->conns[cidx].active || !srv->mm) return;
+    int32_t pidx = (session_id != 0u) ? sh_mm_find_party_by_session(srv->mm, session_id) : -1;
+    const ShMmParty *p = (pidx >= 0) ? sh_mm_get_party(srv->mm, pidx) : NULL;
+    if (p && p->active && p->offer_idx < 0) {
+        uint32_t tid = 0u;
+        for (uint8_t mi = 0; mi < p->size; mi++) {
+            if (p->member_session_ids[mi] == session_id) { tid = p->member_ticket_ids[mi]; break; }
+        }
+        uint32_t max_pop = 0u;
+        uint32_t pops[SH_DIFF_COUNT];
+        for (uint8_t di = 0; di < p->diff_count && di < SH_DIFF_COUNT; di++) {
+            pops[di] = sh_mm_waiting_population(
+                srv->mm, p->matchmaking_ver, p->version_hash, p->diffs[di], p->caps[0]);
+            if (pops[di] > max_pop) max_pop = pops[di];
+        }
+        const char *diff_s = diff_to_str(p->diffs[0]);
+        uint32_t req_seats = (p->caps[0] > 0u) ? p->caps[0] : 4u;
+        char multi_frag[256];
+        multi_frag[0] = '\0';
+        if (p->diff_count > 1u) {
+            size_t mp = 0u;
+            mp += (size_t)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, ",\"difficulties\":[");
+            for (uint8_t di = 0; di < p->diff_count && di < SH_DIFF_COUNT; di++) {
+                mp += (size_t)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "%s\"%s\"",
+                                       di ? "," : "", diff_to_str(p->diffs[di]));
+            }
+            mp += (size_t)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "],\"waitingCounts\":[");
+            for (uint8_t di = 0; di < p->diff_count && di < SH_DIFF_COUNT; di++) {
+                mp += (size_t)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "%s%u",
+                                       di ? "," : "", pops[di]);
+            }
+            (void)snprintf(multi_frag + mp, sizeof(multi_frag) - mp, "]");
+        }
+        char qst[768];
+        int qn = snprintf(
+            qst, sizeof(qst),
+            "{\"t\":\"queue.state\",\"state\":\"queued\",\"ticketId\":\"t%u\","
+            "\"partyId\":%u,\"difficulty\":\"%s\",\"required\":%u,"
+            "\"waitingCount\":%u,\"partySize\":%u,"
+            "\"deadline\":%lld,\"expiresAt\":%lld%s}",
+            tid, p->party_id, diff_s, req_seats,
+            max_pop, (unsigned)p->size,
+            (long long)p->expires_at_ms, (long long)p->expires_at_ms, multi_frag);
+        if (qn > 0 && (size_t)qn < sizeof(qst)) {
+            (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT, (const uint8_t *)qst, (size_t)qn, false);
+        }
+    } else {
+        static const char idle_q[] = "{\"t\":\"queue.state\",\"state\":\"idle\",\"ticketId\":null,\"required\":4}";
+        (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT, (const uint8_t *)idle_q, sizeof(idle_q) - 1u, false);
+    }
+}
+
+static uint32_t mm_party_diff_mask(const ShMmParty *p) {
+    uint32_t m = 0u;
+    if (!p) return 0u;
+    for (uint8_t di = 0u; di < p->diff_count && di < SH_DIFF_COUNT; di++) {
+        m |= (UINT32_C(1) << p->diffs[di]);
+    }
+    return m;
+}
+
+static void srv_refresh_queued_peers(ShServer *srv, uint32_t exclude_party_id, uint32_t diff_mask) {
+    if (!srv || !srv->mm) return;
+    for (uint32_t ci = 0u; ci < srv->max_conns; ci++) {
+        ShConn *cn = &srv->conns[ci];
+        if (!cn->active || cn->state != SH_CONN_WS || cn->session_id == 0u) continue;
+        int32_t pidx = sh_mm_find_party_by_session(srv->mm, cn->session_id);
+        if (pidx < 0) continue;
+        const ShMmParty *p = sh_mm_get_party(srv->mm, pidx);
+        if (p && p->active && p->offer_idx < 0 && p->party_id != exclude_party_id) {
+            if (diff_mask == 0u || (mm_party_diff_mask(p) & diff_mask) != 0u) {
+                srv_send_queue_state_for_session(srv, (int32_t)ci, cn->session_id);
+            }
+        }
+    }
+}
+
 static void handle_ws_text(
     ShServer *srv, int32_t idx, const uint8_t *payload, size_t payload_len, int64_t now_ms)
 {
     ShConn *c = &srv->conns[idx];
     if (!c->active) return;
 
-    ShFrameInspect insp;
-    sh_net_inspect_frame(payload, payload_len, &insp);
-    if (!insp.valid_utf8 || !insp.valid_object || !insp.has_type) {
-        send_err_json(srv, idx, "BAD_MSG", "invalid json object", &insp);
+    if (srv->cfg.role == SH_ROLE_INGRESS && srv->coord_host[0]) {
+        /* Ingress client frame routing (after lane unwrap if any):
+         * g.* -> bound game-node WS, everything else -> coordinator mux link */
+        ShFrameInspect rinsp;
+        sh_net_inspect_frame(payload, payload_len, &rinsp);
+        bool is_game_msg = rinsp.valid_object && rinsp.has_type &&
+                           rinsp.type_len >= 2u && rinsp.type_ptr[0] == 'g' && rinsp.type_ptr[1] == '.';
+        if (is_game_msg && c->game_conn_idx >= 0 &&
+            (uint32_t)c->game_conn_idx < srv->max_conns &&
+            srv->conns[c->game_conn_idx].active) {
+            (void)conn_send_ws_frame(srv, c->game_conn_idx, SH_WS_OP_TEXT, payload, payload_len, false);
+        } else if (srv->coord_link_idx >= 0 &&
+                   (uint32_t)srv->coord_link_idx < srv->max_conns &&
+                   srv->conns[srv->coord_link_idx].active) {
+            size_t need = payload_len + 32u;
+            uint8_t stack_b[4096];
+            uint8_t *ebuf = (need <= sizeof(stack_b)) ? stack_b : (uint8_t *)malloc(need);
+            if (ebuf) {
+                size_t elen = sh_link_encode_data(ebuf, need, c->conn_id, payload, payload_len);
+                if (elen > 0u) {
+                    (void)conn_send_ws_frame(srv, srv->coord_link_idx, SH_WS_OP_BIN, ebuf, elen, false);
+                }
+                if (ebuf != stack_b) free(ebuf);
+            }
+        }
         return;
     }
 
+    ShFrameInspect insp;
+    sh_net_inspect_frame(payload, payload_len, &insp);
+
     if (!srv->cfg.disable_rate_limit) {
-        const ShRateLimitConfig *rcfg = srv->cfg.has_rate_limit_cfg ? &srv->cfg.rate_limit_cfg : NULL;
-        ShRateLimitResult rr = sh_ratelimit_take(&c->rl, (uint64_t)now_ms, insp.is_heavy, rcfg);
+        ShRateLimitResult rr = conn_rl_take_general(srv, c, now_ms);
         if (rr == SH_RL_CLOSE_ABUSE) {
             srv->stats.rate_drops++;
             srv->stats.abuse_closes++;
@@ -2442,8 +3396,46 @@ static void handle_ws_text(
         }
     }
 
-    /* ---- net.q (fire-and-forget browser telemetry; silently ignore) ---- */
+    if (!insp.valid_utf8 || !insp.valid_object || !insp.has_type) {
+        send_err_json(srv, idx, "BAD_MSG", "invalid json object", &insp);
+        return;
+    }
+
+    /* ---- net.q (fire-and-forget browser telemetry; aggregated into /healthz netq) ---- */
     if (type_eq(&insp, "net.q")) {
+        if (c->session_idx >= 0 && (c->last_netq_ms < 0 || now_ms - c->last_netq_ms >= 30000)) {
+            char dev[16] = "desktop";
+            int64_t lanes = 1, sec = 60;
+            (void)js_get_string(payload, payload_len, "dev", dev, sizeof(dev));
+            (void)js_get_i64(payload, payload_len, "lanes", &lanes);
+            (void)js_get_i64(payload, payload_len, "sec", &sec);
+            if (lanes < 1) lanes = 1;
+            if (lanes > 8) lanes = 8;
+            if (sec < 1) sec = 1;
+            if (sec > 3600) sec = 3600;
+            c->last_netq_ms = now_ms;
+            srv->netq_reports++;
+            ShNetQGroup *grp = NULL;
+            for (uint32_t gi = 0u; gi < srv->netq_group_count; gi++) {
+                if (strcmp(srv->netq_groups[gi].isp, "unknown") == 0 &&
+                    strcmp(srv->netq_groups[gi].device, dev) == 0 &&
+                    srv->netq_groups[gi].lanes == (uint8_t)lanes) {
+                    grp = &srv->netq_groups[gi];
+                    break;
+                }
+            }
+            if (!grp && srv->netq_group_count < 64u) {
+                grp = &srv->netq_groups[srv->netq_group_count++];
+                memset(grp, 0, sizeof(*grp));
+                snprintf(grp->isp, sizeof(grp->isp), "%s", "unknown");
+                snprintf(grp->device, sizeof(grp->device), "%.15s", dev);
+                grp->lanes = (uint8_t)lanes;
+            }
+            if (grp) {
+                grp->seconds += (uint32_t)sec;
+                grp->reports++;
+            }
+        }
         return;
     }
 
@@ -2499,40 +3491,58 @@ static void handle_ws_text(
         }
         size_t tlen = strlen(ticket);
         ShRoomMatch *matched_rm = NULL;
+        int32_t matched_seat = -1;
         for (uint32_t ridx = 0u; ridx < srv->room_match_cap; ridx++) {
             ShRoomMatch *cand = &srv->room_matches[ridx];
-            if (!cand->lm || !cand->prepared || cand->cluster_bound) continue;
+            if (!cand->lm || !cand->prepared) continue;
             ShTicketPayload tp;
-            if (sh_ticket_verify(&srv->ticket_auth, ticket, tlen, &cand->ticket_claims, now_ms, &tp)) {
+            for (int32_t ms = 0; ms < cand->seat_count && ms < SH_MAX_PLAYER_CAPACITY; ms++) {
+                if (!cand->seat_ticket_valid[ms]) continue;
+                if (sh_ticket_verify(&srv->ticket_auth, ticket, tlen, &cand->seat_ticket_claims[ms], now_ms, &tp)) {
+                    matched_rm = cand;
+                    matched_seat = ms;
+                    break;
+                }
+            }
+            if (matched_rm) break;
+            if (!cand->cluster_bound &&
+                sh_ticket_verify(&srv->ticket_auth, ticket, tlen, &cand->ticket_claims, now_ms, &tp)) {
                 matched_rm = cand;
+                matched_seat = 0;
                 break;
             }
         }
-        if (!matched_rm) {
+        if (!matched_rm || matched_seat < 0) {
             send_err_json(srv, idx, "BAD_TICKET", "invalid or expired ticket", &insp);
             return;
         }
 
-        int32_t sidx = matched_rm->seat_sessions[0];
+        int32_t sidx = matched_rm->seat_sessions[matched_seat];
         if (sidx < 0 || !session_map_ensure(srv, sidx)) {
             send_err_json(srv, idx, "INTERNAL", "prepared seat unavailable", &insp);
             return;
+        }
+        /* If this seat was previously bound to an old socket (reconnect), unbind old socket cleanly */
+        int32_t old_cidx = srv->session_to_conn[sidx];
+        if (old_cidx >= 0 && old_cidx != idx && (uint32_t)old_cidx < srv->max_conns && srv->conns[old_cidx].active) {
+            srv->conns[old_cidx].session_idx = -1;
+            srv->conns[old_cidx].session_id = 0u;
         }
         const ShSession *s = sh_lobby_get_session(srv->lobby, sidx);
         c->session_idx = sidx;
         c->session_id = s ? s->session_id : 0u;
         srv->session_to_conn[sidx] = idx;
         matched_rm->cluster_bound = true;
-        sh_live_match_bind_socket(matched_rm->lm, 0, c->conn_id);
+        sh_live_match_bind_socket(matched_rm->lm, matched_seat, c->conn_id);
 
         uint32_t mid = matched_rm->lm->cfg.match_id;
         char bmsg[256];
         int bn = (insp.has_rid && insp.rid_raw_len > 0u && insp.rid_raw_len < 64u)
                      ? snprintf(bmsg, sizeof(bmsg),
-                                "{\"t\":\"cluster.bound\",\"matchId\":%u,\"seat\":0,\"rid\":%.*s}",
-                                mid, (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr)
+                                "{\"t\":\"cluster.bound\",\"matchId\":%u,\"seat\":%d,\"rid\":%.*s}",
+                                mid, matched_seat, (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr)
                      : snprintf(bmsg, sizeof(bmsg),
-                                "{\"t\":\"cluster.bound\",\"matchId\":%u,\"seat\":0}", mid);
+                                "{\"t\":\"cluster.bound\",\"matchId\":%u,\"seat\":%d}", mid, matched_seat);
         if (bn > 0 && (size_t)bn < sizeof(bmsg)) {
             (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)bmsg, (size_t)bn, false);
         }
@@ -2544,24 +3554,28 @@ static void handle_ws_text(
         }
 
         matched_rm->lm->dirty_public = true;
-        matched_rm->lm->dirty_private_mask |= 1u;
+        matched_rm->lm->dirty_private_mask |= (UINT32_C(1) << (uint32_t)matched_seat);
         flush_match_dirty(srv, matched_rm, now_ms);
+        if (matched_rm->lm->phase == SH_PHASE_COMBAT) {
+            int32_t ws = matched_rm->lm->seats[matched_seat].watch_seat;
+            if (ws < 0 || ws >= matched_rm->lm->match.num_players) ws = matched_seat;
+            if (ws >= 0 && ws < matched_rm->lm->match.num_players && matched_rm->lm->battles[ws]) {
+                size_t flen = sh_live_match_emit_field_json(matched_rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
+                if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
+                    flen = sh_live_match_emit_field_json(matched_rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
+                }
+                if (flen > 0u && flen < srv->json_tmp_cap) {
+                    (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, flen, false);
+                }
+            }
+        }
         return;
     }
 
     /* ---- hello -> welcome + immediate presence.state ---- */
     if (type_eq(&insp, "hello")) {
-        if (srv->has_online_limit && c->session_idx < 0) {
-            (void)sh_online_limit_poll(&srv->online_limit, now_ms, false);
-            if (srv->online_limit.values.maintenance) {
-                send_err_json(srv, idx, "MAINTENANCE", "server in maintenance", &insp);
-                return;
-            }
-            if (srv->online_limit.values.limit > 0 &&
-                sh_lobby_online_count(srv->lobby) >= (uint32_t)srv->online_limit.values.limit) {
-                send_err_json(srv, idx, "SERVER_FULL", "server full", &insp);
-                return;
-            }
+        if (srv->has_online_limit) {
+            srv_sync_maintenance(srv, now_ms, false);
         }
         char pid[SH_PLAYER_ID_MAX];
         char name[SH_PLAYER_NAME_MAX];
@@ -2579,14 +3593,43 @@ static void handle_ws_text(
         } else if (js_get_i64(payload, payload_len, "stateDelta", &sd_num)) {
             want_delta = (sd_num >= 1);
         }
-        (void)js_get_bool(payload, payload_len, "owner", &owner);
+
+        /* Owner key verification (SP_OWNER_FILE): string <= 128 chars; bool false/ignored if absent */
+        const uint8_t *ow_v = NULL; size_t ow_l = 0u;
+        if (js_find_field(payload, payload_len, "owner", &ow_v, &ow_l)) {
+            if (ow_l >= 2u && ow_v[0] == '"') {
+                char owner_key[136] = "";
+                if (!js_unescape_string(ow_v, ow_l, owner_key, sizeof(owner_key)) || strlen(owner_key) > 128u) {
+                    send_err_json(srv, idx, "BAD_MSG", "bad field owner", &insp);
+                    return;
+                }
+                owner = srv_owner_verify(srv, owner_key);
+            } else if ((ow_l == 4u && memcmp(ow_v, "true", 4u) == 0) ||
+                       (ow_l == 5u && memcmp(ow_v, "false", 5u) == 0)) {
+                owner = (!srv->has_owner_file && ow_l == 4u);
+            } else if (!(ow_l == 4u && memcmp(ow_v, "null", 4u) == 0)) {
+                send_err_json(srv, idx, "BAD_MSG", "bad field owner", &insp);
+                return;
+            }
+        }
+        if (!owner && srv_owner_is_reserved(srv, name)) {
+            send_err_json(srv, idx, "NAME_REJECTED", "reserved", &insp);
+            return;
+        }
+
+        bool no_replace = false;
+        (void)js_get_bool(payload, payload_len, "noReplace", &no_replace);
+        int64_t claim_at = 0;
+        bool has_claim_at = js_get_i64(payload, payload_len, "claimAt", &claim_at);
 
         if (want_delta) {
             (void)sh_delta_socket_enable(srv->delta, c->conn_id, true);
         }
 
         int32_t sidx = c->session_idx;
+        bool repeat_hello = (sidx >= 0);
         bool resumed = false;
+        bool had_unknown_token = false;
         char cap_ver[32];
         cap_ver[0] = '\0';
         (void)js_get_string(payload, payload_len, "playerCapacityVersion", cap_ver, sizeof(cap_ver));
@@ -2603,6 +3646,17 @@ static void handle_ws_text(
                     srv->session_tokens[si][0] = '\0';
                     continue;
                 }
+                int32_t old_cidx = srv->session_to_conn[si];
+                bool live_elsewhere = (cand->connected && old_cidx >= 0 && old_cidx != idx &&
+                                       (uint32_t)old_cidx < srv->max_conns &&
+                                       srv->conns[old_cidx].active &&
+                                       srv->conns[old_cidx].session_idx == (int32_t)si);
+                if (live_elsewhere &&
+                    (no_replace || (has_claim_at && cand->has_claim_at && claim_at > cand->claim_at_ms))) {
+                    srv->hello_in_use++;
+                    send_err_json(srv, idx, "SESSION_IN_USE", "session already connected", &insp);
+                    return;
+                }
                 if (cand->room_idx >= 0) {
                     const ShRoom *cr = sh_lobby_get_room(srv->lobby, cand->room_idx);
                     if (cr && cr->capacity > SH_LOBBY_DEFAULT_CAPACITY && !has_cap_ver) {
@@ -2610,17 +3664,18 @@ static void handle_ws_text(
                         return;
                     }
                 }
-                int32_t old_cidx = srv->session_to_conn[si];
                 if (old_cidx >= 0 && old_cidx != idx && (uint32_t)old_cidx < srv->max_conns &&
                     srv->conns[old_cidx].fd >= 0 && srv->conns[old_cidx].session_idx == (int32_t)si) {
                     srv->conns[old_cidx].session_idx = -1;
                     srv->conns[old_cidx].session_id = 0u;
+                    conn_send_ws_close(srv, old_cidx, 4001u, "replaced");
+                    conn_close(srv, old_cidx);
                 }
                 sidx = (int32_t)si;
                 c->session_idx = sidx;
                 c->session_id = cand->session_id;
                 srv->session_to_conn[sidx] = idx;
-                (void)sh_lobby_set_connected(srv->lobby, sidx, true, now_ms);
+                (void)sh_lobby_register_session(srv->lobby, cand->player_id, name, c->addr_hash, owner, now_ms, NULL);
                 (void)sh_lobby_set_supports_capacity(srv->lobby, sidx, has_cap_ver);
                 if (cand->room_idx >= 0 && (uint32_t)cand->room_idx < srv->room_match_cap &&
                     srv->room_matches[cand->room_idx].lm) {
@@ -2635,8 +3690,14 @@ static void handle_ws_text(
                 resumed = true;
                 break;
             }
+            if (!resumed) had_unknown_token = true;
         }
         if (sidx < 0) {
+            if (srv->has_online_limit && srv->online_limit.values.limit > 0 &&
+                sh_lobby_online_count(srv->lobby) >= (uint32_t)srv->online_limit.values.limit) {
+                send_err_json(srv, idx, "SERVER_FULL", "server full", &insp);
+                return;
+            }
             ShLobbyErr err = SH_LOBBY_OK;
             sidx = sh_lobby_register_session(srv->lobby, pid, name, c->addr_hash, owner, now_ms, &err);
             if (sidx < 0) {
@@ -2653,8 +3714,23 @@ static void handle_ws_text(
             c->session_id = s ? s->session_id : 0u;
             srv->session_to_conn[sidx] = idx;
             (void)sh_lobby_set_supports_capacity(srv->lobby, sidx, has_cap_ver);
-        } else if (!resumed) {
+            if (had_unknown_token) srv->hello_unknown_token++;
+            else srv->hello_fresh++;
+        } else if (resumed) {
+            srv->hello_resumed++;
+        } else if (repeat_hello) {
+            const ShSession *prev_s = sh_lobby_get_session(srv->lobby, sidx);
+            if (prev_s) {
+                (void)sh_lobby_register_session(srv->lobby, prev_s->player_id, name, c->addr_hash, owner, now_ms, NULL);
+            }
             (void)sh_lobby_set_supports_capacity(srv->lobby, sidx, has_cap_ver);
+        }
+        {
+            ShSession *ms = (ShSession *)sh_lobby_get_session(srv->lobby, sidx);
+            if (ms && has_claim_at) {
+                ms->claim_at_ms = claim_at;
+                ms->has_claim_at = 1u;
+            }
         }
 
         const ShSession *s = sh_lobby_get_session(srv->lobby, sidx);
@@ -2664,7 +3740,7 @@ static void handle_ws_text(
         json_escape_str(esc_name, sizeof(esc_name), s ? s->name : name);
 
         char tok[36];
-        if (resumed && (uint32_t)sidx < srv->session_map_cap && srv->session_tokens[sidx][0] != '\0') {
+        if ((resumed || repeat_hello) && (uint32_t)sidx < srv->session_map_cap && srv->session_tokens[sidx][0] != '\0') {
             snprintf(tok, sizeof(tok), "%s", srv->session_tokens[sidx]);
         } else {
             uint64_t tok_hi = srv_hash_u32(c->session_id ^ (uint32_t)now_ms) ^
@@ -2686,24 +3762,31 @@ static void handle_ws_text(
             char spec_frag[32];
             spec_frag[0] = '\0';
             uint32_t max_spec = sh_lobby_max_spectators(srv->lobby);
-            if (max_spec > 0u) {
+            if (max_spec > 0u && max_spec != SH_LOBBY_DEFAULT_MAX_SPECTATORS) {
                 snprintf(spec_frag, sizeof(spec_frag), ",\"maxSpectators\":%u", (unsigned)max_spec);
             }
             const char *res_str = resumed ? "true" : "false";
+            const char *van_cs = srv->versions ? sh_versions_vanilla_cs(srv->versions) : SH_LOBBY_VANILLA_CS;
+            char ver_frag[2048];
+            ver_frag[0] = '\0';
+            if (srv->versions && sh_versions_has_non_default(srv->versions)) {
+                char varr[1920];
+                int32_t vn = sh_versions_emit_welcome_array(srv->versions, varr, sizeof(varr));
+                if (vn > 0) {
+                    snprintf(ver_frag, sizeof(ver_frag), ",\"versions\":%s", varr);
+                }
+            }
             if (insp.has_rid && insp.rid_raw_len > 0u && insp.rid_raw_len < 64u) {
                 n = snprintf(
                     srv->json_tmp, srv->json_tmp_cap,
                     "{\"t\":\"welcome\",\"playerId\":\"%s\",\"token\":\"%s\","
                     "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":%s%s%s,"
                     "\"diyKitted\":%s,"
-                    "\"content\":{\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"},"
-                    "\"versions\":[{\"id\":\"" SH_LOBBY_DEFAULT_VERSION "\","
-                    "\"cs\":\"" SH_LOBBY_VANILLA_CS "\","
-                    "\"family\":\"covenant\",\"label\":\"\xe7\xac\xac\xe4\xba\x8c\xe6\x9c\x9f\xe4\xb8\x8b\xe5\x8d\x8a\","
-                    "\"roomModes\":[\"solo\",\"coop\"],\"default\":true}],"
+                    "\"content\":{\"vanilla\":\"%s\"}%s,"
                     "\"queueRules\":[\"standard\",\"experimental\",\"custom\"],"
                     "\"rid\":%.*s}",
                     esc_pid, tok, esc_name, (long long)now_ms, res_str, owner_frag, spec_frag, kitted,
+                    van_cs, ver_frag,
                     (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr);
             } else {
                 n = snprintf(
@@ -2711,13 +3794,10 @@ static void handle_ws_text(
                     "{\"t\":\"welcome\",\"playerId\":\"%s\",\"token\":\"%s\","
                     "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":%s%s%s,"
                     "\"diyKitted\":%s,"
-                    "\"content\":{\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\"},"
-                    "\"versions\":[{\"id\":\"" SH_LOBBY_DEFAULT_VERSION "\","
-                    "\"cs\":\"" SH_LOBBY_VANILLA_CS "\","
-                    "\"family\":\"covenant\",\"label\":\"\xe7\xac\xac\xe4\xba\x8c\xe6\x9c\x9f\xe4\xb8\x8b\xe5\x8d\x8a\","
-                    "\"roomModes\":[\"solo\",\"coop\"],\"default\":true}],"
+                    "\"content\":{\"vanilla\":\"%s\"}%s,"
                     "\"queueRules\":[\"standard\",\"experimental\",\"custom\"]}",
-                    esc_pid, tok, esc_name, (long long)now_ms, res_str, owner_frag, spec_frag, kitted);
+                    esc_pid, tok, esc_name, (long long)now_ms, res_str, owner_frag, spec_frag, kitted,
+                    van_cs, ver_frag);
             }
             if (n > 0 && (size_t)n < srv->json_tmp_cap) {
                 (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT,
@@ -2734,18 +3814,36 @@ static void handle_ws_text(
                                      (const uint8_t *)kclosed, sizeof(kclosed) - 1u, false);
         }
 
-        /* Immediately push initial presence.state right after welcome */
+        /* Immediately emit id.token (if socket has signed identity) & initial presence.state */
+        if (c->has_identity && c->identity_tok[0] != '\0') {
+            char idmsg[SH_IDENTITY_MAX_LEN + 64u];
+            int idn = c->identity_fresh
+                ? snprintf(idmsg, sizeof(idmsg), "{\"t\":\"id.token\",\"token\":\"%s\",\"fresh\":true}", c->identity_tok)
+                : snprintf(idmsg, sizeof(idmsg), "{\"t\":\"id.token\",\"token\":\"%s\"}", c->identity_tok);
+            if (idn > 0 && (size_t)idn < sizeof(idmsg)) {
+                (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)idmsg, (size_t)idn, false);
+            }
+        }
         char pbuf[256];
         int32_t plen = sh_lobby_emit_presence_json(
-            srv->lobby, sh_lobby_presence_seq(srv->lobby), now_ms, pbuf, sizeof(pbuf));
+            srv->lobby, sh_lobby_presence_seq(srv->lobby) + srv->maint_presence_seq, now_ms, pbuf, sizeof(pbuf));
         if (plen > 0) {
             (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)pbuf, (size_t)plen, false);
         }
+        /* Push current matchmaking queue.state on every hello (idle or queued) */
+        srv_send_queue_state_for_session(srv, idx, c->session_id);
 
         if (s && s->room_idx >= 0) {
             int32_t room_idx = s->room_idx;
             broadcast_room_state(srv, room_idx, now_ms);
-            if (resumed && (uint32_t)room_idx < srv->room_match_cap && srv->room_matches[room_idx].lm) {
+            if (resumed && (uint32_t)room_idx < srv->room_match_cap &&
+                srv->room_matches[room_idx].remote_match) {
+                ShRoomMatch *rm = &srv->room_matches[room_idx];
+                int32_t seat = room_match_find_seat(rm, c->session_idx);
+                if (seat >= 0) {
+                    srv_coord_reissue_and_send_bind(srv, idx, rm, seat, c->session_idx, now_ms);
+                }
+            } else if (resumed && (uint32_t)room_idx < srv->room_match_cap && srv->room_matches[room_idx].lm) {
                 ShRoomMatch *rm = &srv->room_matches[room_idx];
                 ShLiveMatch *lm = rm->lm;
                 sh_delta_socket_reset(srv->delta, c->conn_id);
@@ -2778,12 +3876,24 @@ static void handle_ws_text(
                         }
                     }
                 }
+            } else if (resumed) {
+                srv_send_result_replay(srv, idx, room_idx, s);
             }
         }
         return;
     }
 
     /* ---- Auto-sent browser boot & profile messages ---- */
+    if (insp.is_heavy &&
+        !type_eq(&insp, "room.loadout") && !type_eq(&insp, "room.ownership") &&
+        !type_eq(&insp, "room.diy") && !type_eq(&insp, "room.skins") &&
+        !type_eq(&insp, "room.card")) {
+        if (!conn_rl_take_heavy(srv, c, now_ms)) {
+            srv->stats.rate_drops++;
+            send_err_json(srv, idx, "RATE", "rate limited", &insp);
+            return;
+        }
+    }
     if (type_eq(&insp, "rc.verify")) {
         const uint8_t *rc_val = NULL;
         size_t rc_vlen = 0u;
@@ -2857,6 +3967,10 @@ static void handle_ws_text(
             (void)js_get_string(payload, payload_len, "cs", cs_s, sizeof(cs_s));
             (void)js_get_bool(payload, payload_len, "ok", &ok_v);
             (void)sh_lobby_set_content_ready(srv->lobby, c->session_idx, cs_s, ok_v);
+            const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+            if (s && s->room_idx >= 0) {
+                broadcast_room_state(srv, s->room_idx, now_ms);
+            }
         }
         send_ok_json(srv, idx, 0u, &insp);
         return;
@@ -2880,7 +3994,7 @@ static void handle_ws_text(
         return;
     }
 
-    /* ---- room.list (works even before hello) ---- */
+    /* ---- room.list (answers on its ok with rooms array) ---- */
     if (type_eq(&insp, "room.list")) {
         int32_t raw_len = sh_lobby_emit_room_list_json(
             srv->lobby, srv->json_tmp + 64u, srv->json_tmp_cap - 128u);
@@ -2888,14 +4002,14 @@ static void handle_ws_text(
             send_err_json(srv, idx, "INTERNAL", "room list encode failed", &insp);
             return;
         }
-        /* Splice "t":"room.list", right after opening '{' (plus optional rid) */
+        /* Splice "t":"ok", right after opening '{' (plus optional rid) */
         char prefix[128];
         int plen = 0;
         if (insp.has_rid && insp.rid_raw_len < 64u) {
-            plen = snprintf(prefix, sizeof(prefix), "{\"t\":\"room.list\",\"rid\":%.*s,",
+            plen = snprintf(prefix, sizeof(prefix), "{\"t\":\"ok\",\"rid\":%.*s,",
                             (int)insp.rid_raw_len, (const char *)insp.rid_raw_ptr);
         } else {
-            plen = snprintf(prefix, sizeof(prefix), "{\"t\":\"room.list\",");
+            plen = snprintf(prefix, sizeof(prefix), "{\"t\":\"ok\",");
         }
         if (plen <= 0 || (size_t)plen > 64u) {
             send_err_json(srv, idx, "INTERNAL", "room list header overflow", &insp);
@@ -2936,107 +4050,87 @@ static void handle_ws_text(
 
     /* ---- room.loadout ---- */
     if (type_eq(&insp, "room.loadout")) {
-        const uint8_t *ev = NULL;
-        size_t el = 0u;
-        if (!js_find_field(payload, payload_len, "entries", &ev, &el) || el < 2u || ev[0] != '{') {
+        const uint8_t *ev = NULL; size_t el = 0u;
+        if (!js_find_field(payload, payload_len, "entries", &ev, &el)) {
             send_err_json(srv, idx, "BAD_MSG", "entries must be an object", &insp);
             return;
         }
-        /* Validate every entry key is a known chess id (when official data loaded) and value is an object */
-        size_t pos = js_skip_ws(ev, el, 1u);
-        uint32_t entry_cnt = 0u;
-        while (pos < el && ev[pos] != '}') {
-            if (ev[pos] != '"' || ++entry_cnt > 256u) {
-                send_err_json(srv, idx, "BAD_MSG", "invalid loadout entry", &insp);
-                return;
-            }
-            size_t ke = js_skip_value(ev, el, pos);
-            if (ke == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed loadout key", &insp); return; }
-            char cid[64];
-            if (!js_unescape_string(ev + pos, ke - pos, cid, sizeof(cid)) || cid[0] == '\0') {
-                send_err_json(srv, idx, "BAD_MSG", "invalid chess id", &insp);
-                return;
-            }
-            pos = js_skip_ws(ev, el, ke);
-            if (pos >= el || ev[pos] != ':') { send_err_json(srv, idx, "BAD_MSG", "malformed loadout", &insp); return; }
-            pos = js_skip_ws(ev, el, pos + 1u);
-            size_t ve = js_skip_value(ev, el, pos);
-            if (ve == SIZE_MAX || ev[pos] != '{') {
-                send_err_json(srv, idx, "BAD_MSG", "loadout entry must be an object", &insp);
-                return;
-            }
-            if (srv->ds && sh_data_find_chess(srv->ds, cid) < 0) {
-                send_err_json(srv, idx, "BAD_MSG", "unknown chess in loadout", &insp);
-                return;
-            }
-            const uint8_t *skv = NULL; size_t skl = 0u;
-            if (js_find_field(ev + pos, ve - pos, "skill", &skv, &skl)) {
-                int64_t sk = -1;
-                if (!js_parse_i64(skv, skl, &sk) || sk < 0 || sk > 3) {
-                    send_err_json(srv, idx, "BAD_MSG", "invalid skill index", &insp);
-                    return;
-                }
-            }
-            const uint8_t *modv = NULL; size_t modl = 0u;
-            if (js_find_field(ev + pos, ve - pos, "module", &modv, &modl)) {
-                bool is_null = (modl == 4u && memcmp(modv, "null", 4u) == 0);
-                if (!is_null && (modl < 2u || modv[0] != '"')) {
-                    send_err_json(srv, idx, "BAD_MSG", "invalid module value", &insp);
-                    return;
-                }
-            }
-            pos = js_skip_ws(ev, el, ve);
-            if (pos < el && ev[pos] == ',') pos = js_skip_ws(ev, el, pos + 1u);
-        }
         const uint8_t *opsv = NULL; size_t opsl = 0u;
-        if (js_find_field(payload, payload_len, "ops", &opsv, &opsl) &&
-            !(opsl == 4u && memcmp(opsv, "null", 4u) == 0)) {
-            if (opsl < 2u || opsv[0] != '{') {
-                send_err_json(srv, idx, "BAD_MSG", "ops must be an object", &insp);
+        (void)js_find_field(payload, payload_len, "ops", &opsv, &opsl);
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        const ShRoom *r = (s && s->room_idx >= 0) ? sh_lobby_get_room(srv->lobby, s->room_idx) : NULL;
+        const ShSettingsCatalog *cat = srv_settings_cat_for(srv, r);
+        char *lo_json = NULL, *ops_json = NULL;
+        char ecode[24] = "BAD_MSG", edet[128] = "";
+        if (!sh_settings_check_loadout(cat, ev, el, opsv, opsl, &lo_json, &ops_json,
+                                       ecode, sizeof(ecode), edet, sizeof(edet))) {
+            if (strcmp(ecode, "BAD_MSG") != 0 && !conn_rl_take_heavy(srv, c, now_ms)) {
+                srv->stats.rate_drops++;
+                send_err_json(srv, idx, "RATE", "room.loadout too often", &insp);
                 return;
             }
+            send_err_json(srv, idx, ecode, edet[0] ? edet : "invalid loadout", &insp);
+            return;
         }
-        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
-        if (s && s->room_idx >= 0 && !s->is_spectator) {
-            const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
-            if (r && r->in_match && (uint32_t)s->room_idx < srv->room_match_cap && srv->room_matches[s->room_idx].lm) {
-                if (srv->room_matches[s->room_idx].lm->phase != SH_PHASE_INFO_CHECK) {
+        if (!conn_rl_take_heavy(srv, c, now_ms)) {
+            free(lo_json); free(ops_json);
+            srv->stats.rate_drops++;
+            send_err_json(srv, idx, "RATE", "room.loadout too often", &insp);
+            return;
+        }
+        const char *cs = (srv->versions && r) ? sh_versions_cs_of(srv->versions, r->version_str)
+                       : (srv->versions ? sh_versions_cs_of(srv->versions, sh_versions_default_id(srv->versions)) : SH_LOBBY_VANILLA_CS);
+        (void)sh_lobby_set_loadout(srv->lobby, c->session_idx, lo_json, ops_json, cs);
+        if (s && s->room_idx >= 0 && !s->is_spectator && r && r->in_match &&
+            (uint32_t)s->room_idx < srv->room_match_cap && srv->room_matches[s->room_idx].lm) {
+            ShRoomMatch *rm = &srv->room_matches[s->room_idx];
+            int32_t mseat = room_match_find_seat(rm, c->session_idx);
+            if (mseat >= 0) {
+                ShLiveErr lerr = sh_live_match_set_seat_loadout(rm->lm, mseat, lo_json, ops_json);
+                free(lo_json); free(ops_json);
+                if (lerr != SH_LIVE_OK) {
                     send_err_json(srv, idx, "WRONG_PHASE", "loadout locked after briefing", &insp);
                     return;
                 }
+                flush_match_dirty(srv, rm, now_ms);
+                send_ok_json(srv, idx, 0u, &insp);
+                return;
             }
         }
+        free(lo_json); free(ops_json);
         send_ok_json(srv, idx, 0u, &insp);
         return;
     }
 
     /* ---- room.ownership ---- */
     if (type_eq(&insp, "room.ownership")) {
-        const uint8_t *nv = NULL;
-        size_t nl = 0u;
-        if (!js_find_field(payload, payload_len, "notOwned", &nv, &nl) || nl < 2u || nv[0] != '[') {
+        const uint8_t *nv = NULL; size_t nl = 0u;
+        if (!js_find_field(payload, payload_len, "notOwned", &nv, &nl)) {
             send_err_json(srv, idx, "BAD_MSG", "notOwned must be an array", &insp);
             return;
         }
-        size_t pos = js_skip_ws(nv, nl, 1u);
-        uint32_t cnt = 0u;
-        while (pos < nl && nv[pos] != ']') {
-            if (nv[pos] != '"' || ++cnt > 160u) {
-                send_err_json(srv, idx, "BAD_MSG", "notOwned elements must be strings", &insp);
-                return;
-            }
-            size_t ve = js_skip_value(nv, nl, pos);
-            if (ve == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed notOwned", &insp); return; }
-            pos = js_skip_ws(nv, nl, ve);
-            if (pos < nl && nv[pos] == ',') pos = js_skip_ws(nv, nl, pos + 1u);
-        }
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
-        if (s && s->room_idx >= 0 && !s->is_spectator) {
-            const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
-            if (r && r->in_match) {
-                send_err_json(srv, idx, "ROOM_STARTED", "stored for the next match", &insp);
-                return;
-            }
+        const ShRoom *r = (s && s->room_idx >= 0) ? sh_lobby_get_room(srv->lobby, s->room_idx) : NULL;
+        const ShSettingsCatalog *cat = srv_settings_cat_for(srv, r);
+        char *out_json = NULL;
+        char ecode[24] = "BAD_MSG";
+        if (!sh_settings_check_ownership(cat, nv, nl, &out_json, ecode, sizeof(ecode))) {
+            send_err_json(srv, idx, ecode, "invalid notOwned", &insp);
+            return;
+        }
+        if (!conn_rl_take_heavy(srv, c, now_ms)) {
+            free(out_json);
+            srv->stats.rate_drops++;
+            send_err_json(srv, idx, "RATE", "room.ownership too often", &insp);
+            return;
+        }
+        const char *cs = (srv->versions && r) ? sh_versions_cs_of(srv->versions, r->version_str)
+                       : (srv->versions ? sh_versions_cs_of(srv->versions, sh_versions_default_id(srv->versions)) : SH_LOBBY_VANILLA_CS);
+        (void)sh_lobby_set_ownership(srv->lobby, c->session_idx, out_json, cs);
+        free(out_json);
+        if (s && s->room_idx >= 0 && !s->is_spectator && r && r->in_match) {
+            send_err_json(srv, idx, "ROOM_STARTED", "stored for the next match", &insp);
+            return;
         }
         send_ok_json(srv, idx, 0u, &insp);
         return;
@@ -3044,49 +4138,35 @@ static void handle_ws_text(
 
     /* ---- room.diy ---- */
     if (type_eq(&insp, "room.diy")) {
-        const uint8_t *pv = NULL;
-        size_t pl = 0u;
-        if (!js_find_field(payload, payload_len, "picks", &pv, &pl) || pl < 2u || pv[0] != '{') {
+        const uint8_t *pv = NULL; size_t pl = 0u;
+        if (!js_find_field(payload, payload_len, "picks", &pv, &pl)) {
             send_err_json(srv, idx, "BAD_MSG", "picks must be an object", &insp);
             return;
         }
-        size_t pos = js_skip_ws(pv, pl, 1u);
-        uint32_t cnt = 0u;
-        while (pos < pl && pv[pos] != '}') {
-            if (pv[pos] != '"' || ++cnt > 12u) {
-                send_err_json(srv, idx, "BAD_MSG", "invalid diy slot", &insp);
-                return;
-            }
-            size_t ke = js_skip_value(pv, pl, pos);
-            if (ke == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed diy", &insp); return; }
-            pos = js_skip_ws(pv, pl, ke);
-            if (pos >= pl || pv[pos] != ':') { send_err_json(srv, idx, "BAD_MSG", "malformed diy", &insp); return; }
-            pos = js_skip_ws(pv, pl, pos + 1u);
-            size_t ve = js_skip_value(pv, pl, pos);
-            if (ve == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed diy pick", &insp); return; }
-            size_t vlen = ve - pos;
-            bool is_null = (vlen == 4u && memcmp(pv + pos, "null", 4u) == 0);
-            if (!is_null) {
-                if (pv[pos] != '{') {
-                    send_err_json(srv, idx, "BAD_MSG", "diy pick must be object or null", &insp);
-                    return;
-                }
-                char chid[64];
-                if (!js_get_string(pv + pos, vlen, "charId", chid, sizeof(chid)) || chid[0] == '\0') {
-                    send_err_json(srv, idx, "BAD_MSG", "diy pick missing charId", &insp);
-                    return;
-                }
-            }
-            pos = js_skip_ws(pv, pl, ve);
-            if (pos < pl && pv[pos] == ',') pos = js_skip_ws(pv, pl, pos + 1u);
-        }
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
-        if (s && s->room_idx >= 0 && !s->is_spectator) {
-            const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
-            if (r && r->in_match) {
-                send_err_json(srv, idx, "ROOM_STARTED", "stored for the next match", &insp);
-                return;
-            }
+        const ShRoom *r = (s && s->room_idx >= 0) ? sh_lobby_get_room(srv->lobby, s->room_idx) : NULL;
+        const ShSettingsCatalog *cat = srv_settings_cat_for(srv, r);
+        bool collab_on = (r && (r->exp_flags & SH_EXP_COLLAB_OPS) != 0u);
+        char *out_json = NULL;
+        char ecode[24] = "BAD_MSG";
+        if (!sh_settings_check_diy(cat, pv, pl, srv_is_kitted_cb, srv, collab_on,
+                                   &out_json, ecode, sizeof(ecode))) {
+            send_err_json(srv, idx, ecode, "invalid diy picks", &insp);
+            return;
+        }
+        if (!conn_rl_take_heavy(srv, c, now_ms)) {
+            free(out_json);
+            srv->stats.rate_drops++;
+            send_err_json(srv, idx, "RATE", "room.diy too often", &insp);
+            return;
+        }
+        const char *cs = (srv->versions && r) ? sh_versions_cs_of(srv->versions, r->version_str)
+                       : (srv->versions ? sh_versions_cs_of(srv->versions, sh_versions_default_id(srv->versions)) : SH_LOBBY_VANILLA_CS);
+        (void)sh_lobby_set_diy(srv->lobby, c->session_idx, out_json, cs);
+        free(out_json);
+        if (s && s->room_idx >= 0 && !s->is_spectator && r && r->in_match) {
+            send_err_json(srv, idx, "ROOM_STARTED", "stored for the next match", &insp);
+            return;
         }
         send_ok_json(srv, idx, 0u, &insp);
         return;
@@ -3094,42 +4174,43 @@ static void handle_ws_text(
 
     /* ---- room.skins ---- */
     if (type_eq(&insp, "room.skins")) {
-        const uint8_t *cv = NULL;
-        size_t cl = 0u;
-        if (!js_find_field(payload, payload_len, "choices", &cv, &cl) || cl < 2u || cv[0] != '{') {
+        const uint8_t *cv = NULL; size_t cl = 0u;
+        if (!js_find_field(payload, payload_len, "choices", &cv, &cl)) {
             send_err_json(srv, idx, "BAD_MSG", "choices must be an object", &insp);
             return;
         }
-        size_t pos = js_skip_ws(cv, cl, 1u);
-        uint32_t cnt = 0u;
-        while (pos < cl && cv[pos] != '}') {
-            if (cv[pos] != '"' || ++cnt > 256u) {
-                send_err_json(srv, idx, "BAD_MSG", "invalid skin choice", &insp);
-                return;
-            }
-            size_t ke = js_skip_value(cv, cl, pos);
-            if (ke == SIZE_MAX) { send_err_json(srv, idx, "BAD_MSG", "malformed skins", &insp); return; }
-            pos = js_skip_ws(cv, cl, ke);
-            if (pos >= cl || cv[pos] != ':') { send_err_json(srv, idx, "BAD_MSG", "malformed skins", &insp); return; }
-            pos = js_skip_ws(cv, cl, pos + 1u);
-            size_t ve = js_skip_value(cv, cl, pos);
-            if (ve == SIZE_MAX || cv[pos] != '"') {
-                send_err_json(srv, idx, "BAD_MSG", "skin choice value must be string", &insp);
-                return;
-            }
-            pos = js_skip_ws(cv, cl, ve);
-            if (pos < cl && cv[pos] == ',') pos = js_skip_ws(cv, cl, pos + 1u);
+        char *out_json = NULL;
+        char ecode[24] = "BAD_MSG";
+        if (!sh_settings_check_skins(cv, cl, &out_json, ecode, sizeof(ecode))) {
+            send_err_json(srv, idx, ecode, "invalid skin choices", &insp);
+            return;
         }
+        if (!conn_rl_take_heavy(srv, c, now_ms)) {
+            free(out_json);
+            srv->stats.rate_drops++;
+            send_err_json(srv, idx, "RATE", "room.skins too often", &insp);
+            return;
+        }
+        (void)sh_lobby_set_skins(srv->lobby, c->session_idx, out_json);
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
-        if (s && s->room_idx >= 0 && !s->is_spectator) {
-            const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
-            if (r && r->in_match && (uint32_t)s->room_idx < srv->room_match_cap && srv->room_matches[s->room_idx].lm) {
-                if (srv->room_matches[s->room_idx].lm->phase != SH_PHASE_INFO_CHECK) {
+        const ShRoom *r = (s && s->room_idx >= 0) ? sh_lobby_get_room(srv->lobby, s->room_idx) : NULL;
+        if (s && s->room_idx >= 0 && !s->is_spectator && r && r->in_match &&
+            (uint32_t)s->room_idx < srv->room_match_cap && srv->room_matches[s->room_idx].lm) {
+            ShRoomMatch *rm = &srv->room_matches[s->room_idx];
+            int32_t mseat = room_match_find_seat(rm, c->session_idx);
+            if (mseat >= 0) {
+                ShLiveErr lerr = sh_live_match_set_seat_skins(rm->lm, mseat, out_json);
+                free(out_json);
+                if (lerr != SH_LIVE_OK) {
                     send_err_json(srv, idx, "WRONG_PHASE", "skins locked after briefing", &insp);
                     return;
                 }
+                flush_match_dirty(srv, rm, now_ms);
+                send_ok_json(srv, idx, 0u, &insp);
+                return;
             }
         }
+        free(out_json);
         send_ok_json(srv, idx, 0u, &insp);
         return;
     }
@@ -3138,6 +4219,8 @@ static void handle_ws_text(
     if (type_eq(&insp, "room.card")) {
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
         if (!s) { send_err_json(srv, idx, "INTERNAL", "missing session", &insp); return; }
+        const ShRoom *cr = (s->room_idx >= 0) ? sh_lobby_get_room(srv->lobby, s->room_idx) : NULL;
+        const ShSettingsCatalog *cat = srv_settings_cat_for(srv, cr);
         ShCard next = s->card;
         const uint8_t *fv = NULL; size_t fl = 0u;
         bool has_char_field = js_find_field(payload, payload_len, "charId", &fv, &fl);
@@ -3148,7 +4231,7 @@ static void handle_ws_text(
                 send_err_json(srv, idx, "BAD_MSG", "invalid charId", &insp);
                 return;
             }
-            if (tmp[0] != '\0' && strncmp(tmp, "char_", 5u) != 0) {
+            if (tmp[0] != '\0' && !sh_settings_card_char_allowed(cat, tmp)) {
                 send_err_json(srv, idx, "BAD_MSG", "unknown operator", &insp);
                 return;
             }
@@ -3164,8 +4247,7 @@ static void handle_ws_text(
                 send_err_json(srv, idx, "BAD_MSG", "invalid avatar", &insp);
                 return;
             }
-            if (tmp[0] != '\0' && strncmp(tmp, "char_", 5u) != 0 &&
-                strncmp(tmp, "avatar_", 7u) != 0 && strncmp(tmp, "npc_", 4u) != 0) {
+            if (tmp[0] != '\0' && !sh_settings_card_avatar_allowed(cat, tmp)) {
                 send_err_json(srv, idx, "BAD_MSG", "unknown operator", &insp);
                 return;
             }
@@ -3178,12 +4260,9 @@ static void handle_ws_text(
                 send_err_json(srv, idx, "BAD_MSG", "invalid look", &insp);
                 return;
             }
-            if (tmp[0] != '\0' && strcmp(tmp, "e1") != 0) {
-                size_t clen = strlen(next.char_id);
-                if (clen == 0u || strncmp(tmp, next.char_id, clen) != 0) {
-                    send_err_json(srv, idx, "BAD_MSG", "skin of another operator", &insp);
-                    return;
-                }
+            if (tmp[0] != '\0' && !sh_settings_card_look_fits(next.char_id, tmp)) {
+                send_err_json(srv, idx, "BAD_MSG", "skin of another operator", &insp);
+                return;
             }
             if (strcmp(next.look, tmp) != 0) {
                 next.art_x = -1; next.art_y = -1; next.art_zoom = -1;
@@ -3198,12 +4277,9 @@ static void handle_ws_text(
                 send_err_json(srv, idx, "BAD_MSG", "invalid avatarLook", &insp);
                 return;
             }
-            if (tmp[0] != '\0' && strcmp(tmp, "e1") != 0) {
-                size_t alen = strlen(next.avatar);
-                if (alen == 0u || strncmp(tmp, next.avatar, alen) != 0) {
-                    send_err_json(srv, idx, "BAD_MSG", "skin of another operator", &insp);
-                    return;
-                }
+            if (tmp[0] != '\0' && !sh_settings_card_look_fits(next.avatar, tmp)) {
+                send_err_json(srv, idx, "BAD_MSG", "skin of another operator", &insp);
+                return;
             }
             snprintf(next.avatar_look, sizeof(next.avatar_look), "%s", tmp);
         }
@@ -3213,9 +4289,13 @@ static void handle_ws_text(
                 send_err_json(srv, idx, "BAD_MSG", "invalid bg", &insp);
                 return;
             }
+            if (tmp[0] != '\0' && (tmp[0] == '-' || strlen(tmp) > 48u)) {
+                send_err_json(srv, idx, "BAD_MSG", "invalid bg id", &insp);
+                return;
+            }
             for (size_t k = 0; tmp[k]; k++) {
                 unsigned char ch = (unsigned char)tmp[k];
-                if (!isalnum(ch) && ch != '_' && ch != '-' && ch != '.') {
+                if (!isalnum(ch) && ch != '_' && ch != '-' && ch != '.' && ch != '/' && ch != ':') {
                     send_err_json(srv, idx, "BAD_MSG", "invalid bg id", &insp);
                     return;
                 }
@@ -3266,6 +4346,11 @@ static void handle_ws_text(
         if (!next.bg[0]) { next.bg_x = -1; next.bg_y = -1; next.bg_zoom = -1; }
         if (!next.char_id[0]) { next.look[0] = '\0'; next.art_x = -1; next.art_y = -1; next.art_zoom = -1; }
         if (!next.avatar[0]) { next.avatar_look[0] = '\0'; }
+        if (!conn_rl_take_heavy(srv, c, now_ms)) {
+            srv->stats.rate_drops++;
+            send_err_json(srv, idx, "RATE", "room.card too often", &insp);
+            return;
+        }
         next.has_card = (next.char_id[0] || next.avatar[0] || next.bg[0] || next.trophies > 0u) ? 1u : 0u;
 
         bool bcast = false;
@@ -3288,7 +4373,13 @@ static void handle_ws_text(
         if (s && s->room_idx >= 0) {
             int32_t room_idx = s->room_idx;
             send_room_state_to_conn(srv, idx, room_idx, now_ms);
-            if ((uint32_t)room_idx < srv->room_match_cap && srv->room_matches[room_idx].lm) {
+            if ((uint32_t)room_idx < srv->room_match_cap && srv->room_matches[room_idx].remote_match) {
+                ShRoomMatch *rm = &srv->room_matches[room_idx];
+                int32_t seat = room_match_find_seat(rm, c->session_idx);
+                if (seat >= 0) {
+                    srv_coord_reissue_and_send_bind(srv, idx, rm, seat, c->session_idx, now_ms);
+                }
+            } else if ((uint32_t)room_idx < srv->room_match_cap && srv->room_matches[room_idx].lm) {
                 ShRoomMatch *rm = &srv->room_matches[room_idx];
                 ShLiveMatch *lm = rm->lm;
                 size_t len = sh_live_match_emit_public_json(lm, now_ms, srv->json_tmp, srv->json_tmp_cap);
@@ -3330,6 +4421,8 @@ static void handle_ws_text(
                         (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, len, false);
                     }
                 }
+            } else {
+                srv_send_result_replay(srv, idx, s->room_idx, s);
             }
         }
         if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
@@ -3338,6 +4431,7 @@ static void handle_ws_text(
 
     /* ---- room.create ---- */
     if (type_eq(&insp, "room.create")) {
+        if (srv->has_online_limit) srv_sync_maintenance(srv, now_ms, false);
         ShLobbyRoomCreateOpts opts;
         memset(&opts, 0, sizeof(opts));
         opts.mode = SH_ROOM_COOP;
@@ -3468,7 +4562,15 @@ static void handle_ws_text(
         }
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
         if (s && s->room_idx >= 0) {
+            const ShRoom *jr = sh_lobby_get_room(srv->lobby, s->room_idx);
+            bool voided = (jr && jr->version_vote_voided);
+            if (voided) ((ShRoom *)jr)->version_vote_voided = 0u;
             broadcast_room_state(srv, s->room_idx, now_ms);
+            if (voided) {
+                static const char vn[] =
+                    "{\"t\":\"m.toast\",\"text\":\"\xe5\x90\x8c\xe7\x9b\x9f\xe6\x88\x90\xe5\x91\x98\xe6\x9c\x89\xe5\x8f\x98\xe5\x8a\xa8\xef\xbc\x8c\xe5\x88\x87\xe6\x8d\xa2\xe7\x89\x88\xe6\x9c\xac\xe6\x8a\x95\xe7\xa5\xa8\xe5\xb7\xb2\xe5\x8f\x96\xe6\xb6\x88\",\"kind\":\"warn\"}";
+                broadcast_room_text(srv, s->room_idx, vn, sizeof(vn) - 1u);
+            }
         }
         if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
@@ -3487,7 +4589,15 @@ static void handle_ws_text(
         if (disposed && prev_room >= 0) {
             room_match_dispose(srv, prev_room);
         } else if (!disposed && prev_room >= 0) {
+            const ShRoom *lr = sh_lobby_get_room(srv->lobby, prev_room);
+            bool voided = (lr && lr->version_vote_voided);
+            if (voided) ((ShRoom *)lr)->version_vote_voided = 0u;
             broadcast_room_state(srv, prev_room, now_ms);
+            if (voided) {
+                static const char vn[] =
+                    "{\"t\":\"m.toast\",\"text\":\"\xe5\x90\x8c\xe7\x9b\x9f\xe6\x88\x90\xe5\x91\x98\xe6\x9c\x89\xe5\x8f\x98\xe5\x8a\xa8\xef\xbc\x8c\xe5\x88\x87\xe6\x8d\xa2\xe7\x89\x88\xe6\x9c\xac\xe6\x8a\x95\xe7\xa5\xa8\xe5\xb7\xb2\xe5\x8f\x96\xe6\xb6\x88\",\"kind\":\"warn\"}";
+                broadcast_room_text(srv, prev_room, vn, sizeof(vn) - 1u);
+            }
         }
         send_ok_json(srv, idx, 0u, &insp);
         return;
@@ -3758,6 +4868,210 @@ static void handle_ws_text(
         return;
     }
 
+    /* ---- room.aiRequest (spectator requests takeover of an active AI seat during PREP) ---- */
+    if (type_eq(&insp, "room.aiRequest")) {
+        char bot_id[SH_PLAYER_ID_MAX] = "";
+        if (!js_get_string(payload, payload_len, "botId", bot_id, sizeof(bot_id)) || !bot_id[0]) {
+            send_err_json(srv, idx, "BAD_MSG", "missing botId", &insp);
+            return;
+        }
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (!s || s->room_idx < 0 || !s->is_spectator) {
+            send_err_json(srv, idx, "BAD_TARGET", "a spectator must select an active AI", &insp);
+            return;
+        }
+        int32_t ridx = s->room_idx;
+        ShRoom *r = (ShRoom *)sh_lobby_get_room(srv->lobby, ridx);
+        ShRoomMatch *rm = ((uint32_t)ridx < srv->room_match_cap) ? &srv->room_matches[ridx] : NULL;
+        if (!r || !r->ai_takeover || r->mode != SH_ROOM_COOP || r->modded ||
+            !rm || !rm->lm || rm->lm->phase != SH_PHASE_PREP) {
+            send_err_json(srv, idx, "BAD_TARGET", "AI handover requires preparation in an original-content match", &insp);
+            return;
+        }
+        /* Find matching alive bot seat in live match */
+        int32_t bot_mseat = -1;
+        for (int32_t ms = 0; ms < rm->seat_count; ms++) {
+            if (rm->lm->match.players[ms].is_bot && !rm->lm->seats[ms].left &&
+                !rm->lm->match.players[ms].eliminated &&
+                strcmp(rm->lm->player_ids[ms], bot_id) == 0) {
+                bot_mseat = ms;
+                break;
+            }
+        }
+        if (bot_mseat < 0) {
+            send_err_json(srv, idx, "BAD_TARGET", "a spectator must select an active AI", &insp);
+            return;
+        }
+        /* Check no pending vote for same applicant or same bot */
+        int free_slot = -1;
+        for (uint32_t vi = 0u; vi < SH_AI_TAKEOVER_MAX_VOTES; vi++) {
+            ShAiTakeoverVote *v = &r->ai_takeover_votes[vi];
+            if (v->active && now_ms >= v->expires_ms) v->active = 0u;
+            if (v->active) {
+                if (v->applicant_session_idx == c->session_idx || strcmp(v->bot_id, bot_id) == 0) {
+                    send_err_json(srv, idx, "BAD_TARGET", "request already pending", &insp);
+                    return;
+                }
+            } else if (free_slot < 0) {
+                free_slot = (int)vi;
+            }
+        }
+        if (free_slot < 0) {
+            send_err_json(srv, idx, "BAD_TARGET", "too many pending requests", &insp);
+            return;
+        }
+        /* Collect eligible voters: online non-autoplay human seats (fallback to host) */
+        ShAiTakeoverVote *v = &r->ai_takeover_votes[free_slot];
+        memset(v, 0, sizeof(*v));
+        for (int32_t ms = 0; ms < rm->seat_count && v->eligible_count < SH_LOBBY_MAX_SEATS; ms++) {
+            if (!rm->lm->match.players[ms].is_bot && !rm->lm->seats[ms].left &&
+                rm->lm->seats[ms].connected && !rm->lm->seats[ms].autoplay && rm->lm->player_ids[ms][0]) {
+                snprintf(v->eligible_ids[v->eligible_count++], SH_PLAYER_ID_MAX, "%s", rm->lm->player_ids[ms]);
+            }
+        }
+        if (v->eligible_count == 0u && r->host_session_idx >= 0) {
+            const ShSession *hs = sh_lobby_get_session(srv->lobby, r->host_session_idx);
+            if (hs && hs->connected) {
+                snprintf(v->eligible_ids[v->eligible_count++], SH_PLAYER_ID_MAX, "%s", hs->player_id);
+            }
+        }
+        if (v->eligible_count == 0u) {
+            send_err_json(srv, idx, "BAD_TARGET", "no online voter available", &insp);
+            return;
+        }
+        v->active = 1u;
+        v->vote_id = ++r->ai_takeover_seq;
+        v->applicant_session_idx = c->session_idx;
+        snprintf(v->applicant_id, sizeof(v->applicant_id), "%s", s->player_id);
+        snprintf(v->applicant_name, sizeof(v->applicant_name), "%s", s->name);
+        snprintf(v->bot_id, sizeof(v->bot_id), "%s", bot_id);
+        v->round = rm->lm->round;
+        v->expires_ms = now_ms + 30000;
+        r->dirty_gen++;
+        broadcast_room_state(srv, ridx, now_ms);
+        send_ok_json(srv, idx, 0u, &insp);
+        return;
+    }
+
+    /* ---- room.aiVote (human teammate votes approve/reject on AI takeover) ---- */
+    if (type_eq(&insp, "room.aiVote")) {
+        char vid_s[24] = "";
+        bool approve = false;
+        if (!js_get_string(payload, payload_len, "voteId", vid_s, sizeof(vid_s)) ||
+            !js_get_bool(payload, payload_len, "approve", &approve)) {
+            send_err_json(srv, idx, "BAD_MSG", "missing voteId or approve", &insp);
+            return;
+        }
+        uint32_t vid = (uint32_t)strtoul(vid_s, NULL, 10);
+        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
+        if (!s || s->room_idx < 0) {
+            send_err_json(srv, idx, "NOT_IN_ROOM", "not in room", &insp);
+            return;
+        }
+        int32_t ridx = s->room_idx;
+        ShRoom *r = (ShRoom *)sh_lobby_get_room(srv->lobby, ridx);
+        ShRoomMatch *rm = ((uint32_t)ridx < srv->room_match_cap) ? &srv->room_matches[ridx] : NULL;
+        if (!r || !r->ai_takeover || !rm || !rm->lm || rm->lm->phase != SH_PHASE_PREP) {
+            send_err_json(srv, idx, "BAD_TARGET", "AI handover requires preparation", &insp);
+            return;
+        }
+        ShAiTakeoverVote *v = NULL;
+        for (uint32_t vi = 0u; vi < SH_AI_TAKEOVER_MAX_VOTES; vi++) {
+            if (r->ai_takeover_votes[vi].active && r->ai_takeover_votes[vi].vote_id == vid) {
+                if (now_ms >= r->ai_takeover_votes[vi].expires_ms || r->ai_takeover_votes[vi].round != rm->lm->round) {
+                    r->ai_takeover_votes[vi].active = 0u;
+                    broadcast_room_state(srv, ridx, now_ms);
+                    break;
+                }
+                v = &r->ai_takeover_votes[vi];
+                break;
+            }
+        }
+        if (!v) {
+            send_err_json(srv, idx, "BAD_TARGET", "request expired", &insp);
+            return;
+        }
+        int32_t eidx = -1;
+        for (uint8_t ei = 0u; ei < v->eligible_count; ei++) {
+            if (strcmp(v->eligible_ids[ei], s->player_id) == 0) { eidx = (int32_t)ei; break; }
+        }
+        if (eidx < 0) {
+            send_err_json(srv, idx, "BAD_TARGET", "only online human room teammates can vote", &insp);
+            return;
+        }
+        uint32_t bit = UINT32_C(1) << (uint32_t)eidx;
+        if (approve) { v->no_mask &= ~bit; v->yes_mask |= bit; }
+        else         { v->yes_mask &= ~bit; v->no_mask |= bit; }
+        uint32_t req = (uint32_t)(v->eligible_count / 2u) + 1u;
+        uint32_t yes_cnt = (uint32_t)__builtin_popcount(v->yes_mask);
+        uint32_t no_cnt  = (uint32_t)__builtin_popcount(v->no_mask);
+        if (no_cnt >= req) {
+            v->active = 0u;
+            r->dirty_gen++;
+            broadcast_room_state(srv, ridx, now_ms);
+            send_ok_json(srv, idx, 0u, &insp);
+            return;
+        }
+        if (yes_cnt >= req) {
+            int32_t app_sidx = v->applicant_session_idx;
+            char bot_pid[SH_PLAYER_ID_MAX];
+            char app_name[SH_PLAYER_NAME_MAX];
+            snprintf(bot_pid, sizeof(bot_pid), "%s", v->bot_id);
+            snprintf(app_name, sizeof(app_name), "%s", v->applicant_name);
+            v->active = 0u;
+            /* Find live match bot seat and applicant connection */
+            int32_t bot_mseat = -1;
+            for (int32_t ms = 0; ms < rm->seat_count; ms++) {
+                if (rm->lm->match.players[ms].is_bot && !rm->lm->seats[ms].left &&
+                    !rm->lm->match.players[ms].eliminated &&
+                    strcmp(rm->lm->player_ids[ms], bot_pid) == 0) {
+                    bot_mseat = ms;
+                    break;
+                }
+            }
+            int32_t app_cidx = (app_sidx >= 0 && (uint32_t)app_sidx < srv->session_map_cap)
+                             ? srv->session_to_conn[app_sidx] : -1;
+            if (bot_mseat < 0 || app_cidx < 0 || !srv->conns[app_cidx].active) {
+                broadcast_room_state(srv, ridx, now_ms);
+                send_err_json(srv, idx, "BAD_TARGET", "AI handover unavailable", &insp);
+                return;
+            }
+            int8_t rseat = -1;
+            if (sh_lobby_rebind_ai_seat(srv->lobby, ridx, app_sidx, bot_pid, &rseat) != SH_LOBBY_OK) {
+                broadcast_room_state(srv, ridx, now_ms);
+                send_err_json(srv, idx, "BAD_TARGET", "AI handover unavailable", &insp);
+                return;
+            }
+            rm->seat_sessions[bot_mseat] = app_sidx;
+            (void)sh_live_match_adopt_ai_seat(rm->lm, bot_mseat, app_name);
+            sh_live_match_bind_socket(rm->lm, bot_mseat, srv->conns[app_cidx].conn_id);
+            /* Send repeated welcome with new playerId to applicant so browser switches identity seamlessly */
+            sh_delta_socket_reset(srv->delta, srv->conns[app_cidx].conn_id);
+            const char *tok = ((uint32_t)app_sidx < srv->session_map_cap) ? srv->session_tokens[app_sidx] : "";
+            char esc_p[SH_PLAYER_ID_MAX * 2], esc_n[SH_PLAYER_NAME_MAX * 2];
+            json_escape_str(esc_p, sizeof(esc_p), bot_pid);
+            json_escape_str(esc_n, sizeof(esc_n), app_name);
+            const char *van_cs = srv->versions ? sh_versions_vanilla_cs(srv->versions) : SH_LOBBY_VANILLA_CS;
+            char wmsg[512];
+            int wn = snprintf(wmsg, sizeof(wmsg),
+                              "{\"t\":\"welcome\",\"playerId\":\"%s\",\"token\":\"%s\","
+                              "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":true,"
+                              "\"content\":{\"vanilla\":\"%s\"}}",
+                              esc_p, tok, esc_n, (long long)now_ms, van_cs);
+            if (wn > 0 && (size_t)wn < sizeof(wmsg)) {
+                (void)conn_send_ws_frame(srv, app_cidx, SH_WS_OP_TEXT, (const uint8_t *)wmsg, (size_t)wn, false);
+            }
+            broadcast_room_state(srv, ridx, now_ms);
+            flush_match_dirty(srv, rm, now_ms);
+            send_ok_json(srv, idx, 0u, &insp);
+            return;
+        }
+        r->dirty_gen++;
+        broadcast_room_state(srv, ridx, now_ms);
+        send_ok_json(srv, idx, 0u, &insp);
+        return;
+    }
+
     /* ---- room.voteRevival (replaced by room.setExperimental) ---- */
     if (type_eq(&insp, "room.voteRevival")) {
         send_err_json(srv, idx, "BAD_MSG",
@@ -4000,6 +5314,17 @@ static void handle_ws_text(
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
+            if (declined) {
+                char dec_n[256];
+                char esc_dn[128];
+                json_escape_str(esc_dn, sizeof(esc_dn), s->name);
+                int dn = snprintf(dec_n, sizeof(dec_n),
+                                  "{\"t\":\"m.toast\",\"text\":\"%s\xe6\x8b\x92\xe7\xbb\x9d\xe4\xba\x86\xe5\x88\x87\xe6\x8d\xa2\xe7\x89\x88\xe6\x9c\xac\",\"kind\":\"warn\"}",
+                                  esc_dn);
+                if (dn > 0 && (size_t)dn < sizeof(dec_n)) {
+                    broadcast_room_text(srv, s->room_idx, dec_n, (size_t)dn);
+                }
+            }
         }
         if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
@@ -4020,6 +5345,9 @@ static void handle_ws_text(
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
         if (s && s->room_idx >= 0) {
             broadcast_room_state(srv, s->room_idx, now_ms);
+            static const char can_n[] =
+                "{\"t\":\"m.toast\",\"text\":\"\xe5\x88\x9b\xe5\xbb\xba\xe8\x80\x85\xe5\x8f\x96\xe6\xb6\x88\xe4\xba\x86\xe5\x88\x87\xe6\x8d\xa2\xe7\x89\x88\xe6\x9c\xac\xe6\x8a\x95\xe7\xa5\xa8\",\"kind\":\"info\"}";
+            broadcast_room_text(srv, s->room_idx, can_n, sizeof(can_n) - 1u);
         }
         if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         return;
@@ -4158,6 +5486,27 @@ static void handle_ws_text(
             return;
         }
 
+        /* Cluster coordinator dispatch: offload live match to least-loaded healthy game-node */
+        if (srv->cfg.role == SH_ROLE_COORDINATOR && srv->game_node_count > 0u && srv->has_cluster_auth) {
+            uint32_t remote_mid = ++srv->next_match_id;
+            if (srv_coord_dispatch_remote_match(srv, room_idx, r, seat_sessions, num_players, remote_mid, now_ms)) {
+                ShRoomMatch *rm = &srv->room_matches[room_idx];
+                const ShClusterNode *gn = &srv->game_nodes[rm->remote_node_idx];
+                broadcast_room_state(srv, room_idx, now_ms);
+                send_ok_json(srv, idx, remote_mid, &insp);
+                for (int32_t ms = 0; ms < num_players; ms++) {
+                    int32_t ss = seat_sessions[ms];
+                    if (ss >= 0 && (uint32_t)ss < srv->session_map_cap && rm->remote_tickets[ms][0]) {
+                        int32_t cidx = srv->session_to_conn[ss];
+                        if (cidx >= 0 && srv->conns[cidx].active) {
+                            srv_coord_send_bind_to_conn(srv, cidx, gn, remote_mid, ms, rm->remote_tickets[ms]);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
         ShLiveMatchConfig lcfg;
         sh_live_match_config_default(&lcfg);
         lcfg.match_id = ++srv->next_match_id;
@@ -4168,30 +5517,35 @@ static void handle_ws_text(
         lcfg.num_players = num_players;
         lcfg.player_ids = player_ids;
         lcfg.is_bot_flags = is_bot_flags;
-        lcfg.catalog = &srv->catalog;
-        lcfg.init_item_pool = srv->has_item_pool ? &srv->init_item_pool : NULL;
-        lcfg.gd = srv->gd;
-        lcfg.chess_def_ids = srv->has_chess_def_ids ? srv->chess_def_ids : NULL;
-
-        if (srv->ds && srv->active_stage_count > 0) {
-            int32_t st_idx = srv->active_stage_idxs[lcfg.match_id % (uint32_t)srv->active_stage_count];
-            lcfg.shared_grid = &srv->ds->stages[st_idx].grid;
-            lcfg.stage_id = srv->ds->stages[st_idx].id;
-        } else {
-            lcfg.shared_grid = srv->default_grid;
-        }
-        lcfg.shared_wave = (srv->round_wave_count > 0) ? srv->round_waves[0] : NULL;
-        lcfg.boss_wave = srv->boss_wave;
-        lcfg.round_waves = (srv->round_wave_count > 0)
-                               ? (const ShWaveTemplate *const *)srv->round_waves
-                               : NULL;
-        lcfg.round_wave_count = srv->round_wave_count;
         lcfg.battle_pool = srv->battle_pool;
         lcfg.state_delta = srv->delta;
-        lcfg.data_store = srv->ds;
-        lcfg.data_dir = (srv->cfg.data_dir && srv->cfg.data_dir[0]) ? srv->cfg.data_dir
-                      : (srv->has_data_root ? srv->data_root : NULL);
-        lcfg.rules_catalog = srv->rules_catalog;
+        srv_apply_version_to_lcfg(srv, &lcfg, r->version_str, lcfg.match_id);
+        lcfg.ai_picks_last = (r->ai_picks_last != 0u);
+        const char *seat_lo[SH_MAX_PLAYER_CAPACITY] = {0};
+        const char *seat_ops[SH_MAX_PLAYER_CAPACITY] = {0};
+        const char *seat_no[SH_MAX_PLAYER_CAPACITY] = {0};
+        const char *seat_diy[SH_MAX_PLAYER_CAPACITY] = {0};
+        const char *seat_sk[SH_MAX_PLAYER_CAPACITY] = {0};
+        {
+            int32_t mp = 0;
+            for (uint8_t si = 0; si < r->capacity && mp < num_players; si++) {
+                const ShSeat *st = &r->seats[si];
+                if (!st->occupied || st->left) continue;
+                if (!st->is_bot) {
+                    seat_lo[mp]  = st->loadout_json;
+                    seat_ops[mp] = st->ops_json;
+                    seat_no[mp]  = st->not_owned_json;
+                    seat_diy[mp] = st->diy_json;
+                    seat_sk[mp]  = st->skins_json;
+                }
+                mp++;
+            }
+        }
+        lcfg.seat_loadout_json   = seat_lo;
+        lcfg.seat_ops_json       = seat_ops;
+        lcfg.seat_not_owned_json = seat_no;
+        lcfg.seat_diy_json       = seat_diy;
+        lcfg.seat_skins_json     = seat_sk;
         lcfg.opkit_registry = srv->opkit_registry;
         lcfg.start_ms = now_ms;
         lcfg.difficulty = diff_to_str(r->difficulty);
@@ -4204,14 +5558,18 @@ static void handle_ws_text(
         lcfg.hidden_round = (r->difficulty == SH_DIFF_FUNNY) ? 0 : (lcfg.max_rounds + 1);
         if (r->mode == SH_ROOM_SOLO && r->solo_unlimited) {
             lcfg.prep_ms = 86400000;
-        }
-        if (srv->ds) {
-            if (srv->has_item_pool)         lcfg.item_id_strs = srv->item_id_ptrs;
-            if (srv->catalog.num_bonds > 0) lcfg.bond_id_strs = srv->bond_id_ptrs;
-            if (srv->ds->band_count > 0) {
-                lcfg.num_bands = srv->ds->band_count;
-                lcfg.band_id_strs = srv->band_id_ptrs;
-            }
+        } else if (srv->cfg.timer_scale > 0.0 && srv->cfg.timer_scale != 1.0) {
+            double sc = srv->cfg.timer_scale;
+            int64_t ic = (int64_t)((double)lcfg.info_check_ms * sc);
+            int64_t bd = (int64_t)((double)lcfg.band_draft_ms * sc);
+            int64_t cc = (int64_t)((double)lcfg.custom_check_ms * sc);
+            int64_t sd = (int64_t)((double)lcfg.sp_draft_ms * sc);
+            int64_t pr = (int64_t)((double)lcfg.prep_ms * sc);
+            lcfg.info_check_ms   = (ic >= 100) ? ic : 100;
+            lcfg.band_draft_ms   = (bd >= 200) ? bd : 200;
+            lcfg.custom_check_ms = (cc >= 200) ? cc : 200;
+            lcfg.sp_draft_ms     = (sd >= 200) ? sd : 200;
+            lcfg.prep_ms         = (pr >= 300) ? pr : 300;
         }
 
         int64_t opt_v = 0;
@@ -4310,6 +5668,49 @@ static void handle_ws_text(
                 return;
             }
             send_err_json(srv, idx, "SPECTATOR", "spectators cannot send game commands", &insp);
+            return;
+        }
+
+        if (type_eq(&insp, "g.test")) {
+            const ShRoom *tr = sh_lobby_get_room(srv->lobby, room_idx);
+            bool allow_test = (tr && (tr->test || (tr->exp_flags & SH_EXP_CONSOLE) != 0u));
+            if (!allow_test) {
+                send_err_json(srv, idx, "BAD_TARGET", "not a test room", &insp);
+                return;
+            }
+            char cmd_s[32] = "";
+            if (!js_get_string(payload, payload_len, "cmd", cmd_s, sizeof(cmd_s)) || !cmd_s[0]) {
+                send_err_json(srv, idx, "BAD_MSG", "missing cmd", &insp);
+                return;
+            }
+            const uint8_t *av = payload;
+            size_t al = payload_len;
+            const uint8_t *args_v = NULL; size_t args_l = 0u;
+            if (js_find_field(payload, payload_len, "args", &args_v, &args_l) && args_l >= 2u && args_v[0] == '{') {
+                av = args_v; al = args_l;
+            }
+            char arg_str[64] = "";
+            if (!js_get_string(av, al, "id", arg_str, sizeof(arg_str))) {
+                (void)js_get_string(av, al, "name", arg_str, sizeof(arg_str));
+            }
+            int64_t arg_int = 0;
+            bool has_int = js_get_i64(av, al, "amount", &arg_int) ||
+                           js_get_i64(av, al, "value", &arg_int) ||
+                           js_get_i64(av, al, "round", &arg_int);
+            bool arg_bool = false;
+            bool has_bool = js_get_bool(av, al, "on", &arg_bool);
+            ShLiveErr terr = sh_live_match_apply_test_cmd(rm->lm, seat, cmd_s, arg_str,
+                                                          arg_int, has_int, arg_bool, has_bool, now_ms);
+            if (terr != SH_LIVE_OK) {
+                send_err_json(srv, idx, live_err_code(terr), "test command rejected", &insp);
+                return;
+            }
+            send_ok_json(srv, idx, 0u, &insp);
+            flush_match_dirty(srv, rm, now_ms);
+            if (rm->lm && (rm->lm->phase == SH_PHASE_ENDED ||
+                           (rm->lm->phase == SH_PHASE_RESULT && rm->lm->result_emitted))) {
+                room_match_finish(srv, room_idx, now_ms);
+            }
             return;
         }
 
@@ -4556,10 +5957,10 @@ static void handle_ws_text(
                     qst, sizeof(qst),
                     "{\"t\":\"queue.state\",\"state\":\"queued\",\"ticketId\":\"t%u\","
                     "\"partyId\":%u,\"difficulty\":\"%s\",\"required\":%u,"
-                    "\"waitingCount\":%u,\"population\":%u,\"partySize\":%u,"
+                    "\"waitingCount\":%u,\"partySize\":%u,"
                     "\"deadline\":%lld,\"expiresAt\":%lld%s}",
                     p->member_ticket_ids[mi], p->party_id, diff_s, req_seats,
-                    max_pop, max_pop, (unsigned)p->size,
+                    max_pop, (unsigned)p->size,
                     (long long)p->expires_at_ms, (long long)p->expires_at_ms, multi_frag);
                 if (qn > 0 && (size_t)qn < sizeof(qst)) {
                     (void)conn_send_ws_frame(srv, mcidx, SH_WS_OP_TEXT, (const uint8_t *)qst, (size_t)qn, false);
@@ -4575,6 +5976,7 @@ static void handle_ws_text(
             }
         }
         if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
+        if (p) srv_refresh_queued_peers(srv, p->party_id, mm_party_diff_mask(p));
 
         int32_t offers[16];
         uint32_t noffers = sh_mm_pump_pools(srv->mm, now_ms, offers, 16u);
@@ -4587,6 +5989,12 @@ static void handle_ws_text(
     /* ---- queue.cancel ---- */
     if (type_eq(&insp, "queue.cancel")) {
         uint32_t tid = 0u;
+        uint32_t cancel_dmask = 0u;
+        {
+            int32_t cpidx = sh_mm_find_party_by_session(srv->mm, c->session_id);
+            const ShMmParty *cp = (cpidx >= 0) ? sh_mm_get_party(srv->mm, cpidx) : NULL;
+            if (cp) cancel_dmask = mm_party_diff_mask(cp);
+        }
         if (!js_get_id_u32(payload, payload_len, "ticketId", &tid)) {
             int32_t pidx = sh_mm_find_party_by_session(srv->mm, c->session_id);
             const ShMmParty *p = (pidx >= 0) ? sh_mm_get_party(srv->mm, pidx) : NULL;
@@ -4609,6 +6017,7 @@ static void handle_ws_text(
         const char *msg = "{\"t\":\"queue.cancelled\",\"reason\":\"cancelled\"}";
         (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)msg, strlen(msg), false);
         if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
+        srv_refresh_queued_peers(srv, 0u, cancel_dmask);
         return;
     }
 
@@ -4738,6 +6147,499 @@ static void lane_deliver_trampoline(
 }
 
 /* =========================================================================
+ * Part 5.5: Multi-Node Cluster Link, Ingress Relay & Game-Node Dispatch
+ * ========================================================================= */
+
+static int32_t srv_find_virtual_conn(ShServer *srv, int32_t link_idx, uint32_t remote_id) {
+    if (!srv || link_idx < 0 || remote_id == 0u) return -1;
+    for (uint32_t i = 0u; i < srv->max_conns; i++) {
+        const ShConn *c = &srv->conns[i];
+        if (c->active && c->is_virtual &&
+            c->link_parent_idx == link_idx && c->link_remote_id == remote_id) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static int32_t srv_alloc_virtual_conn(
+    ShServer *srv, int32_t link_idx, uint32_t remote_id,
+    const char *ip, size_t ip_len,
+    const char *id_tok, size_t id_len, int64_t now_ms)
+{
+    if (!srv || srv->conn_free_top == 0u || link_idx < 0 || remote_id == 0u) return -1;
+    int32_t existing = srv_find_virtual_conn(srv, link_idx, remote_id);
+    if (existing >= 0) {
+        srv->conns[existing].link_parent_idx = -1;
+        conn_close(srv, existing);
+    }
+    int32_t vidx = srv->conn_free[--srv->conn_free_top];
+    ShConn *vc = &srv->conns[vidx];
+    memset(vc, 0, sizeof(*vc));
+    vc->fd = -1;
+    vc->conn_id = (uint32_t)vidx + 1u;
+    vc->state = SH_CONN_WS;
+    vc->active = true;
+    vc->alive = true;
+    vc->is_virtual = true;
+    vc->static_fd = -1;
+    vc->hb_slice = -1;
+    vc->hb_prev = -1;
+    vc->hb_next = -1;
+    vc->session_idx = -1;
+    vc->link_parent_idx = link_idx;
+    vc->link_remote_id = remote_id;
+    vc->game_conn_idx = -1;
+    vc->last_netq_ms = -1000000;
+    if (ip && ip_len > 0u) {
+        size_t cl = (ip_len < sizeof(vc->remote_ip) - 1u) ? ip_len : (sizeof(vc->remote_ip) - 1u);
+        memcpy(vc->remote_ip, ip, cl);
+        vc->remote_ip[cl] = '\0';
+        struct in_addr ia;
+        if (inet_pton(AF_INET, vc->remote_ip, &ia) == 1) {
+            vc->addr_hash = srv_hash_u32(ia.s_addr);
+        }
+    }
+    if (id_tok && id_len > 0u && id_len <= SH_IDENTITY_MAX_LEN) {
+        char tmp_tok[SH_IDENTITY_MAX_LEN + 1u];
+        memcpy(tmp_tok, id_tok, id_len);
+        tmp_tok[id_len] = '\0';
+        ShIdentity vid;
+        if (sh_identity_verify(&srv->id_ring, tmp_tok, id_len, now_ms, &vid)) {
+            vc->has_identity = true;
+            memcpy(vc->identity_sub, vid.sub, 23u);
+            snprintf(vc->identity_tok, sizeof(vc->identity_tok), "%s", tmp_tok);
+        }
+    }
+    conn_rl_init(srv, vc, now_ms);
+    srv->stats.active_conns++;
+    srv->stats.ws_conns++;
+    srv->stats.total_accepted++;
+    return vidx;
+}
+
+static int32_t srv_adopt_client_ws_fd(
+    ShServer *srv, int fd, uint8_t conn_state, int32_t parent_idx,
+    const uint8_t *pipelined, size_t pipelined_len)
+{
+    if (!srv || fd < 0 || srv->conn_free_top == 0u || !fd_map_ensure(srv, fd)) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    int32_t idx = srv->conn_free[--srv->conn_free_top];
+    ShConn *c = &srv->conns[idx];
+    memset(c, 0, sizeof(*c));
+    c->fd = fd;
+    c->conn_id = (uint32_t)idx + 1u;
+    c->state = conn_state;
+    c->active = true;
+    c->alive = true;
+    c->ws_is_client = true;
+    c->static_fd = -1;
+    c->hb_slice = -1;
+    c->hb_prev = -1;
+    c->hb_next = -1;
+    c->session_idx = -1;
+    c->link_parent_idx = parent_idx;
+    c->game_conn_idx = -1;
+
+    size_t rx_need = (pipelined_len > SH_SRV_RX_SLAB_BYTES) ? (pipelined_len + 4096u) : SH_SRV_RX_SLAB_BYTES;
+    if (rx_need > SH_SRV_RX_SLAB_BYTES) {
+        c->rx_buf = (uint8_t *)malloc(rx_need);
+        c->rx_cap = c->rx_buf ? rx_need : 0u;
+        c->rx_heap = true;
+    } else {
+        c->rx_buf = slab_alloc(&srv->rx_slab);
+        c->rx_cap = c->rx_buf ? SH_SRV_RX_SLAB_BYTES : 0u;
+    }
+    c->tx_buf = slab_alloc(&srv->tx_slab);
+    c->tx_cap = c->tx_buf ? SH_SRV_TX_SLAB_BYTES : 0u;
+
+    if (!c->rx_buf || !c->tx_buf) {
+        if (c->rx_buf) { if (c->rx_heap) free(c->rx_buf); else slab_free(&srv->rx_slab, c->rx_buf); }
+        if (c->tx_buf) slab_free(&srv->tx_slab, c->tx_buf);
+        c->rx_buf = NULL;
+        c->tx_buf = NULL;
+        c->active = false;
+        c->fd = -1;
+        srv->conn_free[srv->conn_free_top++] = idx;
+        close(fd);
+        return -1;
+    }
+    if (pipelined && pipelined_len > 0u) {
+        memcpy(c->rx_buf, pipelined, pipelined_len);
+        c->rx_len = pipelined_len;
+    }
+
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLRDHUP;
+    ev.data.fd = fd;
+    if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_ADD, fd, &ev) != 0) {
+        if (c->rx_heap) free(c->rx_buf); else slab_free(&srv->rx_slab, c->rx_buf);
+        slab_free(&srv->tx_slab, c->tx_buf);
+        c->rx_buf = NULL;
+        c->tx_buf = NULL;
+        c->active = false;
+        c->fd = -1;
+        srv->conn_free[srv->conn_free_top++] = idx;
+        close(fd);
+        return -1;
+    }
+
+    srv->fd_to_conn[fd] = idx;
+    srv->stats.active_conns++;
+    return idx;
+}
+
+static void srv_ingress_ensure_coord_link(ShServer *srv, int64_t now_ms) {
+    if (!srv || srv->cfg.role != SH_ROLE_INGRESS) return;
+    if (!srv->coord_host[0] || !srv->has_cluster_auth) return;
+
+    if (srv->coord_link_idx >= 0) {
+        ShConn *lc = &srv->conns[srv->coord_link_idx];
+        if (lc->active && lc->state == SH_CONN_COORD_LINK) {
+            if (now_ms - srv->last_coord_ping_ms >= 15000) {
+                srv->last_coord_ping_ms = now_ms;
+                uint8_t ts_b[8];
+                uint64_t u = (uint64_t)now_ms;
+                for (int b = 0; b < 8; b++) ts_b[b] = (uint8_t)((u >> ((7 - b) * 8)) & 0xFFu);
+                (void)conn_send_ws_frame(srv, srv->coord_link_idx, SH_WS_OP_PING, ts_b, 8u, false);
+            }
+            return;
+        }
+        srv->coord_link_idx = -1;
+    }
+
+    if (now_ms - srv->last_coord_retry_ms < 1000) return;
+    srv->last_coord_retry_ms = now_ms;
+
+    ShClusterLink tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.fd = -1;
+    ShClusterProxyStatus st = sh_cluster_link_connect(
+        &tmp, srv->coord_host, srv->coord_port, &srv->coord_link_auth, 1500);
+    if (st != SH_CPROXY_OK || tmp.fd < 0) {
+        if (tmp.fd >= 0) sh_cluster_link_close(&tmp);
+        return;
+    }
+    const uint8_t *piped = (tmp.rx_buf && tmp.rx_len > tmp.rx_pos) ? (tmp.rx_buf + tmp.rx_pos) : NULL;
+    size_t piped_len = (tmp.rx_buf && tmp.rx_len > tmp.rx_pos) ? (tmp.rx_len - tmp.rx_pos) : 0u;
+    int fd = tmp.fd;
+    tmp.fd = -1;
+    int32_t lidx = srv_adopt_client_ws_fd(srv, fd, SH_CONN_COORD_LINK, -1, piped, piped_len);
+    free(tmp.rx_buf);
+    if (lidx >= 0) {
+        srv->coord_link_idx = lidx;
+        srv->last_coord_ping_ms = now_ms;
+        if (srv->conns[lidx].rx_len > 0u) {
+            conn_process_ws(srv, lidx);
+        }
+    }
+}
+
+static void srv_ingress_handle_unbind(ShServer *srv, int32_t client_idx) {
+    if (!srv || client_idx < 0 || (uint32_t)client_idx >= srv->max_conns) return;
+    ShConn *cc = &srv->conns[client_idx];
+    if (!cc->active || cc->game_conn_idx < 0) return;
+    int32_t gidx = cc->game_conn_idx;
+    cc->game_conn_idx = -1;
+    if ((uint32_t)gidx < srv->max_conns && srv->conns[gidx].active) {
+        srv->conns[gidx].link_parent_idx = -1;
+        conn_send_ws_close(srv, gidx, 1000u, "match ended");
+        conn_close(srv, gidx);
+    }
+}
+
+static void srv_ingress_handle_bind(
+    ShServer *srv, int32_t client_idx, const uint8_t *json, size_t json_len)
+{
+    if (!srv || client_idx < 0 || (uint32_t)client_idx >= srv->max_conns) return;
+    ShConn *cc = &srv->conns[client_idx];
+    if (!cc->active || cc->state != SH_CONN_WS) return;
+
+    char host[SH_CPROXY_HOST_MAX] = "";
+    int64_t port_v = 0;
+    char ticket[SH_TICKET_MAX_BYTES + 1u] = "";
+    if (!js_get_string(json, json_len, "host", host, sizeof(host)) || !host[0] ||
+        !js_get_i64(json, json_len, "port", &port_v) || port_v <= 0 || port_v > 65535 ||
+        !js_get_string(json, json_len, "ticket", ticket, sizeof(ticket)) || !ticket[0]) {
+        return;
+    }
+
+    srv_ingress_handle_unbind(srv, client_idx);
+
+    ShClusterGameConn gconn;
+    memset(&gconn, 0, sizeof(gconn));
+    gconn.fd = -1;
+    ShClusterBindInfo binfo;
+    memset(&binfo, 0, sizeof(binfo));
+    ShClusterProxyStatus st = sh_cluster_game_connect_and_bind(
+        &gconn, host, (uint16_t)port_v, ticket, 2500, &binfo);
+    if (st != SH_CPROXY_OK || gconn.fd < 0) {
+        fprintf(stderr, "[ingress] game bind %s:%lld failed: st=%d err=%s\n",
+                host, (long long)port_v, (int)st, binfo.err_code);
+        if (gconn.fd >= 0) sh_cluster_game_close(&gconn);
+        return;
+    }
+
+    const uint8_t *piped = (gconn.rx_buf && gconn.rx_len > gconn.rx_pos) ? (gconn.rx_buf + gconn.rx_pos) : NULL;
+    size_t piped_len = (gconn.rx_buf && gconn.rx_len > gconn.rx_pos) ? (gconn.rx_len - gconn.rx_pos) : 0u;
+    int fd = gconn.fd;
+    gconn.fd = -1;
+    int32_t gidx = srv_adopt_client_ws_fd(srv, fd, SH_CONN_GAME_LINK, client_idx, piped, piped_len);
+    free(gconn.rx_buf);
+    if (gidx >= 0) {
+        cc->game_conn_idx = gidx;
+        if (srv->conns[gidx].rx_len > 0u) {
+            conn_process_ws(srv, gidx);
+        }
+    }
+}
+
+static void srv_coord_send_bind_to_conn(
+    ShServer *srv, int32_t cidx, const ShClusterNode *gn,
+    uint32_t match_id, int32_t seat, const char *ticket)
+{
+    if (!srv || !gn || !ticket || !ticket[0]) return;
+    if (cidx < 0 || (uint32_t)cidx >= srv->max_conns) return;
+    ShConn *c = &srv->conns[cidx];
+    if (!c->active || !c->is_virtual || c->link_parent_idx < 0) return;
+
+    char msg[SH_TICKET_MAX_BYTES + 256u];
+    int n = snprintf(msg, sizeof(msg),
+                     "{\"t\":\"_cluster.bind\",\"nodeId\":\"%s\",\"host\":\"%s\","
+                     "\"port\":%u,\"matchId\":%u,\"seat\":%d,\"ticket\":\"%s\"}",
+                     gn->node_id, gn->host, (unsigned)gn->port, match_id, seat, ticket);
+    if (n > 0 && (size_t)n < sizeof(msg)) {
+        (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT, (const uint8_t *)msg, (size_t)n, false);
+    }
+}
+
+static void srv_coord_reissue_and_send_bind(
+    ShServer *srv, int32_t cidx, const ShRoomMatch *rm,
+    int32_t seat, int32_t sidx, int64_t now_ms)
+{
+    if (!srv || !rm || !rm->remote_match || !srv->has_cluster_auth) return;
+    if (seat < 0 || seat >= SH_MAX_PLAYER_CAPACITY) return;
+    if (rm->remote_node_idx < 0 || (uint32_t)rm->remote_node_idx >= srv->game_node_count) return;
+    const ShClusterNode *gn = &srv->game_nodes[rm->remote_node_idx];
+    const ShSession *ps = sh_lobby_get_session(srv->lobby, sidx);
+    if (!ps) return;
+    ShTicketClaims sc;
+    memset(&sc, 0, sizeof(sc));
+    snprintf(sc.session_id, sizeof(sc.session_id), "%s", ps->player_id);
+    snprintf(sc.room_code, sizeof(sc.room_code), "%s", rm->remote_room_code);
+    snprintf(sc.assignment_id, sizeof(sc.assignment_id), "asgn-%u-s%d", rm->remote_match_id, seat);
+    snprintf(sc.node_id, sizeof(sc.node_id), "%s", gn->node_id);
+    snprintf(sc.role, sizeof(sc.role), "player");
+    snprintf(sc.build, sizeof(sc.build), "stronghold-c1");
+    sc.protocol = 1;
+    char fresh[SH_TICKET_MAX_BYTES + 1u];
+    if (sh_ticket_sign(&srv->ticket_auth, &sc, now_ms, NULL, fresh, sizeof(fresh)) > 0u) {
+        srv_coord_send_bind_to_conn(srv, cidx, gn, rm->remote_match_id, seat, fresh);
+    }
+}
+
+static void srv_coord_send_unbind_to_conn(ShServer *srv, int32_t cidx, uint32_t match_id) {
+    if (!srv || cidx < 0 || (uint32_t)cidx >= srv->max_conns) return;
+    ShConn *c = &srv->conns[cidx];
+    if (!c->active || !c->is_virtual || c->link_parent_idx < 0) return;
+    char msg[128];
+    int n = snprintf(msg, sizeof(msg), "{\"t\":\"_cluster.unbind\",\"matchId\":%u}", match_id);
+    if (n > 0 && (size_t)n < sizeof(msg)) {
+        (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT, (const uint8_t *)msg, (size_t)n, false);
+    }
+}
+
+static void srv_gamenode_notify_ended(ShServer *srv, const char *room_code, uint32_t match_id) {
+    if (!srv || srv->cfg.role != SH_ROLE_GAME_NODE) return;
+    if (!srv->coord_host[0] || !srv->has_cluster_auth) return;
+    char req[256];
+    int n = snprintf(req, sizeof(req),
+                     "{\"method\":\"match.ended\",\"nodeId\":\"%s\",\"roomCode\":\"%s\",\"matchId\":%u}",
+                     srv->node_id, room_code ? room_code : "", match_id);
+    if (n <= 0 || (size_t)n >= sizeof(req)) return;
+    char resp[256];
+    ShClusterRpcResponse rresp;
+    (void)sh_cluster_rpc_call(
+        srv->coord_host, srv->coord_port, "/_cluster/rpc",
+        &srv->coord_rpc_auth, req, (size_t)n, 1500, resp, sizeof(resp), &rresp);
+}
+
+static bool srv_coord_dispatch_remote_match(
+    ShServer *srv, int32_t room_idx, const ShRoom *r,
+    const int32_t *seat_sessions, int32_t num_players,
+    uint32_t match_id, int64_t now_ms)
+{
+    if (!srv || srv->cfg.role != SH_ROLE_COORDINATOR ||
+        srv->game_node_count == 0u || !srv->has_cluster_auth || !r) {
+        return false;
+    }
+
+    /* Build JSON prepare payload for game-node (supports multi-seat, bots, version, settings) */
+    size_t req_cap = 65536u;
+    char *req = (char *)malloc(req_cap);
+    if (!req) return false;
+    size_t pos = 0u;
+    const char *ver_s = r->version_str[0] ? r->version_str : SH_DEFAULT_VERSION_ID;
+    pos += (size_t)snprintf(
+        req + pos, req_cap - pos,
+        "{\"matchId\":%u,\"roomCode\":\"%s\",\"mode\":\"%s\",\"difficulty\":\"%s\","
+        "\"version\":\"%s\",\"aiPicksLast\":%s,\"soloUnlimited\":%s,\"timerScale\":%.4f,\"seats\":[",
+        match_id, r->code,
+        (r->mode == SH_ROOM_COOP) ? "coop" : "solo",
+        diff_to_str(r->difficulty),
+        ver_s,
+        r->ai_picks_last ? "true" : "false",
+        r->solo_unlimited ? "true" : "false",
+        (srv->cfg.timer_scale > 0.0) ? srv->cfg.timer_scale : 1.0);
+
+    int32_t emitted = 0;
+    for (uint8_t si = 0u; si < r->capacity && emitted < num_players; si++) {
+        const ShSeat *st = &r->seats[si];
+        if (!st->occupied || st->left) continue;
+        char pid_esc[SH_PLAYER_ID_MAX * 2u];
+        char name_esc[SH_PLAYER_NAME_MAX * 2u];
+        const char *pid_raw = st->player_id;
+        const char *name_raw = st->name;
+        if (!st->is_bot && st->session_idx >= 0) {
+            const ShSession *ps = sh_lobby_get_session(srv->lobby, st->session_idx);
+            if (ps) {
+                if (ps->player_id[0]) pid_raw = ps->player_id;
+                if (ps->name[0]) name_raw = ps->name;
+            }
+        }
+        /* Escape simple quotes/backslashes */
+        size_t pi = 0u;
+        for (size_t k = 0; pid_raw[k] && pi + 2u < sizeof(pid_esc); k++) {
+            if (pid_raw[k] == '"' || pid_raw[k] == '\\') pid_esc[pi++] = '\\';
+            pid_esc[pi++] = pid_raw[k];
+        }
+        pid_esc[pi] = '\0';
+        size_t ni = 0u;
+        for (size_t k = 0; name_raw[k] && ni + 2u < sizeof(name_esc); k++) {
+            if (name_raw[k] == '"' || name_raw[k] == '\\') name_esc[ni++] = '\\';
+            name_esc[ni++] = name_raw[k];
+        }
+        name_esc[ni] = '\0';
+
+        if (pos + 256u >= req_cap) break;
+        pos += (size_t)snprintf(
+            req + pos, req_cap - pos,
+            "%s{\"seat\":%d,\"playerId\":\"%s\",\"name\":\"%s\",\"isBot\":%s}",
+            emitted ? "," : "", emitted, pid_esc, name_esc, st->is_bot ? "true" : "false");
+        emitted++;
+    }
+    if (pos + 4u >= req_cap) {
+        free(req);
+        return false;
+    }
+    req[pos++] = ']';
+    req[pos++] = '}';
+    req[pos] = '\0';
+
+    /* Pick least-loaded game-node (with round-robin tie break) and try up to game_node_count */
+    uint32_t order[SH_CPROXY_MAX_NODES];
+    uint32_t ncnt = srv->game_node_count;
+    for (uint32_t i = 0u; i < ncnt; i++) {
+        order[i] = (srv->game_node_rr + i) % ncnt;
+    }
+    /* Sort by (unhealthy last, active_matches ascending) */
+    for (uint32_t i = 0u; i < ncnt; i++) {
+        for (uint32_t j = i + 1u; j < ncnt; j++) {
+            const ShClusterNode *a = &srv->game_nodes[order[i]];
+            const ShClusterNode *b = &srv->game_nodes[order[j]];
+            bool b_better = (b->healthy && !a->healthy) ||
+                            (b->healthy == a->healthy && b->active_matches < a->active_matches);
+            if (b_better) {
+                uint32_t tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+        }
+    }
+
+    char *resp = (char *)malloc(16384u);
+    if (!resp) {
+        free(req);
+        return false;
+    }
+
+    int32_t chosen_idx = -1;
+    size_t resp_len = 0u;
+    for (uint32_t attempt = 0u; attempt < ncnt; attempt++) {
+        uint32_t gni = order[attempt];
+        ShClusterNode *gn = &srv->game_nodes[gni];
+        ShClusterRpcResponse rresp;
+        memset(&rresp, 0, sizeof(rresp));
+        ShClusterProxyStatus st = sh_cluster_rpc_call(
+            gn->host, gn->port, "/_cluster/rpc/prepare",
+            &gn->rpc_auth, req, pos, 3000, resp, 16384u, &rresp);
+        bool ok_flag = false;
+        if (st == SH_CPROXY_OK && rresp.http_status == 200 &&
+            js_get_bool((const uint8_t *)resp, rresp.body_len, "ok", &ok_flag) && ok_flag) {
+            gn->healthy = true;
+            gn->consecutive_failures = 0u;
+            gn->last_health_ms = now_ms;
+            chosen_idx = (int32_t)gni;
+            resp_len = rresp.body_len;
+            srv->game_node_rr = (gni + 1u) % ncnt;
+            break;
+        }
+        fprintf(stderr, "[cluster] prepare %s (%s:%u) failed: st=%d http=%d body=%.*s\n",
+                gn->node_id, gn->host, (unsigned)gn->port, (int)st, rresp.http_status,
+                (int)(rresp.body_len < 200u ? rresp.body_len : 200u), resp);
+        gn->consecutive_failures++;
+        if (gn->consecutive_failures >= 2u) gn->healthy = false;
+    }
+
+    free(req);
+    if (chosen_idx < 0) {
+        free(resp);
+        return false;
+    }
+
+    ShClusterNode *gn = &srv->game_nodes[chosen_idx];
+    ShRoomMatch *rm = &srv->room_matches[room_idx];
+    memset(rm, 0, sizeof(*rm));
+    rm->room_idx = room_idx;
+    rm->seat_count = num_players;
+    rm->remote_match = true;
+    rm->remote_node_idx = chosen_idx;
+    rm->remote_match_id = match_id;
+    snprintf(rm->remote_room_code, sizeof(rm->remote_room_code), "%s", r->code);
+    for (int32_t ms = 0; ms < num_players; ms++) {
+        rm->seat_sessions[ms] = seat_sessions[ms];
+    }
+
+    /* Extract per-seat tickets ("t0", "t1", ... plus fallback "ticket" for seat 0) */
+    for (int32_t ms = 0; ms < num_players; ms++) {
+        if (seat_sessions[ms] < 0) continue;
+        char kname[16];
+        snprintf(kname, sizeof(kname), "t%d", ms);
+        if (!js_get_string((const uint8_t *)resp, resp_len, kname,
+                           rm->remote_tickets[ms], sizeof(rm->remote_tickets[ms]))) {
+            if (ms == 0) {
+                (void)js_get_string((const uint8_t *)resp, resp_len, "ticket",
+                                    rm->remote_tickets[0], sizeof(rm->remote_tickets[0]));
+            }
+        }
+    }
+    free(resp);
+
+    gn->active_matches++;
+    srv->remote_matches++;
+    srv->active_matches++;
+    return true;
+}
+
+/* =========================================================================
  * Part 6: WebSocket & Cluster Link RX Frame Engine
  * ========================================================================= */
 
@@ -4745,11 +6647,16 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
     ShConn *c = &srv->conns[idx];
     size_t consumed = 0u;
     int64_t now_ms = srv_now_ms();
+    size_t max_frame_sz = (c->state == SH_CONN_CLUSTER ||
+                           c->state == SH_CONN_COORD_LINK ||
+                           c->state == SH_CONN_GAME_LINK)
+                              ? SH_LINK_MAX_FRAME
+                              : srv->cfg.ws_max_payload;
 
     while (c->active && consumed < c->rx_len) {
         ShWsFrame frame;
         ShWsStatus st = sh_ws_parse_frame(
-            c->rx_buf + consumed, c->rx_len - consumed, srv->cfg.ws_max_payload, &frame);
+            c->rx_buf + consumed, c->rx_len - consumed, max_frame_sz, &frame);
         if (st == SH_WS_NEED_MORE) break;
         if (st == SH_WS_ERR_TOO_LARGE) {
             conn_send_ws_close(srv, idx, 1009u, "payload too large");
@@ -4761,8 +6668,8 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
             conn_close(srv, idx);
             return;
         }
-        /* RFC 6455: client->server frames MUST be masked */
-        if (!frame.masked) {
+        /* RFC 6455: client->server frames MUST be masked; server->client (ws_is_client) MUST NOT be masked */
+        if (!c->ws_is_client && !frame.masked) {
             conn_send_ws_close(srv, idx, 1002u, "unmasked frame");
             conn_close(srv, idx);
             return;
@@ -4770,7 +6677,9 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
 
         uint8_t *mut_payload = (uint8_t *)(c->rx_buf + consumed + frame.header_len);
         size_t plen = (size_t)frame.payload_len;
-        sh_ws_mask_inplace(mut_payload, plen, frame.mask_key);
+        if (frame.masked) {
+            sh_ws_mask_inplace(mut_payload, plen, frame.mask_key);
+        }
 
         consumed += frame.total_len;
         c->alive = true;
@@ -4795,7 +6704,72 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
             return;
         }
 
-        /* Cluster link endpoint (/_cluster/link) */
+        /* ---- A. Ingress outbound link FROM coordinator (SH_CONN_COORD_LINK) ---- */
+        if (c->state == SH_CONN_COORD_LINK) {
+            if (frame.opcode != SH_WS_OP_BIN || !frame.fin) {
+                conn_close(srv, idx);
+                return;
+            }
+            ShLinkDecoded dec;
+            ShLinkFanoutTarget targets[256];
+            if (sh_link_decode(mut_payload, plen, SH_LINK_FROM_COORDINATOR, &dec, targets, 256u) != SH_LINK_OK) {
+                conn_close(srv, idx);
+                return;
+            }
+            if (dec.op == SH_LINK_OP_DATA && dec.data_ptr && dec.data_len > 0u) {
+                if (dec.conn_id >= 1u && dec.conn_id <= srv->max_conns) {
+                    int32_t cidx = (int32_t)(dec.conn_id - 1u);
+                    if (srv->conns[cidx].active && srv->conns[cidx].state == SH_CONN_WS) {
+                        ShFrameInspect cinsp;
+                        sh_net_inspect_frame(dec.data_ptr, dec.data_len, &cinsp);
+                        if (cinsp.valid_object && cinsp.has_type && type_eq(&cinsp, "_cluster.bind")) {
+                            srv_ingress_handle_bind(srv, cidx, dec.data_ptr, dec.data_len);
+                        } else if (cinsp.valid_object && cinsp.has_type && type_eq(&cinsp, "_cluster.unbind")) {
+                            srv_ingress_handle_unbind(srv, cidx);
+                        } else {
+                            (void)sh_server_send_text(
+                                srv, dec.conn_id, (const char *)dec.data_ptr, dec.data_len, false);
+                        }
+                    }
+                }
+            } else if (dec.op == SH_LINK_OP_CLOSE) {
+                if (dec.conn_id >= 1u && dec.conn_id <= srv->max_conns) {
+                    int32_t cidx = (int32_t)(dec.conn_id - 1u);
+                    if (srv->conns[cidx].active && srv->conns[cidx].state == SH_CONN_WS) {
+                        conn_send_ws_close(srv, cidx, dec.close_code ? dec.close_code : 1000u, NULL);
+                        conn_close(srv, cidx);
+                    }
+                }
+            } else if (dec.op == SH_LINK_OP_FANOUT && dec.data_ptr && dec.data_len > 0u) {
+                for (uint32_t ti = 0u; ti < dec.target_count; ti++) {
+                    uint32_t cid = targets[ti].conn_id;
+                    if (cid >= 1u && cid <= srv->max_conns && srv->conns[cid - 1u].active) {
+                        (void)sh_server_send_text(srv, cid, (const char *)dec.data_ptr, dec.data_len, false);
+                    }
+                }
+            }
+            continue;
+        }
+
+        /* ---- B. Ingress outbound WS FROM game-node (SH_CONN_GAME_LINK) ---- */
+        if (c->state == SH_CONN_GAME_LINK) {
+            if (frame.opcode == SH_WS_OP_TEXT && frame.fin && plen > 0u) {
+                int32_t cidx = c->link_parent_idx;
+                if (cidx >= 0 && (uint32_t)cidx < srv->max_conns && srv->conns[cidx].active) {
+                    ShFrameInspect ginsp;
+                    sh_net_inspect_frame(mut_payload, plen, &ginsp);
+                    bool internal_ctrl = ginsp.valid_object && ginsp.has_type &&
+                                         (type_eq(&ginsp, "cluster.bound") || type_eq(&ginsp, "cluster.started"));
+                    if (!internal_ctrl) {
+                        (void)sh_server_send_text(
+                            srv, srv->conns[cidx].conn_id, (const char *)mut_payload, plen, false);
+                    }
+                }
+            }
+            continue;
+        }
+
+        /* ---- C. Coordinator inbound link FROM ingress (SH_CONN_CLUSTER) ---- */
         if (c->state == SH_CONN_CLUSTER) {
             if (frame.opcode != SH_WS_OP_BIN || !frame.fin) {
                 conn_send_ws_close(srv, idx, 1003u, "cluster link requires binary");
@@ -4811,33 +6785,50 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
                 conn_close(srv, idx);
                 return;
             }
-            if (dec.op == SH_LINK_OP_DATA && dec.data_ptr && dec.data_len > 0u) {
-                ShFrameInspect linsp;
-                sh_net_inspect_frame(dec.data_ptr, dec.data_len, &linsp);
-                if (linsp.valid_object && linsp.has_type && type_eq(&linsp, "ping")) {
-                    char pong_json[256];
-                    int pn = (linsp.has_rid && linsp.rid_raw_len > 0u && linsp.rid_raw_len < 64u)
-                                 ? snprintf(pong_json, sizeof(pong_json),
-                                            "{\"t\":\"pong\",\"rid\":%.*s,\"loadState\":\"normal\",\"s\":%lld}",
-                                            (int)linsp.rid_raw_len, (const char *)linsp.rid_raw_ptr,
-                                            (long long)now_ms)
-                                 : snprintf(pong_json, sizeof(pong_json),
-                                            "{\"t\":\"pong\",\"loadState\":\"normal\",\"s\":%lld}",
-                                            (long long)now_ms);
-                    if (pn > 0 && (size_t)pn < sizeof(pong_json)) {
-                        uint8_t enc_buf[512];
-                        size_t elen = sh_link_encode_data(
-                            enc_buf, sizeof(enc_buf), dec.conn_id,
-                            (const uint8_t *)pong_json, (size_t)pn);
-                        if (elen > 0u) {
-                            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_BIN, enc_buf, elen, false);
+            if (dec.op == SH_LINK_OP_OPEN) {
+                (void)srv_alloc_virtual_conn(
+                    srv, idx, dec.conn_id,
+                    (const char *)dec.open_ip_ptr, dec.open_ip_len,
+                    (const char *)dec.open_id_ptr, dec.open_id_len, now_ms);
+            } else if (dec.op == SH_LINK_OP_CLOSE) {
+                int32_t vidx = srv_find_virtual_conn(srv, idx, dec.conn_id);
+                if (vidx >= 0) {
+                    srv->conns[vidx].link_parent_idx = -1;
+                    conn_close(srv, vidx);
+                }
+            } else if (dec.op == SH_LINK_OP_DATA && dec.data_ptr && dec.data_len > 0u) {
+                int32_t vidx = srv_find_virtual_conn(srv, idx, dec.conn_id);
+                if (vidx >= 0) {
+                    handle_ws_text(srv, vidx, dec.data_ptr, dec.data_len, now_ms);
+                } else {
+                    /* Legacy unit-test compatibility (direct ping/forward without OP_OPEN) */
+                    ShFrameInspect linsp;
+                    sh_net_inspect_frame(dec.data_ptr, dec.data_len, &linsp);
+                    if (linsp.valid_object && linsp.has_type && type_eq(&linsp, "ping")) {
+                        char pong_json[256];
+                        int pn = (linsp.has_rid && linsp.rid_raw_len > 0u && linsp.rid_raw_len < 64u)
+                                     ? snprintf(pong_json, sizeof(pong_json),
+                                                "{\"t\":\"pong\",\"rid\":%.*s,\"loadState\":\"normal\",\"s\":%lld}",
+                                                (int)linsp.rid_raw_len, (const char *)linsp.rid_raw_ptr,
+                                                (long long)now_ms)
+                                     : snprintf(pong_json, sizeof(pong_json),
+                                                "{\"t\":\"pong\",\"loadState\":\"normal\",\"s\":%lld}",
+                                                (long long)now_ms);
+                        if (pn > 0 && (size_t)pn < sizeof(pong_json)) {
+                            uint8_t enc_buf[512];
+                            size_t elen = sh_link_encode_data(
+                                enc_buf, sizeof(enc_buf), dec.conn_id,
+                                (const uint8_t *)pong_json, (size_t)pn);
+                            if (elen > 0u) {
+                                (void)conn_send_ws_frame(srv, idx, SH_WS_OP_BIN, enc_buf, elen, false);
+                            }
                         }
-                    }
-                } else if (dec.conn_id >= 1u && dec.conn_id <= srv->max_conns) {
-                    int32_t tidx = (int32_t)(dec.conn_id - 1u);
-                    if (tidx != idx && srv->conns[tidx].active && srv->conns[tidx].state == SH_CONN_WS) {
-                        (void)sh_server_send_text(
-                            srv, dec.conn_id, (const char *)dec.data_ptr, dec.data_len, false);
+                    } else if (dec.conn_id >= 1u && dec.conn_id <= srv->max_conns) {
+                        int32_t tidx = (int32_t)(dec.conn_id - 1u);
+                        if (tidx != idx && srv->conns[tidx].active && srv->conns[tidx].state == SH_CONN_WS) {
+                            (void)sh_server_send_text(
+                                srv, dec.conn_id, (const char *)dec.data_ptr, dec.data_len, false);
+                        }
                     }
                 }
             }
@@ -5258,11 +7249,11 @@ static bool rel_path_is_safe(const char *rel) {
     return true;
 }
 
-static bool serve_file_from_root(
+static bool serve_file_from_root_hdr(
     ShServer *srv, int32_t idx,
     const char *root, size_t root_len, const char *rel_path,
     bool is_head, const char *range_hdr, size_t range_len,
-    bool close_conn, bool *out_not_found)
+    bool close_conn, bool *out_not_found, bool immutable, const char *extra_hdr)
 {
     if (out_not_found) *out_not_found = false;
     if (!root || root_len == 0u || !rel_path) {
@@ -5334,7 +7325,9 @@ static bool serve_file_from_root(
     }
 
     size_t send_len = (rstatus == 1) ? (rend - rstart + 1u) : fsize;
-    char hdr[768];
+    const char *cc_hdr = immutable ? "Cache-Control: public, max-age=31536000, immutable\r\n" : "";
+    const char *xhdr = (extra_hdr && extra_hdr[0]) ? extra_hdr : "";
+    char hdr[1024];
     int hlen = 0;
     if (rstatus == 1) {
         hlen = snprintf(
@@ -5344,11 +7337,12 @@ static bool serve_file_from_root(
             "Content-Length: %zu\r\n"
             "Accept-Ranges: bytes\r\n"
             "Content-Range: bytes %zu-%zu/%zu\r\n"
+            "%s%s"
             "X-Content-Type-Options: nosniff\r\n"
             "Referrer-Policy: same-origin\r\n"
             "Connection: %s\r\n"
             "\r\n",
-            mime, send_len, rstart, rend, fsize, close_conn ? "close" : "keep-alive");
+            mime, send_len, rstart, rend, fsize, cc_hdr, xhdr, close_conn ? "close" : "keep-alive");
     } else {
         hlen = snprintf(
             hdr, sizeof(hdr),
@@ -5356,11 +7350,12 @@ static bool serve_file_from_root(
             "Content-Type: %s\r\n"
             "Content-Length: %zu\r\n"
             "Accept-Ranges: bytes\r\n"
+            "%s%s"
             "X-Content-Type-Options: nosniff\r\n"
             "Referrer-Policy: same-origin\r\n"
             "Connection: %s\r\n"
             "\r\n",
-            mime, send_len, close_conn ? "close" : "keep-alive");
+            mime, send_len, cc_hdr, xhdr, close_conn ? "close" : "keep-alive");
     }
     if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) {
         close(fd);
@@ -5385,6 +7380,26 @@ static bool serve_file_from_root(
     }
     (void)conn_flush_tx(srv, idx);
     return true;
+}
+
+static bool serve_file_from_root_ex(
+    ShServer *srv, int32_t idx,
+    const char *root, size_t root_len, const char *rel_path,
+    bool is_head, const char *range_hdr, size_t range_len,
+    bool close_conn, bool *out_not_found, bool immutable)
+{
+    return serve_file_from_root_hdr(srv, idx, root, root_len, rel_path, is_head,
+                                    range_hdr, range_len, close_conn, out_not_found, immutable, NULL);
+}
+
+static bool serve_file_from_root(
+    ShServer *srv, int32_t idx,
+    const char *root, size_t root_len, const char *rel_path,
+    bool is_head, const char *range_hdr, size_t range_len,
+    bool close_conn, bool *out_not_found)
+{
+    return serve_file_from_root_ex(srv, idx, root, root_len, rel_path, is_head,
+                                   range_hdr, range_len, close_conn, out_not_found, false);
 }
 
 static bool http_check_same_origin(
@@ -5512,6 +7527,49 @@ static void srv_handle_cluster_rpc(
         return;
     }
 
+    if (strcmp(method, "match.ended") == 0) {
+        char rcode[16] = "";
+        int64_t mid_v = 0;
+        (void)js_get_string(body, body_len, "roomCode", rcode, sizeof(rcode));
+        (void)js_get_i64(body, body_len, "matchId", &mid_v);
+        bool found = false;
+        for (uint32_t ridx = 0u; ridx < srv->room_match_cap; ridx++) {
+            ShRoomMatch *rm = &srv->room_matches[ridx];
+            if (!rm->remote_match) continue;
+            if ((mid_v > 0 && rm->remote_match_id == (uint32_t)mid_v) ||
+                (rcode[0] && strcmp(rm->remote_room_code, rcode) == 0)) {
+                uint32_t ended_mid = rm->remote_match_id;
+                if (rm->remote_node_idx >= 0 && (uint32_t)rm->remote_node_idx < srv->game_node_count) {
+                    if (srv->game_nodes[rm->remote_node_idx].active_matches > 0u) {
+                        srv->game_nodes[rm->remote_node_idx].active_matches--;
+                    }
+                }
+                if (srv->remote_matches > 0u) srv->remote_matches--;
+                if (srv->active_matches > 0u) srv->active_matches--;
+                for (int32_t ms = 0; ms < rm->seat_count && ms < SH_MAX_PLAYER_CAPACITY; ms++) {
+                    int32_t ss = rm->seat_sessions[ms];
+                    if (ss >= 0 && (uint32_t)ss < srv->session_map_cap) {
+                        int32_t cidx = srv->session_to_conn[ss];
+                        if (cidx >= 0 && srv->conns[cidx].active) {
+                            srv_coord_send_unbind_to_conn(srv, cidx, ended_mid);
+                        }
+                    }
+                }
+                memset(rm, 0, sizeof(*rm));
+                (void)sh_lobby_end_match(srv->lobby, (int32_t)ridx, now_ms);
+                broadcast_room_state(srv, (int32_t)ridx, now_ms);
+                found = true;
+                break;
+            }
+        }
+        char resp[128];
+        int n = snprintf(resp, sizeof(resp), "{\"ok\":true,\"found\":%s}", found ? "true" : "false");
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              resp, (size_t)n, false, conn_close_hdr);
+        return;
+    }
+
     if (strcmp(method, "ticket.issue") == 0) {
         ShTicketClaims claims;
         memset(&claims, 0, sizeof(claims));
@@ -5591,6 +7649,57 @@ static void srv_handle_cluster_prepare(
         snprintf(pname, sizeof(pname), "%s", sess_id);
     }
 
+    /* Optional multi-seat descriptor array from coordinator: seats: [{seat,playerId,name,isBot},...] */
+    typedef struct PrepSeat {
+        char pid[SH_PLAYER_ID_MAX];
+        char name[SH_PLAYER_NAME_MAX];
+        bool is_bot;
+    } PrepSeat;
+    PrepSeat pseats[SH_MAX_PLAYER_CAPACITY];
+    int32_t pseat_count = 0;
+    const uint8_t *sarr = NULL;
+    size_t sarr_len = 0u;
+    if (js_find_field(body, body_len, "seats", &sarr, &sarr_len) &&
+        sarr && sarr_len >= 2u && sarr[0] == '[') {
+        size_t p = 1u;
+        while (p < sarr_len && pseat_count < SH_MAX_PLAYER_CAPACITY) {
+            while (p < sarr_len && sarr[p] != '{') p++;
+            if (p >= sarr_len) break;
+            size_t ob = p;
+            int depth = 0;
+            bool in_str = false;
+            while (p < sarr_len) {
+                uint8_t ch = sarr[p++];
+                if (in_str) {
+                    if (ch == '\\' && p < sarr_len) { p++; continue; }
+                    if (ch == '"') in_str = false;
+                } else {
+                    if (ch == '"') in_str = true;
+                    else if (ch == '{') depth++;
+                    else if (ch == '}') { depth--; if (depth == 0) break; }
+                }
+            }
+            size_t olen = p - ob;
+            PrepSeat *ps = &pseats[pseat_count];
+            memset(ps, 0, sizeof(*ps));
+            (void)js_get_string(sarr + ob, olen, "playerId", ps->pid, sizeof(ps->pid));
+            (void)js_get_string(sarr + ob, olen, "name", ps->name, sizeof(ps->name));
+            (void)js_get_bool(sarr + ob, olen, "isBot", &ps->is_bot);
+            if (!ps->pid[0]) snprintf(ps->pid, sizeof(ps->pid), "p%u_%d", match_id, pseat_count);
+            if (!ps->name[0]) snprintf(ps->name, sizeof(ps->name), "%s", ps->pid);
+            pseat_count++;
+        }
+    }
+
+    int32_t first_human_pi = -1;
+    for (int32_t i = 0; i < pseat_count; i++) {
+        if (!pseats[i].is_bot) { first_human_pi = i; break; }
+    }
+    if (first_human_pi >= 0) {
+        snprintf(sess_id, sizeof(sess_id), "%s", pseats[first_human_pi].pid);
+        snprintf(pname, sizeof(pname), "%s", pseats[first_human_pi].name);
+    }
+
     ShLobbyErr lerr = SH_LOBBY_OK;
     int32_t sidx = sh_lobby_register_session(srv->lobby, sess_id, pname, 0u, false, now_ms, &lerr);
     if (sidx < 0 || !session_map_ensure(srv, sidx)) {
@@ -5616,6 +7725,10 @@ static void srv_handle_cluster_prepare(
             ropts.capacity = SH_LOBBY_DEFAULT_CAPACITY;
         }
     }
+    if (pseat_count > 1) {
+        ropts.mode = SH_ROOM_COOP;
+        if (ropts.capacity < (uint8_t)pseat_count) ropts.capacity = (uint8_t)pseat_count;
+    }
     char diff_s[16] = "";
     if (js_get_string(body, body_len, "difficulty", diff_s, sizeof(diff_s))) {
         uint8_t d = SH_DIFF_NORMAL;
@@ -5628,7 +7741,7 @@ static void srv_handle_cluster_prepare(
         if (sh_room_code_valid(fixed_code)) ropts.fixed_code = fixed_code;
     }
     int64_t bots = 0;
-    if (js_get_i64(body, body_len, "bots", &bots) && bots > 0 && bots < SH_LOBBY_MAX_SEATS) {
+    if (pseat_count == 0 && js_get_i64(body, body_len, "bots", &bots) && bots > 0 && bots < SH_LOBBY_MAX_SEATS) {
         ropts.mode = SH_ROOM_COOP;
         if (ropts.capacity < (uint8_t)(1 + bots)) ropts.capacity = (uint8_t)(1 + bots);
     }
@@ -5641,13 +7754,47 @@ static void srv_handle_cluster_prepare(
                            err_b, strlen(err_b), conn_close_hdr);
         return;
     }
-    for (int64_t b = 0; b < bots; b++) {
-        char bname[32];
-        snprintf(bname, sizeof(bname), "Bot%lld", (long long)(b + 1));
-        int8_t bseat = -1;
-        (void)sh_lobby_add_bot(srv->lobby, sidx, bname, NULL, &bseat);
+    const ShRoom *r0_init = sh_lobby_get_room(srv->lobby, room_idx);
+    char join_code[8] = "";
+    if (r0_init) snprintf(join_code, sizeof(join_code), "%s", r0_init->code);
+
+    if (pseat_count > 0) {
+        for (int32_t i = 0; i < pseat_count; i++) {
+            if (i == first_human_pi) continue;
+            if (pseats[i].is_bot) {
+                int8_t bseat = -1;
+                (void)sh_lobby_add_bot(srv->lobby, sidx, pseats[i].name, NULL, &bseat);
+            } else {
+                ShLobbyErr jerr = SH_LOBBY_OK;
+                int32_t hs = sh_lobby_register_session(srv->lobby, pseats[i].pid, pseats[i].name, 0u, false, now_ms, &jerr);
+                if (hs >= 0 && session_map_ensure(srv, hs) && r0_init) {
+                    (void)sh_lobby_join_room(srv->lobby, hs, r0_init->code_key, now_ms);
+                    (void)sh_lobby_set_ready(srv->lobby, hs, true);
+                }
+            }
+        }
+    } else {
+        for (int64_t b = 0; b < bots; b++) {
+            char bname[32];
+            snprintf(bname, sizeof(bname), "Bot%lld", (long long)(b + 1));
+            int8_t bseat = -1;
+            (void)sh_lobby_add_bot(srv->lobby, sidx, bname, NULL, &bseat);
+        }
     }
 
+    ShRoom *r_mut = (ShRoom *)sh_lobby_get_room(srv->lobby, room_idx);
+    if (r_mut) {
+        char pv_pre[64] = "";
+        if (js_get_string(body, body_len, "version", pv_pre, sizeof(pv_pre)) && pv_pre[0]) {
+            snprintf(r_mut->version_str, sizeof(r_mut->version_str), "%s", pv_pre);
+        }
+        for (uint8_t si = 0u; si < r_mut->capacity && si < SH_LOBBY_MAX_SEATS; si++) {
+            if (r_mut->seats[si].occupied && !r_mut->seats[si].is_bot) {
+                r_mut->seats[si].ready = 1u;
+                r_mut->seats[si].content_state = 0u; /* 0 = ready */
+            }
+        }
+    }
     const ShRoom *r = sh_lobby_get_room(srv->lobby, room_idx);
     if (!r || sh_lobby_start_match(srv->lobby, room_idx, now_ms) != SH_LOBBY_OK) {
         sh_lobby_unregister_session(srv->lobby, sidx, now_ms);
@@ -5687,29 +7834,15 @@ static void srv_handle_cluster_prepare(
     lcfg.num_players = num_players;
     lcfg.player_ids = player_ids;
     lcfg.is_bot_flags = is_bot_flags;
-    lcfg.catalog = &srv->catalog;
-    lcfg.init_item_pool = srv->has_item_pool ? &srv->init_item_pool : NULL;
-    lcfg.gd = srv->gd;
-    lcfg.chess_def_ids = srv->has_chess_def_ids ? srv->chess_def_ids : NULL;
-    if (srv->ds && srv->active_stage_count > 0) {
-        int32_t st_idx = srv->active_stage_idxs[match_id % (uint32_t)srv->active_stage_count];
-        lcfg.shared_grid = &srv->ds->stages[st_idx].grid;
-        lcfg.stage_id = srv->ds->stages[st_idx].id;
-    } else {
-        lcfg.shared_grid = srv->default_grid;
-    }
-    lcfg.shared_wave = (srv->round_wave_count > 0) ? srv->round_waves[0] : NULL;
-    lcfg.boss_wave = srv->boss_wave;
-    lcfg.round_waves = (srv->round_wave_count > 0)
-                           ? (const ShWaveTemplate *const *)srv->round_waves
-                           : NULL;
-    lcfg.round_wave_count = srv->round_wave_count;
     lcfg.battle_pool = srv->battle_pool;
     lcfg.state_delta = srv->delta;
-    lcfg.data_store = srv->ds;
-    lcfg.data_dir = (srv->cfg.data_dir && srv->cfg.data_dir[0]) ? srv->cfg.data_dir
-                  : (srv->has_data_root ? srv->data_root : NULL);
-    lcfg.rules_catalog = srv->rules_catalog;
+    char prep_ver[64] = "";
+    (void)js_get_string(body, body_len, "version", prep_ver, sizeof(prep_ver));
+    srv_apply_version_to_lcfg(srv, &lcfg, prep_ver, match_id);
+    bool prep_ai_last = false, prep_solo_unlim = false;
+    (void)js_get_bool(body, body_len, "aiPicksLast", &prep_ai_last);
+    (void)js_get_bool(body, body_len, "soloUnlimited", &prep_solo_unlim);
+    lcfg.ai_picks_last = prep_ai_last;
     lcfg.opkit_registry = srv->opkit_registry;
     lcfg.start_ms = now_ms;
     lcfg.difficulty = diff_to_str(r->difficulty);
@@ -5719,13 +7852,29 @@ static void srv_handle_cluster_prepare(
     lcfg.max_rounds = (r->difficulty == SH_DIFF_FUNNY) ? 9 : 14;
     lcfg.boss_round = lcfg.max_rounds;
     lcfg.hidden_round = (r->difficulty == SH_DIFF_FUNNY) ? 0 : (lcfg.max_rounds + 1);
-    if (srv->ds) {
-        if (srv->has_item_pool)         lcfg.item_id_strs = srv->item_id_ptrs;
-        if (srv->catalog.num_bonds > 0) lcfg.bond_id_strs = srv->bond_id_ptrs;
-        if (srv->ds->band_count > 0) {
-            lcfg.num_bands = srv->ds->band_count;
-            lcfg.band_id_strs = srv->band_id_ptrs;
-        }
+    double prep_ts = srv->cfg.timer_scale;
+    const uint8_t *tsv = NULL;
+    size_t tsl = 0u;
+    if (js_find_field(body, body_len, "timerScale", &tsv, &tsl) && tsv && tsl > 0u && tsl < 32u) {
+        char tsbuf[32];
+        memcpy(tsbuf, tsv, tsl);
+        tsbuf[tsl] = '\0';
+        double parsed_ts = strtod(tsbuf, NULL);
+        if (parsed_ts > 0.0 && parsed_ts <= 10.0) prep_ts = parsed_ts;
+    }
+    if (r->mode == SH_ROOM_SOLO && prep_solo_unlim) {
+        lcfg.prep_ms = 86400000;
+    } else if (prep_ts > 0.0 && prep_ts != 1.0) {
+        int64_t ic = (int64_t)((double)lcfg.info_check_ms * prep_ts);
+        int64_t bd = (int64_t)((double)lcfg.band_draft_ms * prep_ts);
+        int64_t cc = (int64_t)((double)lcfg.custom_check_ms * prep_ts);
+        int64_t sd = (int64_t)((double)lcfg.sp_draft_ms * prep_ts);
+        int64_t pr = (int64_t)((double)lcfg.prep_ms * prep_ts);
+        lcfg.info_check_ms   = (ic >= 100) ? ic : 100;
+        lcfg.band_draft_ms   = (bd >= 200) ? bd : 200;
+        lcfg.custom_check_ms = (cc >= 200) ? cc : 200;
+        lcfg.sp_draft_ms     = (sd >= 200) ? sd : 200;
+        lcfg.prep_ms         = (pr >= 300) ? pr : 300;
     }
     int64_t opt_v = 0;
     if (js_get_i64(body, body_len, "maxRounds", &opt_v) && opt_v >= 1 && opt_v <= 20) {
@@ -5794,18 +7943,54 @@ static void srv_handle_cluster_prepare(
         return;
     }
 
+    char *resp = (char *)malloc(16384u);
+    if (!resp) {
+        room_match_dispose(srv, room_idx);
+        (void)sh_lobby_end_match(srv->lobby, room_idx, now_ms);
+        const char *err_b = "{\"ok\":false,\"err\":\"oom\"}";
+        send_http_response(srv, idx, 500, "Internal Server Error", "application/json",
+                           err_b, strlen(err_b), conn_close_hdr);
+        return;
+    }
+    size_t rp = (size_t)snprintf(
+        resp, 16384u,
+        "{\"ok\":true,\"roomIdx\":%d,\"roomCode\":\"%s\",\"matchId\":%u,"
+        "\"assignmentId\":\"%s\",\"ticket\":\"%s\"",
+        room_idx, room_code_str, match_id, rm->ticket_claims.assignment_id, ticket);
+
+    /* Sign per-seat admission tickets for every human seat (t0..t7) */
+    for (int32_t ms = 0; ms < num_players && ms < SH_MAX_PLAYER_CAPACITY; ms++) {
+        if (seat_sessions[ms] < 0) continue;
+        const ShSession *ps = sh_lobby_get_session(srv->lobby, seat_sessions[ms]);
+        ShTicketClaims *sc = &rm->seat_ticket_claims[ms];
+        memset(sc, 0, sizeof(*sc));
+        snprintf(sc->session_id, sizeof(sc->session_id), "%s", ps ? ps->player_id : sess_id);
+        snprintf(sc->room_code, sizeof(sc->room_code), "%s", room_code_str);
+        snprintf(sc->assignment_id, sizeof(sc->assignment_id), "asgn-%u-s%d", match_id, ms);
+        snprintf(sc->node_id, sizeof(sc->node_id), "%s", srv->node_id);
+        snprintf(sc->role, sizeof(sc->role), "player");
+        snprintf(sc->build, sizeof(sc->build), "stronghold-c1");
+        sc->protocol = 1;
+        char sticket[SH_TICKET_MAX_BYTES + 1u];
+        if (sh_ticket_sign(&srv->ticket_auth, sc, now_ms, NULL, sticket, sizeof(sticket)) > 0u) {
+            rm->seat_ticket_valid[ms] = true;
+            if (rp + SH_TICKET_MAX_BYTES + 32u < 16384u) {
+                rp += (size_t)snprintf(resp + rp, 16384u - rp, ",\"t%d\":\"%s\"", ms, sticket);
+            }
+        }
+    }
+    if (rp + 2u < 16384u) {
+        resp[rp++] = '}';
+        resp[rp] = '\0';
+    }
+
     srv->active_matches++;
     srv->prepared_matches++;
 
-    char resp[SH_TICKET_MAX_BYTES + 256u];
-    int n = snprintf(
-        resp, sizeof(resp),
-        "{\"ok\":true,\"roomIdx\":%d,\"roomCode\":\"%s\",\"matchId\":%u,"
-        "\"assignmentId\":\"%s\",\"ticket\":\"%s\"}",
-        room_idx, room_code_str, match_id, rm->ticket_claims.assignment_id, ticket);
     send_http_response_ex(srv, idx, 200, "OK", "application/json",
                           "Cache-Control: no-store\r\n",
-                          resp, (size_t)n, false, conn_close_hdr);
+                          resp, rp, false, conn_close_hdr);
+    free(resp);
 }
 
 static void conn_process_http(ShServer *srv, int32_t idx) {
@@ -5875,10 +8060,23 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         return;
     }
 
-    /* Extract path without query string */
+    /* Extract path and query string */
     size_t path_len = target_len;
+    const char *query_ptr = NULL;
+    size_t query_len = 0u;
     const char *qmark = (const char *)memchr(target, '?', target_len);
-    if (qmark) path_len = (size_t)(qmark - target);
+    if (qmark) {
+        path_len = (size_t)(qmark - target);
+        query_ptr = qmark + 1;
+        query_len = target_len - path_len - 1u;
+    }
+    bool has_v_query = false;
+    if (query_ptr && query_len >= 2u) {
+        if ((query_ptr[0] == 'v' && query_ptr[1] == '=') ||
+            memmem(query_ptr, query_len, "&v=", 3u) != NULL) {
+            has_v_query = true;
+        }
+    }
 
     /* Parse headers */
     bool has_upgrade_ws = false;
@@ -5901,6 +8099,8 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
     size_t sfs_len = 0u;
     const char *range_hdr = NULL;
     size_t range_len = 0u;
+    const char *inm_hdr = NULL;
+    size_t inm_len = 0u;
     const char *cookie_hdr = NULL;
     size_t cookie_len = 0u;
     const char *rpc_scope_hdr = NULL;
@@ -5975,6 +8175,9 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
             } else if (klen == 5u && strncasecmp(line, "Range", 5u) == 0) {
                 range_hdr = val;
                 range_len = vlen;
+            } else if (klen == 13u && strncasecmp(line, "If-None-Match", 13u) == 0) {
+                inm_hdr = val;
+                inm_len = vlen;
             } else if (klen == 6u && strncasecmp(line, "Cookie", 6u) == 0) {
                 cookie_hdr = val;
                 cookie_len = vlen;
@@ -6019,15 +8222,21 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         line = next + 2;
     }
 
-    /* Decode & validate URL path (rejecting traversal '..' with 403) */
+    /* Decode & validate URL path (rejecting traversal '..' with 404 for /packs/, 403 otherwise) */
     char clean_path[PATH_MAX];
     if (!sanitize_url_path(target, path_len, clean_path, sizeof(clean_path))) {
         size_t rem = c->rx_len - hdr_total;
         if (rem > 0u) memmove(c->rx_buf, c->rx_buf + hdr_total, rem);
         c->rx_len = rem;
-        const char *fb = "{\"error\":\"forbidden\"}";
-        send_http_response(srv, idx, 403, "Forbidden", "application/json",
-                           is_head ? NULL : fb, strlen(fb), true);
+        if (path_len >= 7u && memcmp(target, "/packs/", 7u) == 0) {
+            const char *nf = "Not Found\n";
+            send_http_response(srv, idx, 404, "Not Found", "text/plain; charset=utf-8",
+                               is_head ? NULL : nf, strlen(nf), true);
+        } else {
+            const char *fb = "{\"error\":\"forbidden\"}";
+            send_http_response(srv, idx, 403, "Forbidden", "application/json",
+                               is_head ? NULL : fb, strlen(fb), true);
+        }
         return;
     }
     size_t clean_len = strlen(clean_path);
@@ -6124,18 +8333,34 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
             }
         }
 
-        /* Extract optional signed identity cookie on /ws for match receipts */
+        /* Extract or issue signed identity cookie on /ws for match receipts */
         bool has_id_sub = false;
+        bool id_fresh = false;
         char id_sub[23];
+        char id_tok[SH_IDENTITY_MAX_LEN + 1u];
         id_sub[0] = '\0';
-        if (is_ws_path && cookie_hdr && cookie_len > 0u) {
-            char ctok[SH_IDENTITY_MAX_LEN + 1u];
-            if (parse_cookie_value(cookie_hdr, cookie_len, "sp_id", ctok, sizeof(ctok)) ||
-                parse_cookie_value(cookie_hdr, cookie_len, "sh_id", ctok, sizeof(ctok))) {
-                ShIdentity vid;
-                if (sh_identity_verify(&srv->id_ring, ctok, strlen(ctok), now_ms, &vid)) {
-                    memcpy(id_sub, vid.sub, 23u);
+        id_tok[0] = '\0';
+        if (is_ws_path) {
+            if (cookie_hdr && cookie_len > 0u) {
+                char ctok[SH_IDENTITY_MAX_LEN + 1u];
+                if (parse_cookie_value(cookie_hdr, cookie_len, "sp_id", ctok, sizeof(ctok)) ||
+                    parse_cookie_value(cookie_hdr, cookie_len, "sh_id", ctok, sizeof(ctok))) {
+                    ShIdentity vid;
+                    if (sh_identity_verify(&srv->id_ring, ctok, strlen(ctok), now_ms, &vid)) {
+                        memcpy(id_sub, vid.sub, 23u);
+                        snprintf(id_tok, sizeof(id_tok), "%s", ctok);
+                        has_id_sub = true;
+                    }
+                }
+            }
+            if (!has_id_sub && srv->id_ring.count > 0u) {
+                ShIdentity nid;
+                if (sh_identity_issue(&srv->id_ring, NULL, now_ms, NULL, &nid)) {
+                    memcpy(id_sub, nid.sub, 23u);
+                    snprintf(id_tok, sizeof(id_tok), "%s", nid.token);
                     has_id_sub = true;
+                    id_fresh = true;
+                    srv->id_issued_cnt++;
                 }
             }
         }
@@ -6188,6 +8413,13 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
             if (n <= 0 || (size_t)(rlen + n) >= sizeof(resp)) { conn_close(srv, idx); return; }
             rlen += n;
         }
+        if (id_fresh && id_tok[0] != '\0') {
+            int n = snprintf(resp + rlen, sizeof(resp) - (size_t)rlen,
+                             "Set-Cookie: sp_id=%s; Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax\r\n",
+                             id_tok);
+            if (n <= 0 || (size_t)(rlen + n) >= sizeof(resp)) { conn_close(srv, idx); return; }
+            rlen += n;
+        }
         if ((size_t)rlen + 2u >= sizeof(resp)) {
             conn_close(srv, idx);
             return;
@@ -6203,7 +8435,14 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         c->state = is_cluster_path ? SH_CONN_CLUSTER : SH_CONN_WS;
         c->is_cluster_game = is_cluster_game;
         c->has_identity = has_id_sub;
-        if (has_id_sub) memcpy(c->identity_sub, id_sub, 23u);
+        c->identity_fresh = id_fresh;
+        if (has_id_sub) {
+            memcpy(c->identity_sub, id_sub, 23u);
+            snprintf(c->identity_tok, sizeof(c->identity_tok), "%s", id_tok);
+        } else {
+            c->identity_tok[0] = '\0';
+        }
+        c->last_netq_ms = -1000000;
         c->alive = true;
         c->close_after_tx = false;
         c->deflate_enabled = deflate_ok;
@@ -6211,8 +8450,7 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         if (has_sel_proto) {
             snprintf(c->subprotocol, sizeof(c->subprotocol), "%s", sel_proto);
         }
-        sh_ratelimit_init(&c->rl, (uint64_t)now_ms,
-                          srv->cfg.has_rate_limit_cfg ? &srv->cfg.rate_limit_cfg : NULL);
+        conn_rl_init(srv, c, now_ms);
 
         if ((is_ws_path || is_cluster_game) && use_lanes) {
             c->use_lanes = true;
@@ -6227,6 +8465,33 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
 
         if (!conn_send_raw(srv, idx, (const uint8_t *)resp, (size_t)rlen)) {
             return;
+        }
+        /* Ingress: open a virtual session on coordinator over /_cluster/link */
+        if (is_ws_path && srv->cfg.role == SH_ROLE_INGRESS && srv->coord_host[0]) {
+            srv_ingress_ensure_coord_link(srv, now_ms);
+            if (srv->coord_link_idx < 0 || !srv->conns[srv->coord_link_idx].active) {
+                conn_send_ws_close(srv, idx, 1013u, "coordinator unavailable");
+                conn_close(srv, idx);
+                return;
+            }
+            char orig_s[256] = "";
+            if (origin_hdr && origin_len > 0u) copy_hdr_val(origin_hdr, origin_len, orig_s, sizeof(orig_s));
+            char raw_id[SH_IDENTITY_MAX_LEN + 1u] = "";
+            if (cookie_hdr && cookie_len > 0u) {
+                if (!parse_cookie_value(cookie_hdr, cookie_len, "sp_id", raw_id, sizeof(raw_id))) {
+                    (void)parse_cookie_value(cookie_hdr, cookie_len, "sh_id", raw_id, sizeof(raw_id));
+                }
+            }
+            if (!raw_id[0] && id_tok[0]) snprintf(raw_id, sizeof(raw_id), "%s", id_tok);
+            const char *open_proto = (strncmp(orig_s, "https://", 8u) == 0) ? "https" : "http";
+            uint8_t obuf[1024];
+            size_t olen = sh_link_encode_open(
+                obuf, sizeof(obuf), c->conn_id,
+                c->remote_ip[0] ? c->remote_ip : "127.0.0.1",
+                orig_s, open_proto, raw_id[0] ? raw_id : NULL);
+            if (olen > 0u) {
+                (void)conn_send_ws_frame(srv, srv->coord_link_idx, SH_WS_OP_BIN, obuf, olen, false);
+            }
         }
         if (c->active && c->rx_len > 0u) {
             conn_process_ws(srv, idx);
@@ -6408,49 +8673,83 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         int64_t now_ms = srv_now_ms();
         ShIdentity prev_id;
         bool has_prev = false;
-        if (cookie_tok[0] != '\0' &&
-            sh_identity_verify(&srv->id_ring, cookie_tok, strlen(cookie_tok), now_ms, &prev_id)) {
-            has_prev = true;
-        } else if (content_len > 0u) {
-            char body_id[SH_IDENTITY_MAX_LEN + 1u];
-            if (js_get_string(body_buf, (size_t)content_len, "id", body_id, sizeof(body_id)) &&
-                body_id[0] != '\0' &&
-                sh_identity_verify(&srv->id_ring, body_id, strlen(body_id), now_ms, &prev_id)) {
+        bool body_had_token = false;
+        if (content_len > 0u) {
+            char body_tok[SH_IDENTITY_MAX_LEN + 1u];
+            if (js_get_string(body_buf, (size_t)content_len, "token", body_tok, sizeof(body_tok))) {
+                body_had_token = true;
+                if (body_tok[0] == '\0' ||
+                    !sh_identity_verify(&srv->id_ring, body_tok, strlen(body_tok), now_ms, &prev_id)) {
+                    const char *bad = "{\"error\":\"invalid token\"}";
+                    send_http_response(srv, idx, 400, "Bad Request", "application/json", bad, strlen(bad), conn_close_hdr);
+                    return;
+                }
+                has_prev = true;
+            } else if (js_get_string(body_buf, (size_t)content_len, "id", body_tok, sizeof(body_tok))) {
+                if (body_tok[0] == '\0' ||
+                    !sh_identity_verify(&srv->id_ring, body_tok, strlen(body_tok), now_ms, &prev_id)) {
+                    const char *bad = "{\"error\":\"invalid token\"}";
+                    send_http_response(srv, idx, 400, "Bad Request", "application/json", bad, strlen(bad), conn_close_hdr);
+                    return;
+                }
                 has_prev = true;
             }
         }
+        if (!has_prev && cookie_tok[0] != '\0' &&
+            sh_identity_verify(&srv->id_ring, cookie_tok, strlen(cookie_tok), now_ms, &prev_id)) {
+            has_prev = true;
+        }
 
+        int64_t issue_ms = (has_prev && now_ms <= prev_id.iat) ? (prev_id.iat + 1) : now_ms;
         ShIdentity issued;
-        if (has_prev && strcmp(prev_id.k, srv->id_ring.gens[0].label) == 0) {
-            issued = prev_id;
-        } else if (!sh_identity_issue(&srv->id_ring, has_prev ? &prev_id : NULL, now_ms, NULL, &issued)) {
+        if (!sh_identity_issue(&srv->id_ring, has_prev ? &prev_id : NULL, issue_ms, NULL, &issued)) {
             const char *err_b = "{\"ok\":false,\"err\":\"identity_issue_failed\"}";
             send_http_response(srv, idx, 500, "Internal Server Error", "application/json",
                                err_b, strlen(err_b), conn_close_hdr);
             return;
         }
+        srv->id_issued_cnt++;
 
         char extra_hdrs[512];
         snprintf(extra_hdrs, sizeof(extra_hdrs),
                  "Cache-Control: no-store\r\n"
-                 "Set-Cookie: sp_id=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000\r\n",
+                 "Set-Cookie: sp_id=%s; Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax\r\n",
                  issued.token);
-        char body_resp[512];
-        int bn = snprintf(body_resp, sizeof(body_resp),
-                          "{\"ok\":true,\"id\":\"%s\",\"sub\":\"%s\"}",
-                          issued.token, issued.sub);
-        send_http_response_ex(srv, idx, 200, "OK", "application/json",
-                              extra_hdrs, body_resp, (size_t)bn, false, conn_close_hdr);
+        if (body_had_token) {
+            send_http_response_ex(srv, idx, 204, "No Content", "application/json",
+                                  extra_hdrs, NULL, 0u, false, conn_close_hdr);
+        } else {
+            char body_resp[512];
+            int bn = snprintf(body_resp, sizeof(body_resp),
+                              "{\"ok\":true,\"token\":\"%s\",\"id\":\"%s\",\"sub\":\"%s\"}",
+                              issued.token, issued.token, issued.sub);
+            send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                                  extra_hdrs, body_resp, (size_t)bn, false, conn_close_hdr);
+        }
         return;
     }
 
-    /* Copy Range header before consuming rx_buf */
+    /* Copy Range, If-None-Match & Cookie headers before consuming rx_buf */
+    char saved_cookie[SH_IDENTITY_MAX_LEN + 64u];
+    saved_cookie[0] = '\0';
+    if (cookie_hdr && cookie_len > 0u) {
+        if (!parse_cookie_value(cookie_hdr, cookie_len, "sp_id", saved_cookie, sizeof(saved_cookie))) {
+            (void)parse_cookie_value(cookie_hdr, cookie_len, "sh_id", saved_cookie, sizeof(saved_cookie));
+        }
+    }
     char saved_range[128];
     size_t saved_range_len = 0u;
     if (range_hdr && range_len > 0u && range_len < sizeof(saved_range)) {
         memcpy(saved_range, range_hdr, range_len);
         saved_range[range_len] = '\0';
         saved_range_len = range_len;
+    }
+    char saved_inm[128];
+    size_t saved_inm_len = 0u;
+    if (inm_hdr && inm_len > 0u && inm_len < sizeof(saved_inm)) {
+        memcpy(saved_inm, inm_hdr, inm_len);
+        saved_inm[inm_len] = '\0';
+        saved_inm_len = inm_len;
     }
 
     /* Consume HTTP header bytes for GET / HEAD requests */
@@ -6475,26 +8774,83 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         bool maint = srv->has_online_limit && srv->online_limit.values.maintenance;
         int32_t max_online = srv->has_online_limit ? srv->online_limit.values.limit : 0;
         const char *btag = (srv->cfg.build_tag && srv->cfg.build_tag[0]) ? srv->cfg.build_tag : "stronghold-c1";
-        char body[1536];
+        const char *van_cs = srv->versions ? sh_versions_vanilla_cs(srv->versions) : SH_LOBBY_VANILLA_CS;
+        char ver_hfrag[512];
+        ver_hfrag[0] = '\0';
+        if (srv->versions && sh_versions_has_non_default(srv->versions)) {
+            uint32_t ver_matches = 0u;
+            for (uint32_t mi = 0; mi < srv->room_match_cap; mi++) {
+                if (!srv->room_matches[mi].lm && !srv->room_matches[mi].remote_match) continue;
+                const ShRoom *mr = sh_lobby_get_room(srv->lobby, (int32_t)mi);
+                if (mr && mr->version_str[0] && strcmp(mr->version_str, SH_LOBBY_DEFAULT_VERSION) != 0) {
+                    ver_matches++;
+                }
+            }
+            char vobj[480];
+            if (sh_versions_emit_health_obj(srv->versions, ver_matches, vobj, sizeof(vobj)) > 0) {
+                snprintf(ver_hfrag, sizeof(ver_hfrag), ",\"versions\":%s", vobj);
+            }
+        }
+        /* Build netq JSON fragment */
+        char netq_frag[1024];
+        {
+            size_t np = 0u;
+            np += (size_t)snprintf(netq_frag + np, sizeof(netq_frag) - np,
+                                   ",\"netq\":{\"reports\":%u,\"groups\":[", srv->netq_reports);
+            for (uint32_t gi = 0u; gi < srv->netq_group_count && np + 128u < sizeof(netq_frag); gi++) {
+                const ShNetQGroup *g = &srv->netq_groups[gi];
+                np += (size_t)snprintf(netq_frag + np, sizeof(netq_frag) - np,
+                                       "%s{\"isp\":\"%s\",\"device\":\"%s\",\"lanes\":%u,\"seconds\":%u,\"reports\":%u}",
+                                       gi ? "," : "", g->isp, g->device, (unsigned)g->lanes, g->seconds, g->reports);
+            }
+            snprintf(netq_frag + np, sizeof(netq_frag) - np, "]}");
+        }
+        /* Build cluster status fragment when running as coordinator */
+        char cluster_frag[512];
+        cluster_frag[0] = '\0';
+        if (srv->cfg.role == SH_ROLE_COORDINATOR) {
+            uint32_t gn_healthy = 0u;
+            for (uint32_t gi = 0u; gi < srv->game_node_count; gi++) {
+                if (srv->game_nodes[gi].healthy) gn_healthy++;
+            }
+            snprintf(cluster_frag, sizeof(cluster_frag),
+                     ",\"cluster\":{\"ingressLinks\":%u,\"gameNodesTotal\":%u,"
+                     "\"gameNodesHealthy\":%u,\"remoteMatches\":%u}",
+                     st.cluster_conns, srv->game_node_count, gn_healthy, srv->remote_matches);
+        }
+        char body[4608];
         int n = snprintf(
             body, sizeof(body),
             "{\"ok\":true,\"version\":1,\"app\":\"0.4.1\",\"role\":\"%s\",\"nodeId\":\"%s\","
             "\"uptimeSec\":%lld,\"uptimeMs\":%lld,\"build\":\"%s\","
+            "\"content\":{\"vanilla\":\"%s\",\"sets\":0}%s%s,"
             "\"engine\":\"stronghold-engine-c\","
             "\"sockets\":%u,\"sessions\":%u,\"online\":%u,\"queued\":%u,"
             "\"rooms\":%u,\"matches\":%u,\"humans\":%u,\"bots\":0,\"spectators\":0,"
             "\"maxRooms\":0,\"activeConns\":%u,\"active_matches\":%u,"
             "\"maintenance\":%s,\"maxOnline\":%d,"
+            "\"limits\":{\"limit\":%d,\"maintenance\":%u},"
+            "\"reconnect\":{\"hello\":{\"resumed\":%u,\"fresh\":%u,\"unknownToken\":%u,\"inUse\":%u},"
+            "\"matchSeats\":{\"afkOnline\":%u,\"afkOffline\":%u,\"kicked\":%u,\"expired\":%u}}%s,"
+            "\"receipts\":{\"identity\":{\"keys\":\"%s\",\"issued\":%u},"
+            "\"receipts\":{\"keys\":\"%s\",\"issued\":%u}},"
             "\"combat\":{\"backend\":\"c23\",\"workers\":%u},"
             "\"trial\":{\"backend\":\"c23\",\"workers\":%u},"
             "\"data_loaded\":%s,\"dataLoaded\":%s,\"persistBackend\":\"%s\","
             "\"stages\":%u,\"chess\":%u}",
             srv_role_str(srv->cfg.role), srv->node_id,
             (long long)up_sec, (long long)st.uptime_ms, btag,
+            van_cs, ver_hfrag, cluster_frag,
             st.ws_conns, st.online, st.online, st.queue_entries,
             st.rooms, st.active_matches, st.active_matches,
             st.active_conns, st.active_matches,
             maint ? "true" : "false", (int)max_online,
+            (int)max_online, maint ? 1u : 0u,
+            srv->hello_resumed, srv->hello_fresh, srv->hello_unknown_token, srv->hello_in_use,
+            srv->dep_afk_online, srv->dep_afk_offline, srv->dep_kicked, srv->dep_expired,
+            netq_frag,
+            srv->id_keys_from_file ? "file" : "ephemeral", srv->id_issued_cnt,
+            srv->rc_keys_from_file ? "file" : "ephemeral", srv->rc_issued_cnt,
             srv->cfg.worker_threads ? srv->cfg.worker_threads : 1u,
             srv->cfg.worker_threads ? srv->cfg.worker_threads : 1u,
             st.data_loaded ? "true" : "false", st.data_loaded ? "true" : "false",
@@ -6565,36 +8921,110 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         return;
     }
 
-    /* ---- 7. GET/HEAD /packs/index.json ---- */
+    /* ---- 7. GET/HEAD /packs/index.json & /packs/<id>/<file> ---- */
     if (clean_len == 17u && memcmp(clean_path, "/packs/index.json", 17u) == 0) {
-        static const char body[] = "{\"version\":1,\"app\":\"0.4.1\",\"packs\":[]}";
+        char pbuf[16384];
+        int32_t pn = sh_packs_emit_index_json(
+            srv->has_public_root ? srv->public_root : NULL,
+            srv->has_packs_root ? srv->packs_root : NULL,
+            pbuf, sizeof(pbuf));
+        const char *body = (pn > 0) ? pbuf : "{\"version\":1,\"app\":\"0.4.1\",\"packs\":[]}";
+        size_t blen = (pn > 0) ? (size_t)pn : strlen(body);
         send_http_response_ex(srv, idx, 200, "OK", "application/json",
                               "Cache-Control: no-store\r\n",
-                              is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
+                              is_head ? NULL : body, blen, false, conn_close_hdr);
+        return;
+    }
+    if (clean_len > 7u && memcmp(clean_path, "/packs/", 7u) == 0) {
+        bool raw_dotdot = (strstr(clean_path, "..") != NULL);
+        const char *rest = clean_path + 7u;
+        const char *slash = strchr(rest, '/');
+        if (!raw_dotdot && slash && slash > rest && (size_t)(slash - rest) < 64u && slash[1] != '\0' && srv->has_packs_root) {
+            char pid[64];
+            memcpy(pid, rest, (size_t)(slash - rest));
+            pid[slash - rest] = '\0';
+            char abs_p[PATH_MAX + 128];
+            if (sh_packs_resolve_file(srv->has_public_root ? srv->public_root : NULL,
+                                      srv->packs_root, pid, slash + 1, abs_p, sizeof(abs_p))) {
+                char rel_p[PATH_MAX];
+                int rn = snprintf(rel_p, sizeof(rel_p), "%s/%s", pid, slash + 1);
+                if (rn > 0 && (size_t)rn < sizeof(rel_p)) {
+                    (void)serve_file_from_root(srv, idx, srv->packs_root, srv->packs_root_len,
+                                               rel_p, is_head,
+                                               saved_range_len ? saved_range : NULL, saved_range_len,
+                                               conn_close_hdr, NULL);
+                    return;
+                }
+            }
+        }
+        const char *nf = "Not Found\n";
+        send_http_response(srv, idx, 404, "Not Found", "text/plain; charset=utf-8",
+                           is_head ? NULL : nf, strlen(nf), conn_close_hdr);
         return;
     }
 
     /* ---- 8. GET/HEAD /plugins/index.json ---- */
     if (clean_len == 19u && memcmp(clean_path, "/plugins/index.json", 19u) == 0) {
-        static const char body[] =
-            "{\"version\":2,\"app\":\"0.4.1\","
-            "\"vanilla\":\"" SH_LOBBY_VANILLA_CS "\","
-            "\"plugins\":[]}";
+        const char *van_cs = srv->versions ? sh_versions_vanilla_cs(srv->versions) : SH_LOBBY_VANILLA_CS;
+        char body[256];
+        int bn = snprintf(body, sizeof(body),
+                          "{\"version\":2,\"app\":\"0.4.1\",\"vanilla\":\"%s\",\"plugins\":[]}",
+                          van_cs);
         send_http_response_ex(srv, idx, 200, "OK", "application/json",
                               "Cache-Control: no-store\r\n",
-                              is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
+                              is_head ? NULL : body, (size_t)(bn > 0 ? bn : 0), false, conn_close_hdr);
+        return;
+    }
+
+    /* ---- 8b. GET/HEAD /cs/<cs16>/<rel> (content manifests & official version bounds) ---- */
+    if (clean_len >= 4u && memcmp(clean_path, "/cs/", 4u) == 0) {
+        const char *p = clean_path + 4u;
+        const char *slash = strchr(p, '/');
+        if (srv->versions && slash && (size_t)(slash - p) == 16u && slash[1] != '\0') {
+            char cs16[17];
+            memcpy(cs16, p, 16u);
+            cs16[16] = '\0';
+            bool hex_ok = true;
+            for (int hi = 0; hi < 16; hi++) {
+                char hc = cs16[hi];
+                if (!((hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'f'))) { hex_ok = false; break; }
+            }
+            const char *rel = slash + 1;
+            const uint8_t *cs_body = NULL;
+            size_t cs_len = 0u;
+            const char *cs_etag = NULL;
+            bool cs_imm = false;
+            if (hex_ok && rel_path_is_safe(rel) &&
+                sh_versions_get_cs_file(srv->versions, cs16, rel, &cs_body, &cs_len, &cs_etag, &cs_imm)) {
+                char extra[256];
+                snprintf(extra, sizeof(extra),
+                         "Cache-Control: %s\r\nETag: %s\r\n",
+                         cs_imm ? "public, max-age=31536000, immutable" : "no-cache",
+                         cs_etag ? cs_etag : "\"cs\"");
+                if (cs_etag && saved_inm_len > 0u && strstr(saved_inm, cs_etag) != NULL) {
+                    send_http_response_ex(srv, idx, 304, "Not Modified", "application/json; charset=utf-8",
+                                          extra, NULL, 0u, false, conn_close_hdr);
+                    return;
+                }
+                send_http_response_ex(srv, idx, 200, "OK", "application/json; charset=utf-8",
+                                      extra, is_head ? NULL : (const char *)cs_body, cs_len,
+                                      false, conn_close_hdr);
+                return;
+            }
+        }
+        const char *nf = "Not Found\n";
+        send_http_response(srv, idx, 404, "Not Found", "text/plain; charset=utf-8",
+                           is_head ? NULL : nf, strlen(nf), conn_close_hdr);
         return;
     }
 
     /* ---- 9. GET/HEAD /data.js ---- */
     if (clean_len == 8u && memcmp(clean_path, "/data.js", 8u) == 0) {
-        static const char body[] =
-            "import { getSimData } from './sim/simdata.js';\n"
-            "export function getData() { return getSimData() || {}; }\n"
-            "export function resetData() {}\n";
+        size_t shim_len = 0u;
+        const char *shim = sh_data_shim_js(&shim_len);
         send_http_response_ex(srv, idx, 200, "OK", "text/javascript; charset=utf-8",
-                              "Cache-Control: no-store\r\n",
-                              is_head ? NULL : body, sizeof(body) - 1u, false, conn_close_hdr);
+                              "Cache-Control: no-cache\r\n",
+                              is_head ? NULL : shim, shim_len, false, conn_close_hdr);
         return;
     }
 
@@ -6649,13 +9079,24 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         const char *rel = clean_path + 6u;
         bool not_found = true;
         if (srv->has_data_root) {
-            if (serve_file_from_root(srv, idx, srv->data_root, srv->data_root_len,
-                                     rel, is_head,
-                                     saved_range_len ? saved_range : NULL, saved_range_len,
-                                     conn_close_hdr, &not_found)) {
-                return;
+            /* Enforce official version directory gating under data/versions/ */
+            bool allowed = true;
+            if (srv->versions && rel_path_is_safe(rel)) {
+                char probe[PATH_MAX];
+                int pn = snprintf(probe, sizeof(probe), "%s/%s", srv->data_root, rel);
+                if (pn > 0 && (size_t)pn < sizeof(probe)) {
+                    allowed = sh_versions_data_path_allowed(srv->versions, probe);
+                }
             }
-            if (!not_found) return;
+            if (allowed) {
+                if (serve_file_from_root_ex(srv, idx, srv->data_root, srv->data_root_len,
+                                            rel, is_head,
+                                            saved_range_len ? saved_range : NULL, saved_range_len,
+                                            conn_close_hdr, &not_found, has_v_query)) {
+                    return;
+                }
+                if (!not_found) return;
+            }
         }
         if (strcmp(rel, "local-assets.json") == 0 ||
             strcmp(rel, "local-fx.json") == 0 ||
@@ -6708,6 +9149,13 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         return;
     }
 
+    /* ---- 14b. GET/HEAD /api/identity -> 405 Method Not Allowed ---- */
+    if (clean_len == 13u && memcmp(clean_path, "/api/identity", 13u) == 0) {
+        send_http_response(srv, idx, 405, "Method Not Allowed", "text/plain",
+                           is_head ? NULL : "Method Not Allowed", 18u, conn_close_hdr);
+        return;
+    }
+
     /* ---- 15. GET/HEAD / or /<path> from public_dir (with /assets/~hex/ & /fonts/~hex/ strip) ---- */
     if (!srv->has_public_root) {
         const char *nf = "Not Found\n";
@@ -6717,8 +9165,36 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
     }
 
     char pub_rel[PATH_MAX];
-    if (clean_len == 1u && clean_path[0] == '/') {
-        snprintf(pub_rel, sizeof(pub_rel), "index.html");
+    bool pub_imm = false;
+    char page_cookie_hdr[SH_IDENTITY_MAX_LEN + 128u];
+    page_cookie_hdr[0] = '\0';
+    if ((clean_len == 1u && clean_path[0] == '/') ||
+        (clean_len == 11u && memcmp(clean_path, "/index.html", 11u) == 0)) {
+        if (srv->id_ring.count > 0u) {
+            int64_t now_ms = srv_now_ms();
+            ShIdentity prev_id, issued;
+            bool has_prev = (saved_cookie[0] != '\0' &&
+                             sh_identity_verify(&srv->id_ring, saved_cookie, strlen(saved_cookie), now_ms, &prev_id));
+            int64_t issue_ms = (has_prev && now_ms <= prev_id.iat) ? (prev_id.iat + 1) : now_ms;
+            if (sh_identity_issue(&srv->id_ring, has_prev ? &prev_id : NULL, issue_ms, NULL, &issued)) {
+                srv->id_issued_cnt++;
+                snprintf(page_cookie_hdr, sizeof(page_cookie_hdr),
+                         "Set-Cookie: sp_id=%s; Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax\r\n",
+                         issued.token);
+            }
+        }
+        if (srv->cfg.client_build_mode) {
+            char bprobe[PATH_MAX];
+            struct stat bst;
+            if (snprintf(bprobe, sizeof(bprobe), "%s/build/index.html", srv->public_root) > 0 &&
+                stat(bprobe, &bst) == 0 && S_ISREG(bst.st_mode)) {
+                snprintf(pub_rel, sizeof(pub_rel), "build/index.html");
+            } else {
+                snprintf(pub_rel, sizeof(pub_rel), "index.html");
+            }
+        } else {
+            snprintf(pub_rel, sizeof(pub_rel), "index.html");
+        }
     } else if (clean_len > 26u && memcmp(clean_path, "/assets/", 8u) == 0 &&
                has_hex16_bust_prefix(clean_path + 8u)) {
         snprintf(pub_rel, sizeof(pub_rel), "assets/%s", clean_path + 26u);
@@ -6727,12 +9203,16 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
         snprintf(pub_rel, sizeof(pub_rel), "fonts/%s", clean_path + 25u);
     } else {
         snprintf(pub_rel, sizeof(pub_rel), "%s", clean_path + 1u);
+        if (clean_len > 14u && memcmp(clean_path, "/build/assets/", 14u) == 0) {
+            pub_imm = true;
+        }
     }
 
-    (void)serve_file_from_root(srv, idx, srv->public_root, srv->public_root_len,
-                               pub_rel, is_head,
-                               saved_range_len ? saved_range : NULL, saved_range_len,
-                               conn_close_hdr, NULL);
+    (void)serve_file_from_root_hdr(srv, idx, srv->public_root, srv->public_root_len,
+                                   pub_rel, is_head,
+                                   saved_range_len ? saved_range : NULL, saved_range_len,
+                                   conn_close_hdr, NULL, pub_imm,
+                                   page_cookie_hdr[0] ? page_cookie_hdr : NULL);
 }
 
 /* =========================================================================
@@ -6742,6 +9222,9 @@ static void conn_process_http(ShServer *srv, int32_t idx) {
 static bool rx_buf_ensure(ShServer *srv, ShConn *c, size_t min_free) {
     if (c->rx_cap - c->rx_len >= min_free) return true;
     size_t max_rx = srv->cfg.ws_max_payload + 32u;
+    if (c->state == SH_CONN_CLUSTER || c->state == SH_CONN_COORD_LINK || c->state == SH_CONN_GAME_LINK) {
+        if (SH_LINK_MAX_FRAME + 64u > max_rx) max_rx = SH_LINK_MAX_FRAME + 64u;
+    }
     if (c->state == SH_CONN_HTTP && c->http_max_rx > max_rx) {
         max_rx = c->http_max_rx;
     }
@@ -6782,7 +9265,7 @@ static void conn_handle_read(ShServer *srv, int32_t idx) {
             srv->stats.rx_bytes += (size_t)n;
             if (c->state == SH_CONN_HTTP) {
                 conn_process_http(srv, idx);
-            } else if (c->state == SH_CONN_WS || c->state == SH_CONN_CLUSTER) {
+            } else if (conn_is_ws_like(c->state)) {
                 conn_process_ws(srv, idx);
             }
         } else if (n == 0) {
@@ -6832,7 +9315,12 @@ static void srv_accept_all(ShServer *srv) {
         c->hb_prev = -1;
         c->hb_next = -1;
         c->session_idx = -1;
+        c->link_parent_idx = -1;
+        c->game_conn_idx = -1;
         c->addr_hash = srv_hash_u32(peer.sin_addr.s_addr);
+        if (!inet_ntop(AF_INET, &peer.sin_addr, c->remote_ip, sizeof(c->remote_ip))) {
+            snprintf(c->remote_ip, sizeof(c->remote_ip), "127.0.0.1");
+        }
 
         c->rx_buf = slab_alloc(&srv->rx_slab);
         c->rx_cap = c->rx_buf ? SH_SRV_RX_SLAB_BYTES : 0u;
@@ -6879,9 +9367,12 @@ static void srv_on_timer_tick(ShServer *srv) {
 
     int64_t now_ms = srv_now_ms();
 
-    /* 0. OnlineLimit hot-reload check (internally throttled to 5s poll_ms) */
+    /* 0. OnlineLimit hot-reload check & Ingress coordinator link maintenance */
     if (srv->has_online_limit) {
-        (void)sh_online_limit_poll(&srv->online_limit, now_ms, false);
+        srv_sync_maintenance(srv, now_ms, false);
+    }
+    if (srv->cfg.role == SH_ROLE_INGRESS) {
+        srv_ingress_ensure_coord_link(srv, now_ms);
     }
 
     /* 1. 30-slice round-robin heartbeat wheel: ping 1/30th of active WS sockets per tick */
@@ -6916,6 +9407,18 @@ static void srv_on_timer_tick(ShServer *srv) {
         }
     }
     (void)sh_mm_sweep(srv->mm, now_ms);
+
+    /* Sweep expired official version switch votes */
+    {
+        int32_t vexp[32];
+        uint32_t nvexp = sh_lobby_sweep_version_votes(srv->lobby, now_ms, vexp, 32u);
+        for (uint32_t i = 0; i < nvexp; i++) {
+            broadcast_room_state(srv, vexp[i], now_ms);
+            static const char exp_n[] =
+                "{\"t\":\"m.toast\",\"text\":\"\xe5\x88\x87\xe6\x8d\xa2\xe7\x89\x88\xe6\x9c\xac\xe6\x8a\x95\xe7\xa5\xa8\xe5\xb7\xb2\xe8\xb6\x85\xe6\x97\xb6\xef\xbc\x8c\xe5\x90\x8c\xe7\x9b\x9f\xe7\x89\x88\xe6\x9c\xac\xe6\x9c\xaa\xe6\x94\xb9\xe5\x8f\x98\",\"kind\":\"warn\"}";
+            broadcast_room_text(srv, vexp[i], exp_n, sizeof(exp_n) - 1u);
+        }
+    }
 
     /* 3. 1 Hz Presence slice broadcast (single-buffer encoded once) */
     int32_t sidxs[SH_PRESENCE_SLICE];
@@ -6963,6 +9466,24 @@ static void srv_on_match_tick(ShServer *srv) {
         ShMatchEmitCtx ectx = { .srv = srv, .rm = rm };
         sh_live_match_tick(rm->lm, now_ms, match_emit_cb, &ectx);
         srv_persist_match_checkpoint(srv, rm);
+
+        /* Reconcile AI takeover votes if phase left PREP or vote expired */
+        ShRoom *rr = (ShRoom *)sh_lobby_get_room(srv->lobby, (int32_t)ridx);
+        if (rr && rr->ai_takeover) {
+            bool dropped = false;
+            for (uint32_t vi = 0u; vi < SH_AI_TAKEOVER_MAX_VOTES; vi++) {
+                ShAiTakeoverVote *v = &rr->ai_takeover_votes[vi];
+                if (!v->active) continue;
+                if (rm->lm->phase != SH_PHASE_PREP || rm->lm->round != v->round || now_ms >= v->expires_ms) {
+                    v->active = 0u;
+                    dropped = true;
+                }
+            }
+            if (dropped) {
+                rr->dirty_gen++;
+                broadcast_room_state(srv, (int32_t)ridx, now_ms);
+            }
+        }
 
         if (rm->lm && (rm->lm->phase == SH_PHASE_ENDED ||
                        (rm->lm->phase == SH_PHASE_RESULT && rm->lm->result_emitted))) {
@@ -7034,6 +9555,7 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
     srv->timer_fd = -1;
     srv->match_timer_fd = -1;
     srv->wakeup_fd = -1;
+    srv->coord_link_idx = -1;
     srv->started_mono_ms = srv_mono_ms();
     atomic_init(&srv->stop_flag, false);
     atomic_init(&srv->force_limit_poll, false);
@@ -7042,22 +9564,44 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
     const char *nid = (srv->cfg.node_id && srv->cfg.node_id[0] != '\0') ? srv->cfg.node_id : "node-1";
     snprintf(srv->node_id, sizeof(srv->node_id), "%s", nid);
 
-    if (!srv_init_keyring(&srv->id_ring, srv->cfg.identity_secret, "k1") ||
-        !srv_init_keyring(&srv->rc_ring, srv->cfg.result_secret, "r1")) {
+    if (!srv_init_keyring_ex(&srv->id_ring, srv->cfg.identity_key_file, srv->cfg.identity_secret, "k1", &srv->id_keys_from_file) ||
+        !srv_init_keyring_ex(&srv->rc_ring, srv->cfg.result_key_file, srv->cfg.result_secret, "r1", &srv->rc_keys_from_file)) {
         sh_server_destroy(srv);
         return NULL;
     }
+    if (srv->cfg.owner_file && srv->cfg.owner_file[0] != '\0') {
+        srv_load_owner_file(srv, srv->cfg.owner_file);
+    }
 
-    if (srv->cfg.cluster_secret && srv->cfg.cluster_secret[0] != '\0') {
-        size_t slen = strlen(srv->cfg.cluster_secret);
+    char secret_file_buf[512];
+    secret_file_buf[0] = '\0';
+    const char *csec = srv->cfg.cluster_secret;
+    if ((!csec || !csec[0]) && srv->cfg.cluster_secret_file && srv->cfg.cluster_secret_file[0]) {
+        FILE *sf = fopen(srv->cfg.cluster_secret_file, "rb");
+        if (sf) {
+            size_t nr = fread(secret_file_buf, 1u, sizeof(secret_file_buf) - 1u, sf);
+            fclose(sf);
+            secret_file_buf[nr] = '\0';
+            while (nr > 0u && (secret_file_buf[nr - 1u] == '\n' || secret_file_buf[nr - 1u] == '\r' ||
+                               secret_file_buf[nr - 1u] == ' ' || secret_file_buf[nr - 1u] == '\t')) {
+                secret_file_buf[--nr] = '\0';
+            }
+            if (nr > 0u) csec = secret_file_buf;
+        }
+    }
+
+    if (csec && csec[0] != '\0') {
+        size_t slen = strlen(csec);
         uint8_t derived[SH_SHA256_DIGEST_SIZE];
-        const uint8_t *ckey = (const uint8_t *)srv->cfg.cluster_secret;
+        const uint8_t *ckey = (const uint8_t *)csec;
         size_t ckey_len = slen;
-        if (slen < SH_SHA256_DIGEST_SIZE) {
-            sh_sha256((const uint8_t *)srv->cfg.cluster_secret, slen, derived);
+        if (slen < SH_SHA256_DIGEST_SIZE || slen > SH_SHA256_BLOCK_SIZE) {
+            sh_sha256((const uint8_t *)csec, slen, derived);
             ckey = derived;
             ckey_len = sizeof(derived);
         }
+        memcpy(srv->cluster_key, ckey, ckey_len);
+        srv->cluster_key_len = ckey_len;
         if (!sh_ticket_authority_init(&srv->ticket_auth, ckey, ckey_len, NULL,
                                       SH_TICKET_DEFAULT_TTL_MS, SH_TICKET_MAX_FUTURE_SKEW_MS) ||
             !sh_rpc_auth_init(&srv->rpc_auth, ckey, ckey_len, srv->node_id,
@@ -7065,11 +9609,73 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
                               SH_NONCE_DEFAULT_CAPACITY) ||
             !sh_link_auth_init(&srv->link_auth, ckey, ckey_len, srv->node_id,
                                SH_RPC_DEFAULT_MAX_AGE_MS, SH_RPC_DEFAULT_MAX_FUTURE_MS,
-                               SH_NONCE_DEFAULT_CAPACITY)) {
+                               SH_NONCE_DEFAULT_CAPACITY) ||
+            !sh_link_auth_init(&srv->coord_link_auth, ckey, ckey_len, "coordinator",
+                               SH_RPC_DEFAULT_MAX_AGE_MS, SH_RPC_DEFAULT_MAX_FUTURE_MS,
+                               SH_NONCE_DEFAULT_CAPACITY) ||
+            !sh_rpc_auth_init(&srv->coord_rpc_auth, ckey, ckey_len, "coordinator",
+                              SH_RPC_DEFAULT_MAX_AGE_MS, SH_RPC_DEFAULT_MAX_FUTURE_MS,
+                              SH_NONCE_DEFAULT_CAPACITY)) {
             sh_server_destroy(srv);
             return NULL;
         }
         srv->has_cluster_auth = true;
+    }
+
+    /* Parse coordinator host:port (for ingress & game-node roles) */
+    if (srv->cfg.coordinator_host && srv->cfg.coordinator_host[0]) {
+        const char *ch = srv->cfg.coordinator_host;
+        const char *colon = strchr(ch, ':');
+        if (colon && colon > ch) {
+            size_t hl = (size_t)(colon - ch);
+            if (hl >= sizeof(srv->coord_host)) hl = sizeof(srv->coord_host) - 1u;
+            memcpy(srv->coord_host, ch, hl);
+            srv->coord_host[hl] = '\0';
+            unsigned long p = strtoul(colon + 1, NULL, 10);
+            srv->coord_port = (p > 0ul && p <= 65535ul) ? (uint16_t)p : 3000u;
+        } else {
+            snprintf(srv->coord_host, sizeof(srv->coord_host), "%s", ch);
+            srv->coord_port = srv->cfg.coordinator_port ? srv->cfg.coordinator_port : 3000u;
+        }
+    }
+
+    /* Parse game_nodes CSV: id1=host1:port1,id2=host2:port2,... (for coordinator role) */
+    if (srv->cfg.game_nodes_csv && srv->cfg.game_nodes_csv[0] && srv->has_cluster_auth) {
+        const char *p = srv->cfg.game_nodes_csv;
+        while (*p && srv->game_node_count < SH_CPROXY_MAX_NODES) {
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            const char *comma = strchr(p, ',');
+            size_t tlen = comma ? (size_t)(comma - p) : strlen(p);
+            if (tlen > 0u && tlen < 256u) {
+                char entry[256];
+                memcpy(entry, p, tlen);
+                entry[tlen] = '\0';
+                char *eq = strchr(entry, '=');
+                char *hp = eq ? (eq + 1) : entry;
+                if (eq) *eq = '\0';
+                char *col = strrchr(hp, ':');
+                if (col && col > hp) {
+                    *col = '\0';
+                    unsigned long port = strtoul(col + 1, NULL, 10);
+                    if (port > 0ul && port <= 65535ul) {
+                        ShClusterNode *gn = &srv->game_nodes[srv->game_node_count];
+                        memset(gn, 0, sizeof(*gn));
+                        gn->kind = SH_CNODE_GAME_NODE;
+                        snprintf(gn->node_id, sizeof(gn->node_id), "%.127s", eq ? entry : hp);
+                        snprintf(gn->host, sizeof(gn->host), "%.127s", hp);
+                        gn->port = (uint16_t)port;
+                        gn->healthy = true;
+                        if (sh_rpc_auth_init(&gn->rpc_auth, srv->cluster_key, srv->cluster_key_len,
+                                             gn->node_id, SH_RPC_DEFAULT_MAX_AGE_MS,
+                                             SH_RPC_DEFAULT_MAX_FUTURE_MS, SH_NONCE_DEFAULT_CAPACITY)) {
+                            srv->game_node_count++;
+                        }
+                    }
+                }
+            }
+            p = comma ? (comma + 1) : (p + tlen);
+        }
     }
 
     if (srv->cfg.limit_file && srv->cfg.limit_file[0] != '\0') {
@@ -7080,13 +9686,32 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
         }
         srv->has_online_limit = true;
         (void)sh_online_limit_poll(&srv->online_limit, srv_now_ms(), true);
+        srv->last_maintenance = srv->online_limit.values.maintenance;
     }
 
     if ((srv->cfg.redis_url && srv->cfg.redis_url[0] != '\0') ||
         (srv->cfg.disk_persist_dir && srv->cfg.disk_persist_dir[0] != '\0')) {
+        char redis_url_auth[512];
+        const char *eff_redis = srv->cfg.redis_url;
+        if (eff_redis && eff_redis[0] &&
+            srv->cfg.redis_password_file && srv->cfg.redis_password_file[0] &&
+            strncmp(eff_redis, "redis://", 8u) == 0 && strchr(eff_redis + 8u, '@') == NULL) {
+            FILE *pf = fopen(srv->cfg.redis_password_file, "rb");
+            if (pf) {
+                char pass[256];
+                size_t nr = fread(pass, 1u, sizeof(pass) - 1u, pf);
+                fclose(pf);
+                pass[nr] = '\0';
+                while (nr > 0u && (pass[nr - 1u] == '\n' || pass[nr - 1u] == '\r')) pass[--nr] = '\0';
+                if (nr > 0u &&
+                    snprintf(redis_url_auth, sizeof(redis_url_auth), "redis://:%s@%s", pass, eff_redis + 8u) > 0) {
+                    eff_redis = redis_url_auth;
+                }
+            }
+        }
         ShPersisterConfig pcfg;
         sh_persister_config_default(&pcfg);
-        pcfg.redis_url = srv->cfg.redis_url;
+        pcfg.redis_url = eff_redis;
         pcfg.disk_dir = srv->cfg.disk_persist_dir;
         pcfg.fallback_to_disk = true;
         srv->persister = sh_persister_create(&pcfg);
@@ -7124,6 +9749,12 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
         srv->has_sim_root = resolve_dir_root(srv->cfg.sim_dir, srv->sim_root, &srv->sim_root_len);
     } else if (srv->has_repo_root) {
         srv->has_sim_root = resolve_repo_subdir(srv->repo_root, "server/sim", srv->sim_root, &srv->sim_root_len);
+    }
+
+    if (srv->cfg.packs_dir && srv->cfg.packs_dir[0]) {
+        srv->has_packs_root = resolve_dir_root(srv->cfg.packs_dir, srv->packs_root, &srv->packs_root_len);
+    } else if (srv->has_repo_root) {
+        srv->has_packs_root = resolve_repo_subdir(srv->repo_root, "packs", srv->packs_root, &srv->packs_root_len);
     }
 
     srv->max_conns = srv->cfg.max_conns;
@@ -7175,10 +9806,28 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
     if (srv->cfg.has_lobby_caps) {
         sh_lobby_set_caps(srv->lobby, &srv->cfg.lobby_caps);
     }
+    if (srv->has_online_limit) {
+        ShLobbyCaps caps = srv->cfg.has_lobby_caps ? srv->cfg.lobby_caps : (ShLobbyCaps){0};
+        if (srv->online_limit.values.limit > 0) caps.online_limit = (uint32_t)srv->online_limit.values.limit;
+        caps.maintenance = srv->last_maintenance ? 1u : 0u;
+        sh_lobby_set_caps(srv->lobby, &caps);
+    }
 
     if (!srv_init_game_data(srv)) {
         sh_server_destroy(srv);
         return NULL;
+    }
+
+    srv->versions = sh_versions_create(
+        srv->has_data_root ? srv->data_root : srv->cfg.data_dir,
+        srv->has_shared_root ? srv->shared_root : srv->cfg.shared_dir,
+        srv->has_sim_root ? srv->sim_root : srv->cfg.sim_dir,
+        srv->cfg.versions_csv,
+        srv->cfg.version_default,
+        srv->ds);
+    if (srv->versions) {
+        sh_lobby_set_versions(srv->lobby, srv->versions,
+                              srv->cfg.version_vote_ms, srv->cfg.version_retry_ms);
     }
 
     int32_t pool_threads = (srv->cfg.worker_threads > 0u) ? (int32_t)srv->cfg.worker_threads : 1;
@@ -7271,6 +9920,20 @@ SH_API void sh_server_destroy(ShServer *srv) {
         sh_pool_destroy(srv->battle_pool);
         srv->battle_pool = NULL;
     }
+    for (uint32_t i = 0; i < SH_OFFICIAL_VERSION_COUNT; i++) {
+        if (srv->ver_bundles[i]) {
+            srv_version_bundle_destroy(srv->ver_bundles[i]);
+            srv->ver_bundles[i] = NULL;
+        }
+        if (srv->settings_cats[i]) {
+            sh_settings_catalog_destroy(srv->settings_cats[i]);
+            srv->settings_cats[i] = NULL;
+        }
+    }
+    if (srv->versions) {
+        sh_versions_destroy(srv->versions);
+        srv->versions = NULL;
+    }
     srv_destroy_game_data(srv);
 
     slab_destroy(&srv->rx_slab);
@@ -7283,6 +9946,12 @@ SH_API void sh_server_destroy(ShServer *srv) {
     if (srv->has_cluster_auth) {
         sh_rpc_auth_destroy(&srv->rpc_auth);
         sh_link_auth_destroy(&srv->link_auth);
+        sh_link_auth_destroy(&srv->coord_link_auth);
+        sh_rpc_auth_destroy(&srv->coord_rpc_auth);
+        for (uint32_t gi = 0u; gi < srv->game_node_count; gi++) {
+            sh_rpc_auth_destroy(&srv->game_nodes[gi].rpc_auth);
+        }
+        srv->game_node_count = 0u;
         srv->has_cluster_auth = false;
     }
     if (srv->persister) {
@@ -7524,7 +10193,7 @@ SH_API bool sh_server_send_text(
     if (!srv || conn_id == 0u || conn_id > srv->max_conns || (!utf8 && len > 0u)) return false;
     int32_t idx = (int32_t)(conn_id - 1u);
     ShConn *c = &srv->conns[idx];
-    if (c->active && c->state == SH_CONN_WS && c->deflate_enabled &&
+    if (c->active && c->state == SH_CONN_WS && !c->is_virtual && c->deflate_enabled &&
         len > 0u && ws_json_should_compress(utf8, len)) {
         ShWsDeflateCtx *dctx = srv_get_deflate_ctx(srv, c->deflate_srv_wb);
         size_t need_comp = len + 128u;
@@ -7550,12 +10219,20 @@ SH_API uint32_t sh_server_broadcast_text(
     bool compressible = (len > 0u) && ws_json_should_compress(utf8, len);
     bool need_plain = false;
     uint32_t wb_mask = 0u;
+    uint32_t sent = 0u;
 
     for (uint32_t i = 0; i < count; i++) {
         uint32_t cid = conn_ids[i];
         if (cid == 0u || cid > srv->max_conns) continue;
         const ShConn *c = &srv->conns[cid - 1u];
         if (!c->active || (c->state != SH_CONN_WS && c->state != SH_CONN_CLUSTER)) continue;
+        if (c->is_virtual) {
+            if (conn_send_ws_frame(srv, (int32_t)(cid - 1u), SH_WS_OP_TEXT,
+                                   (const uint8_t *)utf8, len, droppable_snap)) {
+                sent++;
+            }
+            continue;
+        }
         if (compressible && c->state == SH_CONN_WS && c->deflate_enabled) {
             uint8_t wb = c->deflate_srv_wb;
             if (wb < SH_DEFLATE_MIN_WINDOW_BITS || wb > SH_DEFLATE_MAX_WINDOW_BITS) {
@@ -7567,13 +10244,12 @@ SH_API uint32_t sh_server_broadcast_text(
         }
     }
 
-    uint32_t sent = 0u;
     size_t plain_frame_len = 0u;
 
     /* Encode plain RFC 6455 TEXT frame ONCE if any plain recipient exists */
     if (need_plain) {
         size_t need = len + SH_WS_MAX_HEADER_LEN;
-        if (!srv_ensure_u8_buf(&srv->bcast_buf, &srv->bcast_cap, need)) return 0u;
+        if (!srv_ensure_u8_buf(&srv->bcast_buf, &srv->bcast_cap, need)) return sent;
         plain_frame_len = sh_ws_frame_encode(
             srv->bcast_buf, srv->bcast_cap, SH_WS_OP_TEXT, true, false,
             (const uint8_t *)utf8, len);
@@ -7583,7 +10259,7 @@ SH_API uint32_t sh_server_broadcast_text(
                 if (cid == 0u || cid > srv->max_conns) continue;
                 int32_t idx = (int32_t)(cid - 1u);
                 const ShConn *c = &srv->conns[idx];
-                if (!c->active) continue;
+                if (!c->active || c->is_virtual) continue;
                 if (compressible && c->state == SH_CONN_WS && c->deflate_enabled) continue;
                 if (conn_send_preencoded_ws(srv, idx, srv->bcast_buf, plain_frame_len, droppable_snap)) {
                     sent++;
@@ -7612,7 +10288,7 @@ SH_API uint32_t sh_server_broadcast_text(
                 if (cid == 0u || cid > srv->max_conns) continue;
                 int32_t idx = (int32_t)(cid - 1u);
                 const ShConn *c = &srv->conns[idx];
-                if (!c->active || c->state != SH_CONN_WS || !c->deflate_enabled) continue;
+                if (!c->active || c->is_virtual || c->state != SH_CONN_WS || !c->deflate_enabled) continue;
                 uint8_t cwb = c->deflate_srv_wb;
                 if (cwb < SH_DEFLATE_MIN_WINDOW_BITS || cwb > SH_DEFLATE_MAX_WINDOW_BITS) {
                     cwb = SH_DEFLATE_MAX_WINDOW_BITS;

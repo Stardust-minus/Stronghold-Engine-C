@@ -104,6 +104,8 @@ CORE_SRCS=(
   src/core/match_rules_ext.c
   src/core/live_match.c
   src/core/crypto_sha256.c
+  src/core/versions.c
+  src/core/settings_val.c
   src/core/cluster_ops.c
   src/core/persist_redis.c
 )

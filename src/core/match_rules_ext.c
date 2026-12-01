@@ -1657,6 +1657,7 @@ static void mr_load_bands_json(ShMatchRulesCatalog *cat, const char *dir) {
         memset(b, 0, sizeof(*b));
         mr_copy_cstr(b->band_id, sizeof(b->band_id), mrj_str(&a, mrj_get(&a, vi, "bandId"), a.strs + pr->key_off));
         mr_copy_cstr(b->name, sizeof(b->name), mrj_str(&a, mrj_get(&a, vi, "name"), b->band_id));
+        mr_copy_cstr(b->icon_id, sizeof(b->icon_id), mrj_str(&a, mrj_get(&a, vi, "iconId"), ""));
         mr_copy_cstr(b->effect_id, sizeof(b->effect_id), mrj_str(&a, mrj_get(&a, vi, "effectId"), ""));
         mr_copy_cstr(b->effect_name, sizeof(b->effect_name), mrj_str(&a, mrj_get(&a, vi, "effectName"), ""));
         mr_copy_cstr(b->desc, sizeof(b->desc), mrj_str(&a, mrj_get(&a, vi, "desc"), ""));
@@ -1688,8 +1689,10 @@ static void mr_load_bands_json(ShMatchRulesCatalog *cat, const char *dir) {
                                  strcmp(tt, "SHOP_SLOT") == 0 ? SH_BAND_TGT_SHOP_SLOT :
                                  strcmp(tt, "MAP_TILE") == 0 ? SH_BAND_TGT_MAP_TILE : SH_BAND_TGT_NO_TARGET;
                 mr_copy_cstr(s->target_filter, sizeof(s->target_filter), mrj_str(&a, mrj_get(&a, si, "targetFilterType"), ""));
+                mr_copy_cstr(s->target_tip, sizeof(s->target_tip), mrj_str(&a, mrj_get(&a, si, "targetTip"), ""));
                 s->unusable_at_special_recruit = mrj_bool(mrj_get(&a, si, "unusableAtSpecialRecruit"), false);
                 mr_copy_cstr(s->desc, sizeof(s->desc), mrj_str(&a, mrj_get(&a, si, "desc"), ""));
+                mr_copy_cstr(s->desc_raw, sizeof(s->desc_raw), mrj_str(&a, mrj_get(&a, si, "descRaw"), s->desc));
                 uint32_t up = mrj_get_idx(&a, si, "unlockParam");
                 if (up != UINT32_MAX && a.vals[up].type == MRJ_ARR) {
                     const MrJVal *ua = &a.vals[up];
@@ -4021,6 +4024,10 @@ SH_API int32_t sh_band_command_targets(const ShMatchRulesRuntime *rt, int32_t se
         bool need_non_gold = false;
         for (int32_t i = 0; i < sk->buff_count; i++) {
             if (strcmp(sk->buffs[i].key, "skill_upgrade_char") == 0) need_non_gold = true;
+            if (strcmp(sk->buffs[i].key, "skill_mark_char_inst_tag") == 0 &&
+                strcmp(mr_bb_str(sk->buffs[i].bb_str, sk->buffs[i].bb_str_count, "cond", ""), "gold") == 0) {
+                need_non_gold = true;
+            }
         }
         for (int32_t i = 0; i < SH_MATCH_BOARD_SLOTS && cnt < max_targets; i++) {
             if (pl->board[i].active && pl->board[i].kind == SH_PIECE_CHESS) {
@@ -4179,6 +4186,35 @@ SH_API ShMatchErr sh_band_use_command(ShMatchRulesRuntime *rt, int32_t seat,
                 int32_t cid = mr_roll_chess_filtered(rt, pl->level, 0, bond, -1);
                 if (cid >= 0) mr_grant_chess(rt, seat, cid, false);
             }
+        } else if (strcmp(bf->key, "skill_mark_char_inst_tag") == 0 && piece) {
+            if (st->mark_count < SH_RULES_MAX_MARKS) {
+                ShCommandMark *mk = &st->marks[st->mark_count++];
+                memset(mk, 0, sizeof(*mk));
+                mk->id = ++rt->next_effect_uid;
+                mk->round = rt->match->round;
+                mk->uid = piece->uid;
+                mr_copy_cstr(mk->tag, sizeof(mk->tag), mr_bb_str(bf->bb_str, bf->bb_str_count, "tag", ""));
+            }
+        } else if ((strcmp(bf->key, "skill_mark_pos_grow_use_cnt") == 0 ||
+                    strcmp(bf->key, "skill_mark_pos_tag") == 0) && target) {
+            if (st->mark_count < SH_RULES_MAX_MARKS) {
+                ShCommandMark *mk = &st->marks[st->mark_count++];
+                memset(mk, 0, sizeof(*mk));
+                mk->id = ++rt->next_effect_uid;
+                mk->round = rt->match->round;
+                mk->row = target->row;
+                mk->col = target->col;
+                mr_copy_cstr(mk->tag, sizeof(mk->tag), mr_bb_str(bf->bb_str, bf->bb_str_count, "tag", ""));
+            }
+        } else if (strcmp(bf->key, "skill_transform_char_same_tier") == 0 && target &&
+                   target->slot >= 0 && target->slot < SH_MATCH_SHOP_SLOTS) {
+            ShShopSlot *sl = &pl->shop[target->slot];
+            if (sl->kind == SH_SLOT_CHESS && !sl->bought && sl->chess_idx >= 0 &&
+                rt->match->catalog && sl->chess_idx < rt->match->catalog->num_chess) {
+                int32_t tier = rt->match->catalog->chess[sl->chess_idx].tier;
+                int32_t repl = mr_roll_chess_filtered(rt, pl->level, tier, NULL, sl->chess_idx);
+                if (repl >= 0) sl->chess_idx = repl;
+            }
         } else if (strcmp(bf->key, "skill_cost_grow_per_use") == 0) {
             rec->current_cost += (int32_t)mr_bb_num(bf->bb, bf->bb_count, "count", 1);
         } else if (strcmp(bf->key, "skill_cost_round_grow_reset_on_use") == 0 ||
@@ -4252,6 +4288,166 @@ SH_API ShMatchErr sh_band_pick_command_draft(ShMatchRulesRuntime *rt, int32_t se
     st->command.draft_count--;
     sh_band_sync_command(rt, seat);
     return SH_MATCH_OK;
+}
+
+static const ShBandRuleDef *mr_find_skill_owner_band(const ShMatchRulesCatalog *cat, const char *effect_id) {
+    if (!cat || !effect_id || !*effect_id) return NULL;
+    for (int32_t i = 0; i < cat->band_count; i++) {
+        for (int32_t j = 0; j < cat->bands[i].skill_count; j++) {
+            if (strcmp(cat->bands[i].skills[j].effect_id, effect_id) == 0) {
+                return &cat->bands[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+SH_API size_t sh_band_emit_command_json(const ShMatchRulesRuntime *rt, int32_t seat, bool gated,
+                                        char *buf, size_t cap) {
+    if (!mr_valid_seat(rt, seat)) return 0u;
+    const ShRulesSeatState *st = &rt->seats[seat];
+    if (!st->command.active) return 0u;
+    const ShBandSkillDef *sk = mr_find_skill_row(rt->catalog, st->command.current_effect_id);
+    if (!sk) return 0u;
+
+    const ShMatchPlayer *pl = &rt->match->players[seat];
+    int32_t cur_round = rt->match->round;
+    int32_t current_cost = sk->cost;
+    int32_t used = 0;
+    int32_t total_used = 0;
+    int32_t ready_round = 0;
+    for (int32_t i = 0; i < st->command.record_count; i++) {
+        if (strcmp(st->command.records[i].effect_id, sk->effect_id) == 0) {
+            current_cost = st->command.records[i].current_cost;
+            used = (st->command.records[i].round == cur_round) ? st->command.records[i].used : 0;
+            total_used = st->command.records[i].total_used;
+            ready_round = st->command.records[i].ready_round;
+            break;
+        }
+    }
+
+    bool has_uses_left = (sk->avail_type == SH_BAND_AVAIL_ALL_LIMIT ||
+                          sk->avail_type == SH_BAND_AVAIL_ROUND_RESET);
+    int32_t uses_left = 0;
+    if (sk->avail_type == SH_BAND_AVAIL_ALL_LIMIT) {
+        uses_left = sk->avail_count - total_used;
+        if (uses_left < 0) uses_left = 0;
+    } else if (sk->avail_type == SH_BAND_AVAIL_ROUND_RESET) {
+        uses_left = sk->avail_count - used;
+        if (uses_left < 0) uses_left = 0;
+    }
+    int32_t cooldown = ready_round - cur_round;
+    if (cooldown < 0) cooldown = 0;
+    bool special_recruit = (sk->unusable_at_special_recruit && st->offer_count > 0);
+    const char *reason = NULL;
+    if (sk->type == SH_BAND_SKILL_NONE) reason = "locked";
+    else if (sk->type != SH_BAND_SKILL_ACTIVE) reason = "passive";
+    else if (cooldown > 0) reason = "cooldown";
+    else if (has_uses_left && uses_left == 0) reason = "exhausted";
+    else if (special_recruit) reason = "specialRecruit";
+    else if (pl->gold < current_cost) reason = "funds";
+    bool usable = (reason == NULL && !gated);
+
+    const ShBandRuleDef *owner = mr_find_skill_owner_band(rt->catalog, sk->effect_id);
+    const char *type_s = (sk->type == SH_BAND_SKILL_ACTIVE) ? "ACTIVE"
+                         : (sk->type == SH_BAND_SKILL_PASSIVE) ? "PASSIVE" : "NONE";
+    const char *avail_s = (sk->avail_type == SH_BAND_AVAIL_ROUND_RESET) ? "ROUND_RESET"
+                          : (sk->avail_type == SH_BAND_AVAIL_ALL_LIMIT) ? "ALL_LIMIT"
+                          : (sk->avail_type == SH_BAND_AVAIL_COOLDOWN) ? "COOLDOWN" : "DEFAULT";
+    const char *tgt_s = (sk->type != SH_BAND_SKILL_ACTIVE) ? NULL
+                        : (sk->target_type == SH_BAND_TGT_COMMON_CHESS) ? "COMMON_CHESS"
+                        : (sk->target_type == SH_BAND_TGT_SHOP_SLOT) ? "SHOP_SLOT"
+                        : (sk->target_type == SH_BAND_TGT_MAP_TILE) ? "MAP_TILE" : "NO_TARGET";
+
+    MrJBuf jb = { .buf = buf, .cap = cap, .len = 0 };
+    mrjb_puts(&jb, "{\"effectId\":"); mrjb_jstr(&jb, sk->effect_id);
+    mrjb_puts(&jb, ",\"bandId\":");
+    if (owner && owner->band_id[0]) mrjb_jstr(&jb, owner->band_id); else mrjb_puts(&jb, "null");
+    mrjb_puts(&jb, ",\"iconId\":");
+    if (owner && owner->icon_id[0]) mrjb_jstr(&jb, owner->icon_id); else mrjb_puts(&jb, "null");
+    mrjb_puts(&jb, ",\"type\":"); mrjb_jstr(&jb, type_s);
+    mrjb_puts(&jb, ",\"baseCost\":"); mrjb_int(&jb, sk->cost);
+    mrjb_puts(&jb, ",\"currentCost\":"); mrjb_int(&jb, current_cost);
+    mrjb_puts(&jb, ",\"availType\":"); mrjb_jstr(&jb, avail_s);
+    mrjb_puts(&jb, ",\"usesLeft\":");
+    if (has_uses_left) mrjb_int(&jb, uses_left); else mrjb_puts(&jb, "null");
+    mrjb_puts(&jb, ",\"cooldown\":"); mrjb_int(&jb, cooldown);
+    mrjb_puts(&jb, ",\"reason\":");
+    if (reason) mrjb_jstr(&jb, reason); else mrjb_puts(&jb, "null");
+    mrjb_puts(&jb, ",\"usable\":"); mrjb_puts(&jb, usable ? "true" : "false");
+    mrjb_puts(&jb, ",\"unlockType\":"); mrjb_jstr(&jb, sk->unlock_type);
+    mrjb_puts(&jb, ",\"unlockParam\":[");
+    if (sk->unlock_param_a[0]) {
+        mrjb_jstr(&jb, sk->unlock_param_a);
+        if (sk->unlock_param_b != 0) {
+            mrjb_putc(&jb, ',');
+            char tmp_b[24];
+            snprintf(tmp_b, sizeof(tmp_b), "%d", sk->unlock_param_b);
+            mrjb_jstr(&jb, tmp_b);
+        }
+    }
+    mrjb_puts(&jb, "],\"next\":");
+    if (sk->next_effect_id[0]) mrjb_jstr(&jb, sk->next_effect_id); else mrjb_puts(&jb, "null");
+    mrjb_puts(&jb, ",\"targetType\":");
+    if (tgt_s) mrjb_jstr(&jb, tgt_s); else mrjb_puts(&jb, "null");
+    mrjb_puts(&jb, ",\"targetFilterType\":");
+    if (sk->target_filter[0]) mrjb_jstr(&jb, sk->target_filter); else mrjb_puts(&jb, "null");
+    mrjb_puts(&jb, ",\"targetTip\":");
+    if (sk->target_tip[0]) mrjb_jstr(&jb, sk->target_tip); else mrjb_puts(&jb, "null");
+    mrjb_puts(&jb, ",\"desc\":"); mrjb_jstr(&jb, sk->desc);
+    mrjb_puts(&jb, ",\"descRaw\":"); mrjb_jstr(&jb, sk->desc_raw[0] ? sk->desc_raw : sk->desc);
+    mrjb_puts(&jb, ",\"targets\":[");
+    if (sk->type == SH_BAND_SKILL_ACTIVE) {
+        ShBandCommandTarget tgts[64];
+        int32_t tn = sh_band_command_targets(rt, seat, tgts, 64);
+        for (int32_t i = 0; i < tn; i++) {
+            if (i > 0) mrjb_putc(&jb, ',');
+            if (sk->target_type == SH_BAND_TGT_NO_TARGET) {
+                mrjb_puts(&jb, "{}");
+            } else if (sk->target_type == SH_BAND_TGT_COMMON_CHESS) {
+                char tb[32];
+                snprintf(tb, sizeof(tb), "{\"uid\":%u}", tgts[i].uid);
+                mrjb_puts(&jb, tb);
+            } else if (sk->target_type == SH_BAND_TGT_SHOP_SLOT) {
+                mrjb_puts(&jb, "{\"slot\":");
+                mrjb_int(&jb, tgts[i].slot);
+                mrjb_putc(&jb, '}');
+            } else if (sk->target_type == SH_BAND_TGT_MAP_TILE) {
+                mrjb_puts(&jb, "{\"row\":");
+                mrjb_int(&jb, tgts[i].row);
+                mrjb_puts(&jb, ",\"col\":");
+                mrjb_int(&jb, tgts[i].col);
+                mrjb_putc(&jb, '}');
+            }
+        }
+    }
+    mrjb_puts(&jb, "]}");
+    if (buf && cap > 0) buf[jb.len < cap ? jb.len : cap - 1] = '\0';
+    return jb.len;
+}
+
+SH_API size_t sh_band_emit_command_draft_json(const ShMatchRulesRuntime *rt, int32_t seat,
+                                              char *buf, size_t cap) {
+    if (!mr_valid_seat(rt, seat)) return 0u;
+    const ShRulesSeatState *st = &rt->seats[seat];
+    if (!st->command.active || st->command.draft_count <= 0) return 0u;
+    const ShBandCommandDraft *dr = &st->command.drafts[0];
+    MrJBuf jb = { .buf = buf, .cap = cap, .len = 0 };
+    mrjb_puts(&jb, "{\"id\":"); mrjb_jstr(&jb, dr->id);
+    mrjb_puts(&jb, ",\"choiceId\":"); mrjb_jstr(&jb, dr->choice_id);
+    mrjb_puts(&jb, ",\"cards\":[");
+    for (int32_t i = 0; i < dr->card_count; i++) {
+        if (i > 0) mrjb_putc(&jb, ',');
+        const ShBandSkillDef *s = mr_find_skill_row(rt->catalog, dr->cards[i]);
+        mrjb_puts(&jb, "{\"effectId\":"); mrjb_jstr(&jb, dr->cards[i]);
+        mrjb_puts(&jb, ",\"desc\":"); mrjb_jstr(&jb, s ? s->desc : "");
+        mrjb_puts(&jb, ",\"descRaw\":"); mrjb_jstr(&jb, (s && s->desc_raw[0]) ? s->desc_raw : (s ? s->desc : ""));
+        mrjb_puts(&jb, ",\"cost\":"); mrjb_int(&jb, s ? s->cost : 0);
+        mrjb_putc(&jb, '}');
+    }
+    mrjb_puts(&jb, "]}");
+    if (buf && cap > 0) buf[jb.len < cap ? jb.len : cap - 1] = '\0';
+    return jb.len;
 }
 
 static void mr_dispatch_band_buffs(ShMatchRulesRuntime *rt, int32_t seat, const char *band_id,
