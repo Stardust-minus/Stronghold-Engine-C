@@ -594,6 +594,7 @@ void sh_battle_reset(ShBattle *b, uint32_t new_seed) {
         memset(u->elem, 0, sizeof(u->elem));
         u->burst_pending_mask = 0u;
         u->stat_dmg = 0.0;
+        u->stat_boss_dmg = 0.0;
         u->stat_kills = 0;
         u->stat_heal = 0.0;
         u->stat_taken = 0.0;

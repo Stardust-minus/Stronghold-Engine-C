@@ -3200,15 +3200,64 @@ static void srv_emit_match_receipts(ShServer *srv, ShRoomMatch *rm, int64_t now_
 }
 
 static int32_t rm_spec_get_watch_seat(const ShRoomMatch *rm, int32_t sidx) {
-    if (!rm || sidx < 0) return 0;
-    for (uint32_t i = 0u; i < SH_LOBBY_SPECTATORS_CAP; i++) {
-        if (rm->spec_watch_sessions[i] == sidx) {
-            int32_t ws = rm->spec_watch_seats[i];
-            if (rm->lm && ws >= 0 && ws < rm->lm->match.num_players) return ws;
-            return 0;
+    if (!rm || !rm->lm) return 0;
+    int32_t pref = -1;
+    if (sidx >= 0) {
+        for (uint32_t i = 0u; i < SH_LOBBY_SPECTATORS_CAP; i++) {
+            if (rm->spec_watch_sessions[i] == sidx) {
+                pref = rm->spec_watch_seats[i];
+                break;
+            }
         }
     }
-    return 0;
+    int32_t resolved = sh_live_match_resolve_follow_seat(rm->lm, pref, -1);
+    return resolved >= 0 ? resolved : 0;
+}
+
+static bool json_tmp_ensure(ShServer *srv, size_t need);
+
+static void srv_send_watch_snapshot(ShServer *srv, uint32_t conn_id, const ShLiveMatch *lm,
+                                    int32_t ws, bool is_unite, bool send_prep_scout) {
+    if (!srv || !lm || ws < 0 || ws >= lm->match.num_players) return;
+    if (sh_phase_is_combat(lm->phase)) {
+        size_t flen = sh_live_match_emit_field_json(lm, ws, srv->json_tmp, srv->json_tmp_cap);
+        if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
+            flen = sh_live_match_emit_field_json(lm, ws, srv->json_tmp, srv->json_tmp_cap);
+        }
+        if (flen > 0u && flen < srv->json_tmp_cap) {
+            (void)sh_server_send_text(srv, conn_id, srv->json_tmp, flen, false);
+        }
+        size_t slen = sh_live_match_emit_snap_for_seat(lm, ws, is_unite, srv->json_tmp, srv->json_tmp_cap);
+        if (slen >= srv->json_tmp_cap && json_tmp_ensure(srv, slen + 1u)) {
+            slen = sh_live_match_emit_snap_for_seat(lm, ws, is_unite, srv->json_tmp, srv->json_tmp_cap);
+        }
+        if (slen > 0u && slen < srv->json_tmp_cap) {
+            (void)sh_server_send_text(srv, conn_id, srv->json_tmp, slen, false);
+        }
+        size_t dlen = sh_live_match_emit_damage_snapshot(lm, srv->json_tmp, srv->json_tmp_cap);
+        if (dlen >= srv->json_tmp_cap && json_tmp_ensure(srv, dlen + 1u)) {
+            dlen = sh_live_match_emit_damage_snapshot(lm, srv->json_tmp, srv->json_tmp_cap);
+        }
+        if (dlen > 0u && dlen < srv->json_tmp_cap) {
+            (void)sh_server_send_text(srv, conn_id, srv->json_tmp, dlen, false);
+        }
+    } else if (send_prep_scout &&
+               (lm->phase == SH_PHASE_PREP || lm->phase == SH_PHASE_SP_DRAFT || lm->phase == SH_PHASE_ROUND_START)) {
+        size_t flen = sh_live_match_emit_prep_field_json(lm, ws, srv->json_tmp, srv->json_tmp_cap);
+        if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
+            flen = sh_live_match_emit_prep_field_json(lm, ws, srv->json_tmp, srv->json_tmp_cap);
+        }
+        if (flen > 0u && flen < srv->json_tmp_cap) {
+            (void)sh_server_send_text(srv, conn_id, srv->json_tmp, flen, false);
+        }
+        size_t dlen = sh_live_match_emit_damage_snapshot(lm, srv->json_tmp, srv->json_tmp_cap);
+        if (dlen >= srv->json_tmp_cap && json_tmp_ensure(srv, dlen + 1u)) {
+            dlen = sh_live_match_emit_damage_snapshot(lm, srv->json_tmp, srv->json_tmp_cap);
+        }
+        if (dlen > 0u && dlen < srv->json_tmp_cap) {
+            (void)sh_server_send_text(srv, conn_id, srv->json_tmp, dlen, false);
+        }
+    }
 }
 
 static void rm_spec_set_watch_seat(ShRoomMatch *rm, int32_t sidx, int32_t seat) {
@@ -3433,7 +3482,53 @@ static void match_emit_cb_impl(
     bool droppable = (msg_type && strcmp(msg_type, "b.snap") == 0);
     bool is_private = (msg_type && (strcmp(msg_type, "m.private") == 0 ||
                                     strcmp(msg_type, "m.peek") == 0 ||
-                                    strcmp(msg_type, "m.unitStats") == 0));
+                                    strcmp(msg_type, "m.unitStats") == 0 ||
+                                    strcmp(msg_type, "m.toast") == 0 ||
+                                    strcmp(msg_type, "m.layer") == 0 ||
+                                    strcmp(msg_type, "m.removed") == 0 ||
+                                    strcmp(msg_type, "m.result") == 0));
+
+    /* Per-recipient m.result with top-level playerId (matches Node settle.js:187) */
+    if (msg_type && strcmp(msg_type, "m.result") == 0 && target_seat_or_all == SH_EMIT_ALL) {
+        for (int32_t s = 0; s < rm->seat_count && s < rm->lm->match.num_players; s++) {
+            int32_t sidx = rm->seat_sessions[s];
+            if (sidx < 0 || (uint32_t)sidx >= srv->session_map_cap) continue;
+            int32_t cidx = srv->session_to_conn[sidx];
+            if (cidx < 0 || !srv->conns[cidx].active || srv->conns[cidx].state != SH_CONN_WS) continue;
+            size_t rlen = sh_live_match_emit_result_json_for_seat(
+                rm->lm, s, rm->lm->player_ids[s], srv->json_tmp, srv->json_tmp_cap);
+            if (rlen >= srv->json_tmp_cap && json_tmp_ensure(srv, rlen + 1u)) {
+                rlen = sh_live_match_emit_result_json_for_seat(
+                    rm->lm, s, rm->lm->player_ids[s], srv->json_tmp, srv->json_tmp_cap);
+            }
+            if (rlen > 0u && rlen < srv->json_tmp_cap) {
+                (void)sh_server_send_text(srv, srv->conns[cidx].conn_id, srv->json_tmp, rlen, false);
+            }
+        }
+        const ShRoom *r = sh_lobby_get_room(srv->lobby, rm->room_idx);
+        if (r) {
+            uint32_t spec_cnt = 0u;
+            const ShSpectator *specs = sh_lobby_room_spectators(r, &spec_cnt);
+            for (uint32_t i = 0u; i < spec_cnt; i++) {
+                int32_t sidx = specs[i].session_idx;
+                if (sidx < 0 || (uint32_t)sidx >= srv->session_map_cap) continue;
+                int32_t cidx = srv->session_to_conn[sidx];
+                if (cidx < 0 || !srv->conns[cidx].active || srv->conns[cidx].state != SH_CONN_WS) continue;
+                const ShSession *ss = sh_lobby_get_session(srv->lobby, sidx);
+                size_t rlen = sh_live_match_emit_result_json_for_seat(
+                    rm->lm, -1, ss ? ss->player_id : NULL, srv->json_tmp, srv->json_tmp_cap);
+                if (rlen >= srv->json_tmp_cap && json_tmp_ensure(srv, rlen + 1u)) {
+                    rlen = sh_live_match_emit_result_json_for_seat(
+                        rm->lm, -1, ss ? ss->player_id : NULL, srv->json_tmp, srv->json_tmp_cap);
+                }
+                if (rlen > 0u && rlen < srv->json_tmp_cap) {
+                    (void)sh_server_send_text(srv, srv->conns[cidx].conn_id, srv->json_tmp, rlen, false);
+                }
+            }
+        }
+        srv_emit_match_receipts(srv, rm, srv_now_ms());
+        return;
+    }
 
     uint32_t targets[SH_LOBBY_MAX_SEATS + 64u];
     uint32_t tcount = 0u;
@@ -3609,11 +3704,13 @@ static void flush_match_dirty(ShServer *srv, ShRoomMatch *rm, int64_t now_ms) {
     if (lm->pending_bond_plan_seat >= 0 && lm->pending_bond_plan_seat < lm->match.num_players) {
         int32_t bs = lm->pending_bond_plan_seat;
         lm->pending_bond_plan_seat = -1;
+        char esc_bn[SH_LIVE_NAME_MAX * 2];
+        json_escape_str(esc_bn, sizeof(esc_bn), lm->player_names[bs]);
         char nbuf[1024];
         size_t np = 0u;
         int wn = snprintf(nbuf, sizeof(nbuf),
                           "{\"t\":\"m.notice\",\"kind\":\"bondPlan\",\"playerId\":\"%s\",\"name\":\"%s\",\"bondId\":%s%s%s,\"subIds\":[",
-                          lm->player_ids[bs], lm->player_names[bs],
+                          lm->player_ids[bs], esc_bn,
                           lm->seat_bond_plan[bs][0] ? "\"" : "",
                           lm->seat_bond_plan[bs][0] ? lm->seat_bond_plan[bs] : "null",
                           lm->seat_bond_plan[bs][0] ? "\"" : "");
@@ -3631,14 +3728,44 @@ static void flush_match_dirty(ShServer *srv, ShRoomMatch *rm, int64_t now_ms) {
         }
     }
 
+    if (lm->seat_follow_field_pending_mask != 0u) {
+        uint32_t fmask = lm->seat_follow_field_pending_mask;
+        lm->seat_follow_field_pending_mask = 0u;
+        for (int32_t s = 0; s < lm->match.num_players && s < rm->seat_count; s++) {
+            if (!(fmask & (UINT32_C(1) << (uint32_t)s))) continue;
+            int32_t sidx = rm->seat_sessions[s];
+            if (sidx < 0 || (uint32_t)sidx >= srv->session_map_cap) continue;
+            int32_t cidx = srv->session_to_conn[sidx];
+            if (cidx < 0 || !srv->conns[cidx].active || srv->conns[cidx].state != SH_CONN_WS) continue;
+            int32_t tgt = lm->seats[s].watch_seat;
+            if (tgt >= 0 && tgt < lm->match.num_players && tgt != s) {
+                srv_send_watch_snapshot(srv, srv->conns[cidx].conn_id, lm, tgt, false, true);
+            }
+        }
+    }
+
+    if (lm->pending_msg_count > 0) {
+        int32_t cnt = lm->pending_msg_count;
+        lm->pending_msg_count = 0;
+        for (int32_t mi = 0; mi < cnt; mi++) {
+            const char *mj = lm->pending_msgs[mi].json;
+            const char *mtype = "m.toast";
+            if (strstr(mj, "\"t\":\"m.ticker\"")) mtype = "m.ticker";
+            else if (strstr(mj, "\"t\":\"m.layer\"")) mtype = "m.layer";
+            else if (strstr(mj, "\"t\":\"m.removed\"")) mtype = "m.removed";
+            match_emit_cb_impl(srv, rm, lm->pending_msgs[mi].target_seat, mtype, mj, strlen(mj));
+        }
+    }
+
     if (lm->pending_notice_json[0] != '\0') {
         match_emit_cb_impl(srv, rm, SH_EMIT_ALL, "m.notice",
                            lm->pending_notice_json, strlen(lm->pending_notice_json));
         lm->pending_notice_json[0] = '\0';
     }
 
-    {
-        int32_t kseat = sh_live_match_take_kicked_seat(lm);
+    for (int32_t rem_pass = 0; rem_pass < 2; rem_pass++) {
+        int32_t kseat = (rem_pass == 0) ? sh_live_match_take_kicked_seat(lm)
+                                        : sh_live_match_take_afk_removed_seat(lm);
         if (kseat >= 0 && kseat < rm->seat_count) {
             int32_t ks = rm->seat_sessions[kseat];
             const ShRoom *kr = sh_lobby_get_room(srv->lobby, rm->room_idx);
@@ -3646,6 +3773,9 @@ static void flush_match_dirty(ShServer *srv, ShRoomMatch *rm, int64_t now_ms) {
                 srv_gamenode_notify_kicked(srv, kr->code, lm->cfg.match_id, lm->player_ids[kseat]);
             }
             if (ks >= 0) {
+                if (srv->session_kicked && (uint32_t)ks < srv->session_map_cap) {
+                    srv->session_kicked[ks] = 1u;
+                }
                 bool rdisp = false;
                 (void)sh_lobby_leave_room(srv->lobby, ks, now_ms, &rdisp);
                 if (!rdisp) broadcast_room_state(srv, rm->room_idx, now_ms);
@@ -3930,6 +4060,43 @@ static void notify_mm_offer_state(ShServer *srv, int32_t offer_idx, bool send_le
         off->enemy_hp_plan, off->enemy_hp_plan_len,
         off_exp, sizeof(off_exp));
 
+    char acards[2048];
+    size_t acp = 0u;
+    acards[acp++] = '[';
+    bool first_ac = true;
+    for (uint8_t pi = 0; pi < off->party_count; pi++) {
+        const ShMmParty *ap = sh_mm_get_party(srv->mm, off->party_idxs[pi]);
+        if (!ap || !ap->active) continue;
+        for (uint8_t mi = 0; mi < ap->size; mi++) {
+            if (!ap->member_accepted[mi]) continue;
+            int32_t asidx = sh_lobby_find_session_by_id(srv->lobby, ap->member_session_ids[mi]);
+            const ShSession *as = (asidx >= 0) ? sh_lobby_get_session(srv->lobby, asidx) : NULL;
+            if (!as) continue;
+            char esc_n[SH_PLAYER_NAME_MAX * 2];
+            json_escape_str(esc_n, sizeof(esc_n), as->name);
+            int wn = 0;
+            if (as->card.has_card) {
+                char esc_ch[96], esc_av[96], esc_lk[128], esc_al[128];
+                json_escape_str(esc_ch, sizeof(esc_ch), as->card.char_id);
+                json_escape_str(esc_av, sizeof(esc_av), as->card.avatar);
+                json_escape_str(esc_lk, sizeof(esc_lk), as->card.look);
+                json_escape_str(esc_al, sizeof(esc_al), as->card.avatar_look);
+                wn = snprintf(acards + acp, sizeof(acards) - acp,
+                              "%s{\"name\":\"%s\",\"card\":{\"charId\":\"%s\",\"avatar\":\"%s\",\"look\":\"%s\",\"avatarLook\":\"%s\",\"trophies\":%u}}",
+                              first_ac ? "" : ",", esc_n, esc_ch, esc_av, esc_lk, esc_al, (unsigned)as->card.trophies);
+            } else {
+                wn = snprintf(acards + acp, sizeof(acards) - acp, "%s{\"name\":\"%s\",\"card\":null}",
+                              first_ac ? "" : ",", esc_n);
+            }
+            if (wn > 0 && acp + (size_t)wn + 2u < sizeof(acards)) {
+                acp += (size_t)wn;
+                first_ac = false;
+            }
+        }
+    }
+    acards[acp++] = ']';
+    acards[acp] = '\0';
+
     for (uint8_t pi = 0; pi < off->party_count; pi++) {
         const ShMmParty *p = sh_mm_get_party(srv->mm, off->party_idxs[pi]);
         if (!p || !p->active) continue;
@@ -3942,15 +4109,16 @@ static void notify_mm_offer_state(ShServer *srv, int32_t offer_idx, bool send_le
             int32_t cidx = srv->session_to_conn[sidx];
             if (cidx < 0 || !srv->conns[cidx].active) continue;
 
-            char qst[1536];
+            char qst[4096];
             int qn = snprintf(
                 qst, sizeof(qst),
                 "{\"t\":\"queue.state\",\"state\":\"offered\",\"offerId\":\"o%u\",\"ticketId\":\"t%u\","
                 "\"difficulty\":\"%s\",\"required\":%u,\"acceptedCount\":%u,\"accepted\":%s,"
-                "\"acceptedCards\":[],\"experimental\":%s,\"deadline\":%lld,\"expiresAt\":%lld%s}",
+                "\"acceptedCards\":%s,\"experimental\":%s,\"deadline\":%lld,\"expiresAt\":%lld%s}",
                 off->offer_id, p->member_ticket_ids[mi], dstr,
                 (unsigned)off->required, (unsigned)off->accepted_count,
                 p->member_accepted[mi] ? "true" : "false",
+                acards,
                 off_exp,
                 (long long)off->deadline_ms, (long long)off->deadline_ms, extras);
             if (qn > 0 && (size_t)qn < sizeof(qst)) {
@@ -4033,6 +4201,10 @@ static void srv_send_queue_state_for_session(ShServer *srv, int32_t cidx, uint32
     if (!srv || cidx < 0 || !srv->conns[cidx].active || !srv->mm) return;
     int32_t pidx = (session_id != 0u) ? sh_mm_find_party_by_session(srv->mm, session_id) : -1;
     const ShMmParty *p = (pidx >= 0) ? sh_mm_get_party(srv->mm, pidx) : NULL;
+    if (p && p->active && p->offer_idx >= 0) {
+        notify_mm_offer_state(srv, p->offer_idx, true);
+        return;
+    }
     if (p && p->active && p->offer_idx < 0) {
         uint32_t tid = 0u;
         for (uint8_t mi = 0; mi < p->size; mi++) {
@@ -4644,7 +4816,11 @@ static void handle_ws_text(
         if (sidx < 0) {
             if (srv->has_online_limit && srv->online_limit.values.limit > 0 &&
                 sh_lobby_online_count(srv->lobby) >= (uint32_t)srv->online_limit.values.limit) {
-                send_err_json(srv, idx, "SERVER_FULL", "server full", &insp);
+                char fdet[96];
+                snprintf(fdet, sizeof(fdet), "online=%u limit=%u retry=20",
+                         (unsigned)sh_lobby_online_count(srv->lobby),
+                         (unsigned)srv->online_limit.values.limit);
+                send_err_json(srv, idx, "SERVER_FULL", fdet, &insp);
                 return;
             }
             ShLobbyErr err = SH_LOBBY_OK;
@@ -4817,15 +4993,24 @@ static void handle_ws_text(
                     }
                 }
                 if (sh_phase_is_combat(lm->phase)) {
-                    int32_t ws = (seat >= 0 && seat < lm->match.num_players) ? lm->seats[seat].watch_seat : 0;
-                    if (ws >= 0 && ws < lm->match.num_players) {
-                        len = sh_live_match_emit_field_json(lm, ws, srv->json_tmp, srv->json_tmp_cap);
-                        if (len >= srv->json_tmp_cap && json_tmp_ensure(srv, len + 1u)) {
-                            len = sh_live_match_emit_field_json(lm, ws, srv->json_tmp, srv->json_tmp_cap);
-                        }
-                        if (len > 0u && len < srv->json_tmp_cap) {
-                            (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, len, false);
-                        }
+                    int32_t ws = (seat >= 0 && seat < lm->match.num_players)
+                                     ? lm->seats[seat].watch_seat
+                                     : rm_spec_get_watch_seat(rm, c->session_idx);
+                    if (seat >= 0 && (lm->match.players[seat].eliminated || lm->seats[seat].left)) {
+                        int32_t fs = sh_live_match_resolve_follow_seat(lm, lm->seats[seat].watch_pref_seat, seat);
+                        if (fs >= 0) { lm->seats[seat].watch_seat = fs; ws = fs; }
+                    }
+                    srv_send_watch_snapshot(srv, c->conn_id, lm, ws, lm->phase == SH_PHASE_UNITE, false);
+                } else if (lm->phase == SH_PHASE_PREP || lm->phase == SH_PHASE_SP_DRAFT || lm->phase == SH_PHASE_ROUND_START) {
+                    bool is_follower = (seat < 0) || (seat >= 0 && (lm->match.players[seat].eliminated || lm->seats[seat].left));
+                    if (is_follower) {
+                        int32_t ws = (seat >= 0)
+                                         ? sh_live_match_resolve_follow_seat(lm, lm->seats[seat].watch_pref_seat, seat)
+                                         : rm_spec_get_watch_seat(rm, c->session_idx);
+                        if (seat >= 0 && ws >= 0) lm->seats[seat].watch_seat = ws;
+                        srv_send_watch_snapshot(srv, c->conn_id, lm, ws, false, true);
+                    } else if (lm->seats[seat].watch_seat >= 0 && lm->seats[seat].watch_seat != seat) {
+                        srv_send_watch_snapshot(srv, c->conn_id, lm, lm->seats[seat].watch_seat, false, true);
                     }
                 }
             } else if (resumed) {
@@ -5369,20 +5554,26 @@ static void handle_ws_text(
                 if (sh_phase_is_combat(lm->phase)) {
                     int32_t ws = (seat >= 0 && seat < lm->match.num_players)
                                      ? lm->seats[seat].watch_seat
-                                     : 0;
-                    if (ws >= 0 && ws < lm->match.num_players) {
-                        len = sh_live_match_emit_field_json(lm, ws, srv->json_tmp, srv->json_tmp_cap);
-                        if (len >= srv->json_tmp_cap && json_tmp_ensure(srv, len + 1u)) {
-                            len = sh_live_match_emit_field_json(lm, ws, srv->json_tmp, srv->json_tmp_cap);
-                        }
-                        if (len > 0u && len < srv->json_tmp_cap) {
-                            (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, len, false);
-                        }
+                                     : rm_spec_get_watch_seat(rm, c->session_idx);
+                    if (seat >= 0 && (lm->match.players[seat].eliminated || lm->seats[seat].left)) {
+                        int32_t fs = sh_live_match_resolve_follow_seat(lm, lm->seats[seat].watch_pref_seat, seat);
+                        if (fs >= 0) { lm->seats[seat].watch_seat = fs; ws = fs; }
+                    }
+                    srv_send_watch_snapshot(srv, c->conn_id, lm, ws, lm->phase == SH_PHASE_UNITE, false);
+                } else if (lm->phase == SH_PHASE_PREP || lm->phase == SH_PHASE_SP_DRAFT || lm->phase == SH_PHASE_ROUND_START) {
+                    bool is_follower = (seat < 0) || (seat >= 0 && (lm->match.players[seat].eliminated || lm->seats[seat].left));
+                    if (is_follower) {
+                        int32_t ws = (seat >= 0)
+                                         ? sh_live_match_resolve_follow_seat(lm, lm->seats[seat].watch_pref_seat, seat)
+                                         : rm_spec_get_watch_seat(rm, c->session_idx);
+                        if (seat >= 0 && ws >= 0) lm->seats[seat].watch_seat = ws;
+                        srv_send_watch_snapshot(srv, c->conn_id, lm, ws, false, true);
                     }
                 } else if (lm->phase == SH_PHASE_RESULT) {
-                    len = sh_live_match_emit_result_json(lm, srv->json_tmp, srv->json_tmp_cap);
+                    const char *rpid = (seat >= 0 && seat < lm->match.num_players) ? lm->player_ids[seat] : s->player_id;
+                    len = sh_live_match_emit_result_json_for_seat(lm, seat, rpid, srv->json_tmp, srv->json_tmp_cap);
                     if (len >= srv->json_tmp_cap && json_tmp_ensure(srv, len + 1u)) {
-                        len = sh_live_match_emit_result_json(lm, srv->json_tmp, srv->json_tmp_cap);
+                        len = sh_live_match_emit_result_json_for_seat(lm, seat, rpid, srv->json_tmp, srv->json_tmp_cap);
                     }
                     if (len > 0u && len < srv->json_tmp_cap) {
                         (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, len, false);
@@ -6025,6 +6216,10 @@ static void handle_ws_text(
                 send_err_json(srv, idx, "BAD_TARGET", "AI handover unavailable", &insp);
                 return;
             }
+            const ShSession *app_s_pre = sh_lobby_get_session(srv->lobby, app_sidx);
+            char prev_pid[SH_PLAYER_ID_MAX];
+            snprintf(prev_pid, sizeof(prev_pid), "%s", app_s_pre ? app_s_pre->player_id : "");
+            bool app_owner = (app_s_pre && app_s_pre->owner != 0u);
             int8_t rseat = -1;
             if (sh_lobby_rebind_ai_seat(srv->lobby, ridx, app_sidx, bot_pid, &rseat) != SH_LOBBY_OK) {
                 broadcast_room_state(srv, ridx, now_ms);
@@ -6034,21 +6229,41 @@ static void handle_ws_text(
             rm->seat_sessions[bot_mseat] = app_sidx;
             (void)sh_live_match_adopt_ai_seat(rm->lm, bot_mseat, app_name);
             sh_live_match_bind_socket(rm->lm, bot_mseat, srv->conns[app_cidx].conn_id);
-            /* Send repeated welcome with new playerId to applicant so browser switches identity seamlessly */
+            /* Send repeated welcome with takeoverFrom + new playerId so browser adopts AI seat without backToLobby() */
             sh_delta_socket_reset(srv->delta, srv->conns[app_cidx].conn_id);
             const char *tok = ((uint32_t)app_sidx < srv->session_map_cap) ? srv->session_tokens[app_sidx] : "";
-            char esc_p[SH_PLAYER_ID_MAX * 2], esc_n[SH_PLAYER_NAME_MAX * 2];
+            char esc_p[SH_PLAYER_ID_MAX * 2], esc_prev[SH_PLAYER_ID_MAX * 2], esc_n[SH_PLAYER_NAME_MAX * 2];
             json_escape_str(esc_p, sizeof(esc_p), bot_pid);
+            json_escape_str(esc_prev, sizeof(esc_prev), prev_pid);
             json_escape_str(esc_n, sizeof(esc_n), app_name);
             const char *van_cs = srv->versions ? sh_versions_vanilla_cs(srv->versions) : SH_LOBBY_VANILLA_CS;
-            char wmsg[512];
-            int wn = snprintf(wmsg, sizeof(wmsg),
-                              "{\"t\":\"welcome\",\"playerId\":\"%s\",\"token\":\"%s\","
-                              "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":true,"
-                              "\"content\":{\"vanilla\":\"%s\"}}",
-                              esc_p, tok, esc_n, (long long)now_ms, van_cs);
-            if (wn > 0 && (size_t)wn < sizeof(wmsg)) {
-                (void)conn_send_ws_frame(srv, app_cidx, SH_WS_OP_TEXT, (const uint8_t *)wmsg, (size_t)wn, false);
+            const char *kitted = srv->diy_kitted_json ? srv->diy_kitted_json : "[]";
+            const char *owner_frag = app_owner ? ",\"owner\":true" : "";
+            char spec_frag[32];
+            spec_frag[0] = '\0';
+            uint32_t max_spec = sh_lobby_max_spectators(srv->lobby);
+            if (max_spec > 0u && max_spec != SH_LOBBY_DEFAULT_MAX_SPECTATORS) {
+                snprintf(spec_frag, sizeof(spec_frag), ",\"maxSpectators\":%u", (unsigned)max_spec);
+            }
+            char ver_frag[2048];
+            ver_frag[0] = '\0';
+            if (srv->versions && sh_versions_has_non_default(srv->versions)) {
+                char varr[1920];
+                int32_t vn = sh_versions_emit_welcome_array(srv->versions, varr, sizeof(varr));
+                if (vn > 0) snprintf(ver_frag, sizeof(ver_frag), ",\"versions\":%s", varr);
+            }
+            size_t need = srv->diy_kitted_len + 2560u;
+            if (json_tmp_ensure(srv, need)) {
+                int wn = snprintf(srv->json_tmp, srv->json_tmp_cap,
+                                  "{\"t\":\"welcome\",\"playerId\":\"%s\",\"takeoverFrom\":\"%s\",\"token\":\"%s\","
+                                  "\"name\":\"%s\",\"serverNow\":%lld,\"version\":1,\"resumed\":true%s%s,"
+                                  "\"diyKitted\":%s,\"content\":{\"vanilla\":\"%s\"}%s,"
+                                  "\"queueRules\":[\"standard\",\"experimental\",\"custom\"]}",
+                                  esc_p, esc_prev, tok, esc_n, (long long)now_ms, owner_frag, spec_frag,
+                                  kitted, van_cs, ver_frag);
+                if (wn > 0 && (size_t)wn < srv->json_tmp_cap) {
+                    (void)conn_send_ws_frame(srv, app_cidx, SH_WS_OP_TEXT, (const uint8_t *)srv->json_tmp, (size_t)wn, false);
+                }
             }
             broadcast_room_state(srv, ridx, now_ms);
             flush_match_dirty(srv, rm, now_ms);
@@ -6364,25 +6579,11 @@ static void handle_ws_text(
         return;
     }
 
-    /* ---- p2p.signal / p2p.ready & room.aiRequest / room.aiVote ---- */
+    /* ---- p2p.signal / p2p.ready ---- */
     if (type_eq(&insp, "p2p.signal") || type_eq(&insp, "p2p.ready")) {
         const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
         if (!s || s->room_idx < 0) {
             send_err_json(srv, idx, "NOT_IN_ROOM", "not in a room", &insp);
-            return;
-        }
-        if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
-        return;
-    }
-    if (type_eq(&insp, "room.aiRequest") || type_eq(&insp, "room.aiVote")) {
-        const ShSession *s = sh_lobby_get_session(srv->lobby, c->session_idx);
-        if (!s || s->room_idx < 0) {
-            send_err_json(srv, idx, "NOT_IN_ROOM", "not in a room", &insp);
-            return;
-        }
-        const ShRoom *r = sh_lobby_get_room(srv->lobby, s->room_idx);
-        if (!r || !r->in_match) {
-            send_err_json(srv, idx, "WRONG_PHASE", "no active match in room", &insp);
             return;
         }
         if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
@@ -6427,7 +6628,9 @@ static void handle_ws_text(
                     srv_coord_send_spectator_bind(srv, idx, srm, now_ms);
                 } else if (srm->lm != NULL) {
                     ShLiveMatch *slm = srm->lm;
-                    rm_spec_set_watch_seat(srm, c->session_idx, 0);
+                    int32_t init_ws = sh_live_match_resolve_follow_seat(slm, -1, -1);
+                    if (init_ws < 0) init_ws = 0;
+                    rm_spec_set_watch_seat(srm, c->session_idx, init_ws);
                     size_t plen = sh_live_match_emit_public_json(slm, now_ms, srv->json_tmp, srv->json_tmp_cap);
                     if (plen >= srv->json_tmp_cap && json_tmp_ensure(srv, plen + 1u)) {
                         plen = sh_live_match_emit_public_json(slm, now_ms, srv->json_tmp, srv->json_tmp_cap);
@@ -6435,23 +6638,7 @@ static void handle_ws_text(
                     if (plen > 0u && plen < srv->json_tmp_cap) {
                         (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, plen, false);
                     }
-                    if (sh_phase_is_combat(slm->phase)) {
-                        size_t flen = sh_live_match_emit_field_json(slm, 0, srv->json_tmp, srv->json_tmp_cap);
-                        if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
-                            flen = sh_live_match_emit_field_json(slm, 0, srv->json_tmp, srv->json_tmp_cap);
-                        }
-                        if (flen > 0u && flen < srv->json_tmp_cap) {
-                            (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, flen, false);
-                        }
-                    } else if (slm->phase == SH_PHASE_PREP) {
-                        size_t flen = sh_live_match_emit_prep_field_json(slm, 0, srv->json_tmp, srv->json_tmp_cap);
-                        if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
-                            flen = sh_live_match_emit_prep_field_json(slm, 0, srv->json_tmp, srv->json_tmp_cap);
-                        }
-                        if (flen > 0u && flen < srv->json_tmp_cap) {
-                            (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, flen, false);
-                        }
-                    }
+                    srv_send_watch_snapshot(srv, c->conn_id, slm, init_ws, slm->phase == SH_PHASE_UNITE, true);
                 }
             }
         }
@@ -6691,16 +6878,17 @@ static void handle_ws_text(
                 const ShSession *ps = sh_lobby_get_session(srv->lobby, sidx);
                 if (ps) sh_live_match_set_player_identity(lm, ms, ps->player_id, ps->name);
             } else {
-                /* Populate bot identity from the room seat */
-                int32_t seen_b = 0;
+                /* Populate bot identity from the ms-th occupied room seat (handles empty seat gaps cleanly!) */
+                int32_t occ_idx = 0;
                 for (uint8_t rs = 0; rs < r->capacity && rs < SH_LOBBY_MAX_SEATS; rs++) {
-                    if (r->seats[rs].occupied && r->seats[rs].is_bot) {
-                        if (seen_b == ms || (int32_t)rs == ms) {
+                    if (!r->seats[rs].occupied) continue;
+                    if (occ_idx == ms) {
+                        if (r->seats[rs].is_bot) {
                             sh_live_match_set_player_identity(lm, ms, r->seats[rs].player_id, r->seats[rs].name);
-                            break;
                         }
-                        seen_b++;
+                        break;
                     }
+                    occ_idx++;
                 }
             }
             if (sidx >= 0 && (uint32_t)sidx < srv->session_map_cap) {
@@ -6756,42 +6944,39 @@ static void handle_ws_text(
                 return;
             }
             if (type_eq(&insp, "g.watch")) {
-                int64_t ws = -1;
                 char fid_s[64] = "";
                 char pid_s[SH_PLAYER_ID_MAX] = "";
-                if (js_get_string(payload, payload_len, "fieldId", fid_s, sizeof(fid_s)) && fid_s[0] != '\0') {
-                    if (fid_s[0] == 'n' && fid_s[1] == ':') {
-                        for (int32_t k = 0; rm->lm && k < rm->lm->match.num_players; k++) {
-                            if (strcmp(rm->lm->player_ids[k], fid_s + 2) == 0) { ws = k; break; }
-                        }
-                    } else if (fid_s[0] == 'f' && isdigit((unsigned char)fid_s[1])) {
-                        ws = atoi(fid_s + 1);
-                    }
-                }
-                if (ws < 0 && js_get_string(payload, payload_len, "playerId", pid_s, sizeof(pid_s)) && pid_s[0] != '\0') {
-                    for (int32_t k = 0; rm->lm && k < rm->lm->match.num_players; k++) {
-                        if (strcmp(rm->lm->player_ids[k], pid_s) == 0) { ws = k; break; }
-                    }
-                }
-                if (ws < 0 && !js_get_i64(payload, payload_len, "seat", &ws)) {
-                    if (!js_get_i64(payload, payload_len, "targetSeat", &ws)) ws = 0;
-                }
-                if (rm->lm && ws >= 0 && ws < rm->lm->match.num_players) {
-                    rm_spec_set_watch_seat(rm, c->session_idx, (int32_t)ws);
-                    size_t flen = 0u;
-                    if (sh_phase_is_combat(rm->lm->phase)) {
-                        flen = sh_live_match_emit_field_json(rm->lm, (int32_t)ws, srv->json_tmp, srv->json_tmp_cap);
-                        if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
-                            flen = sh_live_match_emit_field_json(rm->lm, (int32_t)ws, srv->json_tmp, srv->json_tmp_cap);
-                        }
-                    } else if (rm->lm->phase == SH_PHASE_PREP) {
-                        flen = sh_live_match_emit_prep_field_json(rm->lm, (int32_t)ws, srv->json_tmp, srv->json_tmp_cap);
-                        if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
-                            flen = sh_live_match_emit_prep_field_json(rm->lm, (int32_t)ws, srv->json_tmp, srv->json_tmp_cap);
+                (void)js_get_string(payload, payload_len, "fieldId", fid_s, sizeof(fid_s));
+                (void)js_get_string(payload, payload_len, "playerId", pid_s, sizeof(pid_s));
+                bool is_n_fid = (fid_s[0] == 'n' && fid_s[1] == ':');
+                bool is_unite_fid = false;
+                int32_t ws = -1;
+                if (rm->lm) {
+                    ws = sh_live_match_resolve_field_seat(rm->lm, fid_s, pid_s, &is_unite_fid);
+                    if (ws < 0) {
+                        int64_t s64 = -1;
+                        if (js_get_i64(payload, payload_len, "seat", &s64) ||
+                            js_get_i64(payload, payload_len, "targetSeat", &s64)) {
+                            ws = (int32_t)s64;
                         }
                     }
-                    if (flen > 0u && flen < srv->json_tmp_cap) {
-                        (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, flen, false);
+                    if (is_n_fid) {
+                        if (sh_phase_is_combat(rm->lm->phase)) {
+                            if (rm->lm->phase != SH_PHASE_COMBAT || ws < 0 || ws >= rm->lm->match.num_players ||
+                                rm->lm->battles[ws] == NULL) {
+                                send_err_json(srv, idx, "BAD_TARGET", "invalid combat field target", &insp);
+                                return;
+                            }
+                        } else if (ws < 0 || ws >= rm->lm->match.num_players ||
+                                   rm->lm->match.players[ws].eliminated || rm->lm->seats[ws].left) {
+                            send_err_json(srv, idx, "BAD_TARGET", "invalid prep scout target", &insp);
+                            return;
+                        }
+                    }
+                    if (ws >= 0 && ws < rm->lm->match.num_players) {
+                        if (!is_unite_fid) rm_spec_set_watch_seat(rm, c->session_idx, ws);
+                        srv_send_watch_snapshot(srv, c->conn_id, rm->lm, ws,
+                                                is_unite_fid || rm->lm->phase == SH_PHASE_UNITE, true);
                     }
                 }
                 send_ok_json(srv, idx, 0u, &insp);
@@ -6875,21 +7060,10 @@ static void handle_ws_text(
         if (type_eq(&insp, "g.watch") && rm->lm) {
             int32_t ws = rm->lm->seats[seat].watch_seat;
             if (ws >= 0 && ws < rm->lm->match.num_players) {
-                size_t flen = 0u;
-                if (sh_phase_is_combat(rm->lm->phase)) {
-                    flen = sh_live_match_emit_field_json(rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
-                    if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
-                        flen = sh_live_match_emit_field_json(rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
-                    }
-                } else if (rm->lm->phase == SH_PHASE_PREP) {
-                    flen = sh_live_match_emit_prep_field_json(rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
-                    if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
-                        flen = sh_live_match_emit_prep_field_json(rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
-                    }
-                }
-                if (flen > 0u && flen < srv->json_tmp_cap) {
-                    (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, flen, false);
-                }
+                char fid_chk[32] = "";
+                (void)js_get_string(payload, payload_len, "fieldId", fid_chk, sizeof(fid_chk));
+                bool is_u = (strcmp(fid_chk, "u") == 0) || (rm->lm->phase == SH_PHASE_UNITE);
+                srv_send_watch_snapshot(srv, c->conn_id, rm->lm, ws, is_u, ws != seat);
             }
         }
         if (rm->lm && (rm->lm->phase == SH_PHASE_ENDED ||
@@ -7169,6 +7343,17 @@ static void handle_ws_text(
             const ShMmParty *cp = (cpidx >= 0) ? sh_mm_get_party(srv->mm, cpidx) : NULL;
             if (cp) cancel_dmask = mm_party_diff_mask(cp);
         }
+        uint32_t party_sids[SH_LOBBY_MAX_SEATS];
+        uint8_t party_sid_cnt = 0u;
+        {
+            int32_t pidx = sh_mm_find_party_by_session(srv->mm, c->session_id);
+            const ShMmParty *p = (pidx >= 0) ? sh_mm_get_party(srv->mm, pidx) : NULL;
+            if (p && p->active) {
+                for (uint8_t mi = 0; mi < p->size && mi < SH_LOBBY_MAX_SEATS; mi++) {
+                    party_sids[party_sid_cnt++] = p->member_session_ids[mi];
+                }
+            }
+        }
         if (!js_get_id_u32(payload, payload_len, "ticketId", &tid)) {
             int32_t pidx = sh_mm_find_party_by_session(srv->mm, c->session_id);
             const ShMmParty *p = (pidx >= 0) ? sh_mm_get_party(srv->mm, pidx) : NULL;
@@ -7187,9 +7372,20 @@ static void handle_ws_text(
             return;
         }
         const char *qidle = "{\"t\":\"queue.state\",\"state\":\"idle\",\"ticketId\":null,\"required\":4,\"reason\":\"cancelled\"}";
-        (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)qidle, strlen(qidle), false);
         const char *msg = "{\"t\":\"queue.cancelled\",\"reason\":\"cancelled\"}";
-        (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)msg, strlen(msg), false);
+        if (party_sid_cnt > 0u) {
+            for (uint8_t mi = 0u; mi < party_sid_cnt; mi++) {
+                int32_t msidx = sh_lobby_find_session_by_id(srv->lobby, party_sids[mi]);
+                if (msidx < 0 || (uint32_t)msidx >= srv->session_map_cap) continue;
+                int32_t mcidx = srv->session_to_conn[msidx];
+                if (mcidx < 0 || !srv->conns[mcidx].active) continue;
+                (void)conn_send_ws_frame(srv, mcidx, SH_WS_OP_TEXT, (const uint8_t *)qidle, strlen(qidle), false);
+                (void)conn_send_ws_frame(srv, mcidx, SH_WS_OP_TEXT, (const uint8_t *)msg, strlen(msg), false);
+            }
+        } else {
+            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)qidle, strlen(qidle), false);
+            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)msg, strlen(msg), false);
+        }
         if (insp.has_rid) send_ok_json(srv, idx, 0u, &insp);
         srv_refresh_queued_peers(srv, 0u, cancel_dmask);
         return;

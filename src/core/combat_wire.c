@@ -1003,15 +1003,16 @@ size_t sh_wire_emit_match_damage(const ShBattle *b, const char *match_id,
     return buf_finish(&w);
 }
 
-size_t sh_wire_emit_match_damage_multi(const ShBattle *const *battles,
-                                       int32_t seat_count,
-                                       const char *match_id,
-                                       const char *phase, int32_t round_num,
-                                       bool frozen,
-                                       const char *const *player_ids,
-                                       const char *const *player_names,
-                                       const ShGameData *gd,
-                                       char *out, size_t cap) {
+size_t sh_wire_emit_match_damage_multi_ex(const ShBattle *const *battles,
+                                          const int32_t *player_idxs,
+                                          int32_t seat_count,
+                                          const char *match_id,
+                                          const char *phase, int32_t round_num,
+                                          bool frozen,
+                                          const char *const *player_ids,
+                                          const char *const *player_names,
+                                          const ShGameData *gd,
+                                          char *out, size_t cap) {
     ShBuf w;
     buf_init(&w, out, cap);
     if (!battles || seat_count <= 0) return buf_finish(&w);
@@ -1030,15 +1031,31 @@ size_t sh_wire_emit_match_damage_multi(const ShBattle *const *battles,
     for (int32_t s = 0; s < seat_count; s++) {
         const ShBattle *b = battles[s];
         if (!b) continue;
+        int32_t pi = player_idxs ? player_idxs[s] : 0;
+        if (pi < 0 || pi >= b->player_count) continue;
         if (!first) buf_char(&w, ',');
         first = false;
         const char *pid_s = player_ids ? player_ids[s] : NULL;
         const char *pname_s = player_names ? player_names[s] : NULL;
-        emit_owner_damage_row(&w, b, 0, pid_s, pname_s, s, gd);
+        emit_owner_damage_row(&w, b, pi, pid_s, pname_s, s, gd);
     }
 
     BUF_LIT(&w, "]}");
     return buf_finish(&w);
+}
+
+size_t sh_wire_emit_match_damage_multi(const ShBattle *const *battles,
+                                       int32_t seat_count,
+                                       const char *match_id,
+                                       const char *phase, int32_t round_num,
+                                       bool frozen,
+                                       const char *const *player_ids,
+                                       const char *const *player_names,
+                                       const ShGameData *gd,
+                                       char *out, size_t cap) {
+    return sh_wire_emit_match_damage_multi_ex(battles, NULL, seat_count, match_id,
+                                              phase, round_num, frozen,
+                                              player_ids, player_names, gd, out, cap);
 }
 
 size_t sh_wire_emit_damage(const ShBattle *b, const char *field_id,

@@ -208,6 +208,7 @@ double sh_deal_damage(ShBattle *b, int32_t src_slot, int32_t dst_slot,
         dst->stat_taken += dealt;
         if (src) {
             src->stat_dmg += dealt;
+            src->stat_boss_dmg += dealt;
             if (src->player_idx >= 0 && src->player_idx < b->player_count) {
                 b->players[src->player_idx].boss_dmg += dealt;
             }
@@ -241,7 +242,10 @@ double sh_deal_damage(ShBattle *b, int32_t src_slot, int32_t dst_slot,
     double dealt = before > clamped_hp ? (before - clamped_hp) : 0.0;
     dst->last_hit_at = b->time;
     dst->stat_taken += dealt;
-    if (src && src->side != dst->side) src->stat_dmg += dealt;
+    if (src && src->side != dst->side) {
+        src->stat_dmg += dealt;
+        if (dst->is_boss) src->stat_boss_dmg += dealt;
+    }
 
     if (dst->alive && dst->has_skill && dst->ally_idx >= 0 && b->ally_ranges) {
         ShSkill *sk = &b->ally_ranges[dst->ally_idx].skill;
@@ -276,6 +280,7 @@ double sh_deal_hp_lose(ShBattle *b, int32_t src_slot, int32_t dst_slot, double a
         dst->stat_taken += dealt;
         if (src && src->side != dst->side) {
             src->stat_dmg += dealt;
+            src->stat_boss_dmg += dealt;
             if (src->side == SH_SIDE_ALLY && src->player_idx >= 0 && src->player_idx < b->player_count) {
                 b->players[src->player_idx].boss_dmg += dealt;
             }
@@ -311,6 +316,7 @@ double sh_deal_hp_lose(ShBattle *b, int32_t src_slot, int32_t dst_slot, double a
     dst->stat_taken += dealt;
     if (src && src->side != dst->side) {
         src->stat_dmg += dealt;
+        if (dst->is_boss) src->stat_boss_dmg += dealt;
     }
     if (dst->alive && dst->hp <= 0.0) {
         dst->hp = 0.0;
@@ -417,9 +423,12 @@ static void deal_burst_credit(ShBattle *b, int32_t credit_slot, int32_t dst_slot
         cr->stat_dmg += bd;
         if (dst_slot >= 0 && dst_slot < b->unit_count) {
             const ShUnit *dst = &b->units[dst_slot];
-            if (dst->is_boss && b->cfg.has_shared_boss &&
-                cr->player_idx >= 0 && cr->player_idx < b->player_count) {
-                b->players[cr->player_idx].boss_dmg += bd;
+            if (dst->is_boss) {
+                cr->stat_boss_dmg += bd;
+                if (b->cfg.has_shared_boss &&
+                    cr->player_idx >= 0 && cr->player_idx < b->player_count) {
+                    b->players[cr->player_idx].boss_dmg += bd;
+                }
             }
             if (was_alive && !dst->alive && dst->side == SH_SIDE_ENEMY) {
                 cr->stat_kills++;

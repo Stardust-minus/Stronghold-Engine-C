@@ -1116,6 +1116,54 @@ SH_API bool sh_settings_check_diy(
             else ssb_lit(&sb, "null");
             ssb_char(&sb, '}');
         }
+        /* Also validate & preserve bench slots (diyBench_5_1, diyBench_5_2, diyBench_6_1, diyBench_6_2) */
+        static const char *const kBenchKeys[4] = {
+            "diyBench_5_1", "diyBench_5_2", "diyBench_6_1", "diyBench_6_2"
+        };
+        static const uint8_t kBenchTiers[4] = { 5u, 5u, 6u, 6u };
+        for (size_t bi = 0; bi < 4u; bi++) {
+            const ParsedDiyPick *pk = NULL;
+            for (size_t ri = 0; ri < raw_cnt; ri++) {
+                if (strcmp(raw_picks[ri].slot_id, kBenchKeys[bi]) == 0) { pk = &raw_picks[ri]; break; }
+            }
+            if (!pk) continue;
+            if (is_kitted && !is_kitted(kitted_ctx, pk->char_id)) continue;
+            uint8_t btier = kBenchTiers[bi];
+            ShStrSet *tier_used = (btier == 5u) ? &used_t5 : &used_t6;
+            if (strset_has(tier_used, pk->char_id)) continue;
+
+            const ShSetDiyProto *pr = find_diy_proto(cat, btier, pk->char_id);
+            int8_t out_sk = 0;
+            const char *out_eq = NULL;
+            if (pr) {
+                if (pk->has_skill && pk->skill_idx != pr->locked_skill) continue;
+                if (pk->has_equip && strcmp(pk->equip_id, pr->locked_equip) != 0) continue;
+                out_sk = pr->locked_skill;
+                out_eq = pr->locked_equip[0] ? pr->locked_equip : NULL;
+            } else {
+                bool is_owned = strset_has(&cat->owned_pool, pk->char_id);
+                bool is_collab = collab_on && strset_has(&cat->excluded_pool, pk->char_id);
+                if (!is_owned && !is_collab) continue;
+                if (strset_has(&used_owned, pk->char_id)) continue;
+                out_sk = pk->has_skill ? pk->skill_idx : 2;
+                if (out_sk < 0 || out_sk > 2) continue;
+                out_eq = pk->has_equip ? pk->equip_id : NULL;
+                strset_add(&used_owned, pk->char_id);
+            }
+            strset_add(tier_used, pk->char_id);
+
+            if (!first) ssb_char(&sb, ',');
+            first = false;
+            ssb_json_str(&sb, kBenchKeys[bi]);
+            ssb_lit(&sb, ":{\"charId\":");
+            ssb_json_str(&sb, pk->char_id);
+            ssb_lit(&sb, ",\"skillIndex\":");
+            ssb_i64(&sb, out_sk);
+            ssb_lit(&sb, ",\"uniEquipId\":");
+            if (out_eq) ssb_json_str(&sb, out_eq);
+            else ssb_lit(&sb, "null");
+            ssb_char(&sb, '}');
+        }
     }
     ssb_char(&sb, '}');
     strset_free(&used_owned);

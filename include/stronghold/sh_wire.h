@@ -272,6 +272,18 @@ SH_API size_t sh_wire_emit_match_damage_multi(const ShBattle *const *battles,
                                               const ShGameData *gd,
                                               char *out, size_t cap);
 
+/* Emit aggregated m.damage JSON with explicit per-seat player_idx (supports shared 2P Boss & UNITE battles). */
+SH_API size_t sh_wire_emit_match_damage_multi_ex(const ShBattle *const *battles,
+                                                 const int32_t *player_idxs,
+                                                 int32_t seat_count,
+                                                 const char *match_id,
+                                                 const char *phase, int32_t round_num,
+                                                 bool frozen,
+                                                 const char *const *player_ids,
+                                                 const char *const *player_names,
+                                                 const ShGameData *gd,
+                                                 char *out, size_t cap);
+
 /* Emit b.ev JSON from event ring. Returns 0 if ring is empty.
  * Drains ring only when `out != NULL && ret < cap`. */
 SH_API size_t sh_wire_emit_events(ShEventRing *ring, const char *field_id,

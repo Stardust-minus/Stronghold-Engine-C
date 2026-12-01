@@ -190,6 +190,11 @@ typedef struct ShMatchCmd {
     bool           has_sub_ids;
     char           field_id_str[SH_LIVE_ID_MAX];  /* optional fieldId string for g.watch */
     char           player_id_str[SH_LIVE_ID_MAX]; /* optional playerId string for g.watch */
+    int32_t        diy_tier;                      /* g.diyChoose.tier */
+    char           diy_char_ids[4][SH_LIVE_ID_MAX]; /* g.diyChoose.charIds */
+    int32_t        diy_char_count;
+    int32_t        setup_revision;                /* optional setupRevision guard */
+    bool           has_setup_revision;
 } ShMatchCmd;
 
 /* =========================================================================
@@ -241,6 +246,35 @@ typedef struct ShLiveSeat {
     int32_t        lp_at_final;
     int32_t        pending_lp_loss;
     int32_t        unite_left;
+
+    /* Batch 9: watchPref, AI takeover round, AFK tracking, out-report, per-seat boss dmg & DIY stock */
+    int32_t        watch_pref_seat;     /* -1 if unset; updated only on manual g.watch */
+    int32_t        ai_takeover_round;   /* 0 if none, else round spectator took over AI */
+    int32_t        afk_rounds;
+    bool           afk_acted_this_prep;
+    bool           afk_warn;
+    double         prev_battle_boss_dmg;
+    uint8_t        boss_dmg_milestone_mask;
+    char          *out_result_json;     /* personal m.private.out snapshot before board wipe */
+
+    char           diy_chosen_t5[4][SH_LIVE_ID_MAX];
+    int32_t        diy_chosen_t5_cnt;
+    bool           diy_picked_t5;
+    char           diy_chosen_t6[4][SH_LIVE_ID_MAX];
+    int32_t        diy_chosen_t6_cnt;
+    bool           diy_picked_t6;
+    char           diy_active_slot[12][SH_LIVE_ID_MAX];
+    char           diy_active_char[12][SH_LIVE_ID_MAX];
+    int32_t        diy_active_skill[12];
+    char           diy_active_equip[12][SH_LIVE_ID_MAX];
+    int32_t        diy_active_tier[12];
+    int32_t        diy_active_shop_lvl[12];
+    bool           diy_active_banned[12];
+    int32_t        diy_stock_left[12];
+    int32_t        diy_stock_cap[12];
+    int32_t        diy_active_count;
+    char           diy_bring_slots[12][SH_LIVE_ID_MAX];
+    int32_t        diy_bring_slot_count;
 } ShLiveSeat;
 
 typedef struct ShLiveMatchConfig {
@@ -330,6 +364,12 @@ typedef struct ShLiveMatchConfig {
 } ShLiveMatchConfig;
 
 #define SH_TEST_PUBLIC_LOG_CAP 12u
+#define SH_PENDING_MSG_CAP     24
+
+typedef struct ShPendingMsg {
+    int32_t target_seat; /* -1 = broadcast, >=0 = unicast seat */
+    char    json[640];
+} ShPendingMsg;
 
 typedef struct ShTestLogEntry {
     uint32_t seq;
@@ -563,6 +603,22 @@ typedef struct ShLiveMatch {
     int32_t                seat_boss_pair_idx[SH_MAX_PLAYER_CAPACITY];
     int32_t                seat_boss_partner[SH_MAX_PLAYER_CAPACITY];
     int64_t                boss_overtime_at_ms;
+
+    /* Batch 9: pause deadline shift, offline hold, b.pool throttle, frozen m.damage, ephemeral msg queue, end reason */
+    int64_t                paused_at_ms;
+    bool                   offline_hold;
+    int64_t                offline_hold_at_ms;
+    int64_t                offline_hold_deadline_ms;
+    int64_t                last_b_pool_emit_ms;
+    int64_t                last_b_pool_hp_sent;
+    int32_t                last_b_pool_team_lp_sent;
+    char                  *last_damage_json;
+    size_t                 last_damage_len;
+    ShPendingMsg           pending_msgs[SH_PENDING_MSG_CAP];
+    int32_t                pending_msg_count;
+    int32_t                pending_afk_removed_seat;
+    char                   end_reason[24];
+    uint32_t               seat_follow_field_pending_mask; /* send prep-scout m.field on next tick */
 } ShLiveMatch;
 
 /* =========================================================================
@@ -599,6 +655,16 @@ SH_API void          sh_live_match_set_connected(ShLiveMatch *lm, int32_t seat,
                                                  bool connected, bool offline_takeover,
                                                  int64_t now_ms);
 SH_API int32_t       sh_live_match_take_kicked_seat(ShLiveMatch *lm);
+SH_API int32_t       sh_live_match_take_afk_removed_seat(ShLiveMatch *lm);
+SH_API int32_t       sh_live_match_resolve_follow_seat(const ShLiveMatch *lm, int32_t pref_seat, int32_t exclude_seat);
+SH_API int32_t       sh_live_match_resolve_field_seat(const ShLiveMatch *lm, const char *field_id,
+                                                      const char *player_id, bool *out_is_unite);
+SH_API size_t        sh_live_match_emit_result_json_for_seat(const ShLiveMatch *lm, int32_t seat,
+                                                             const char *recipient_pid,
+                                                             char *buf, size_t cap);
+SH_API size_t        sh_live_match_emit_snap_for_seat(const ShLiveMatch *lm, int32_t target_seat,
+                                                      bool is_unite, char *buf, size_t cap);
+SH_API size_t        sh_live_match_emit_damage_snapshot(const ShLiveMatch *lm, char *buf, size_t cap);
 
 /* =========================================================================
  * C2S Command Execution & Direct Raw JSON g.* Routing

@@ -409,6 +409,7 @@ typedef struct ShUnit {
 
     /* Combat counters */
     double stat_dmg;
+    double stat_boss_dmg;
     int32_t stat_kills;
     double stat_heal;
     double stat_taken;

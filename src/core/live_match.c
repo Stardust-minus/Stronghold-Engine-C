@@ -375,10 +375,136 @@ static inline void mark_dirty_seat(ShLiveMatch *lm, int32_t seat, bool pub) {
                     lm->seat_peek_pending_mask |= (UINT32_C(1) << (uint32_t)w);
                 }
             }
+            bool is_boss_r = (lm->boss_round > 0 && lm->round == lm->boss_round) || lm->hidden_core_active;
+            int32_t mate = lm->seat_boss_partner[seat];
+            if (is_boss_r && mate >= 0 && mate < lm->match.num_players && mate != seat) {
+                lm->dirty_private_mask |= (UINT32_C(1) << (uint32_t)mate);
+            }
         }
     }
     if (pub) lm->dirty_public = true;
     lm->seq++;
+}
+
+static void lm_mark_pool_peers_dirty(ShLiveMatch *lm, int32_t acting_seat) {
+    if (!lm) return;
+    int32_t grp = acting_seat / 4;
+    for (int32_t s = 0; s < lm->match.num_players; s++) {
+        if (s == acting_seat) continue;
+        if ((s / 4) != grp) continue;
+        if (!seat_alive(lm, s) || lm->match.players[s].is_bot) continue;
+        lm->dirty_private_mask |= (UINT32_C(1) << (uint32_t)s);
+    }
+}
+
+static void lm_push_pending_msg(ShLiveMatch *lm, int32_t target_seat, const char *json) {
+    if (!lm || !json || !json[0]) return;
+    if (lm->pending_msg_count >= SH_PENDING_MSG_CAP) {
+        memmove(&lm->pending_msgs[0], &lm->pending_msgs[1],
+                (size_t)(SH_PENDING_MSG_CAP - 1) * sizeof(ShPendingMsg));
+        lm->pending_msg_count = SH_PENDING_MSG_CAP - 1;
+    }
+    ShPendingMsg *pm = &lm->pending_msgs[lm->pending_msg_count++];
+    pm->target_seat = target_seat;
+    copy_str_bounded(pm->json, sizeof(pm->json), json);
+}
+
+static void lm_push_toast(ShLiveMatch *lm, int32_t target_seat, const char *kind, const char *text) {
+    if (!lm || !text) return;
+    char buf[640];
+    ShJsonBuf jb;
+    jbuf_init(&jb, buf, sizeof(buf));
+    JBUF_LIT(&jb, "{\"t\":\"m.toast\",\"kind\":");
+    jbuf_str(&jb, (kind && kind[0]) ? kind : "info");
+    JBUF_LIT(&jb, ",\"text\":");
+    jbuf_str(&jb, text);
+    jbuf_char(&jb, '}');
+    size_t n = jbuf_finish(&jb);
+    if (n > 0u && n < sizeof(buf)) lm_push_pending_msg(lm, target_seat, buf);
+}
+
+static void lm_push_ticker(ShLiveMatch *lm, const char *type, int32_t priority,
+                           const char *player_id, const char *text) {
+    if (!lm || !text) return;
+    char buf[640];
+    ShJsonBuf jb;
+    jbuf_init(&jb, buf, sizeof(buf));
+    JBUF_LIT(&jb, "{\"t\":\"m.ticker\",\"id\":");
+    jbuf_u64(&jb, ++lm->seq);
+    JBUF_LIT(&jb, ",\"type\":");
+    jbuf_str(&jb, (type && type[0]) ? type : "CUSTOM");
+    JBUF_LIT(&jb, ",\"priority\":");
+    jbuf_i64(&jb, priority);
+    if (player_id && player_id[0]) {
+        JBUF_LIT(&jb, ",\"playerId\":");
+        jbuf_str(&jb, player_id);
+    }
+    JBUF_LIT(&jb, ",\"text\":");
+    jbuf_str(&jb, text);
+    jbuf_char(&jb, '}');
+    size_t n = jbuf_finish(&jb);
+    if (n > 0u && n < sizeof(buf)) lm_push_pending_msg(lm, SH_EMIT_ALL, buf);
+}
+
+static void lm_push_layer(ShLiveMatch *lm, int32_t seat, const char *bond_id, int32_t add) {
+    if (!lm || !seat_valid(lm, seat) || !bond_id || !bond_id[0] || add <= 0) return;
+    char buf[256];
+    ShJsonBuf jb;
+    jbuf_init(&jb, buf, sizeof(buf));
+    JBUF_LIT(&jb, "{\"t\":\"m.layer\",\"playerId\":");
+    jbuf_str(&jb, lm->player_ids[seat]);
+    JBUF_LIT(&jb, ",\"bondId\":");
+    jbuf_str(&jb, bond_id);
+    JBUF_LIT(&jb, ",\"add\":");
+    jbuf_i64(&jb, add);
+    jbuf_char(&jb, '}');
+    size_t n = jbuf_finish(&jb);
+    if (n > 0u && n < sizeof(buf)) lm_push_pending_msg(lm, seat, buf);
+}
+
+/* Largest-remainder proportional sync of alive players' LP to lm->team_lp during Boss/Hidden Core */
+static void lm_sync_team_lp(ShLiveMatch *lm) {
+    if (!lm) return;
+    int32_t alive_seats[SH_MAX_PLAYER_CAPACITY];
+    int32_t na = 0;
+    int32_t base_sum = 0;
+    for (int32_t s = 0; s < lm->match.num_players; s++) {
+        if (!seat_alive(lm, s)) continue;
+        alive_seats[na++] = s;
+        int32_t w = lm->seats[s].lp_at_final > 0 ? lm->seats[s].lp_at_final
+                                                 : (lm->match.players[s].hp > 0 ? lm->match.players[s].hp : 1);
+        base_sum += w;
+    }
+    if (na <= 0) return;
+    int32_t target = lm->team_lp > 0 ? lm->team_lp : 0;
+    if (target == 0) {
+        for (int32_t i = 0; i < na; i++) lm->match.players[alive_seats[i]].hp = 0;
+        return;
+    }
+    int32_t shares[SH_MAX_PLAYER_CAPACITY];
+    double rems[SH_MAX_PLAYER_CAPACITY];
+    int32_t assigned = 0;
+    for (int32_t i = 0; i < na; i++) {
+        int32_t s = alive_seats[i];
+        int32_t w = lm->seats[s].lp_at_final > 0 ? lm->seats[s].lp_at_final : 1;
+        double exact = (base_sum > 0) ? ((double)target * (double)w / (double)base_sum)
+                                      : ((double)target / (double)na);
+        shares[i] = (int32_t)floor(exact);
+        rems[i] = exact - (double)shares[i];
+        assigned += shares[i];
+    }
+    int32_t rem_cnt = target - assigned;
+    for (int32_t k = 0; k < rem_cnt; k++) {
+        int32_t best = 0;
+        for (int32_t i = 1; i < na; i++) {
+            if (rems[i] > rems[best]) best = i;
+        }
+        shares[best]++;
+        rems[best] = -1.0;
+    }
+    for (int32_t i = 0; i < na; i++) {
+        lm->match.players[alive_seats[i]].hp = shares[i];
+    }
 }
 
 static int32_t count_board_units_p(const ShMatchPlayer *p) {
@@ -822,6 +948,12 @@ static void free_seat_combat_storage(ShLiveMatch *lm, int32_t seat) {
 
 static void enter_phase(ShLiveMatch *lm, ShMatchPhase next_phase, int64_t now_ms);
 static void start_combat_phase(ShLiveMatch *lm, int64_t now_ms);
+static void lm_parse_seat_not_owned(ShLiveMatch *lm, int32_t seat);
+static void lm_resolve_seat_diy(ShLiveMatch *lm, int32_t seat, bool reset_picks);
+static void lm_release_seat_pool_units(ShLiveMatch *lm, int32_t seat);
+static void lm_reassign_watchers_after_departure(ShLiveMatch *lm, int32_t departed_seat);
+static int32_t lm_resolve_unit_owner_seat(const ShLiveMatch *lm, const ShBattle *b,
+                                          int32_t fallback_seat, const ShUnit *u);
 
 /* =========================================================================
  * Configuration & Lifecycle
@@ -1367,7 +1499,11 @@ ShLiveErr sh_live_match_init(ShLiveMatch *lm, const ShLiveMatchConfig *cfg) {
     }
     lm->ai_picks_last = cfg->ai_picks_last;
     lm->pending_kicked_seat = -1;
+    lm->pending_afk_removed_seat = -1;
+    lm->last_b_pool_hp_sent = -1;
+    lm->last_b_pool_team_lp_sent = -1;
     for (int32_t s = 0; s < SH_MAX_PLAYER_CAPACITY; s++) {
+        lm->seats[s].watch_pref_seat = -1;
         lm->seat_reroll_proposed_rev[s] = -1;
         lm->seat_kick_failed_round[s] = -1;
         lm->seat_boss_pair_idx[s] = -1;
@@ -1393,6 +1529,8 @@ ShLiveErr sh_live_match_init(ShLiveMatch *lm, const ShLiveMatchConfig *cfg) {
         if (cfg->seat_skins_json && cfg->seat_skins_json[s] && cfg->seat_skins_json[s][0]) {
             lm->seat_skins_json[s] = strdup(cfg->seat_skins_json[s]);
         }
+        lm_parse_seat_not_owned(lm, s);
+        lm_resolve_seat_diy(lm, s, true);
     }
 
     lm->last_tick_ms = cfg->start_ms;
@@ -1412,7 +1550,10 @@ void sh_live_match_deinit(ShLiveMatch *lm) {
         free(lm->seat_skins_json[s]);     lm->seat_skins_json[s] = NULL;
         free(lm->seat_events[s]);         lm->seat_events[s] = NULL;
         free(lm->seat_vis[s]);            lm->seat_vis[s] = NULL;
+        free(lm->seats[s].out_result_json); lm->seats[s].out_result_json = NULL;
     }
+    free(lm->last_damage_json); lm->last_damage_json = NULL;
+    lm->last_damage_len = 0u;
     if (lm->unite_battle)  { sh_battle_destroy(lm->unite_battle);  lm->unite_battle = NULL; }
     free(lm->unite_bus);     lm->unite_bus = NULL;
     if (lm->unite_kits)    { sh_kit_runtime_destroy(lm->unite_kits); lm->unite_kits = NULL; }
@@ -1514,6 +1655,7 @@ ShLiveErr sh_live_match_adopt_ai_seat(ShLiveMatch *lm, int32_t seat,
     p->ready = 0u;
     ls->connected = true;
     ls->autoplay = false;
+    ls->ai_takeover_round = lm->round > 0 ? lm->round : 1;
     if (new_name && new_name[0]) {
         copy_str_bounded(lm->player_names[seat], sizeof(lm->player_names[seat]), new_name);
     }
@@ -1790,6 +1932,11 @@ static int32_t lm_seat_potential_for(const ShLiveMatch *lm, int32_t seat, const 
     return 6;
 }
 
+static void lm_parse_seat_not_owned(ShLiveMatch *lm, int32_t seat);
+static void lm_resolve_seat_diy(ShLiveMatch *lm, int32_t seat, bool reset_picks);
+static void lm_inject_diy_into_shop(ShLiveMatch *lm, int32_t seat);
+static int32_t lm_diy_stock_idx_for_chess(const ShLiveMatch *lm, int32_t seat, int32_t chess_idx);
+
 static void lm_seat_cult_mul(const ShLiveMatch *lm, int32_t seat, const char *char_id,
                              double *out_atk, double *out_def, double *out_hp) {
     /* Default official cultivation: E2 Lv.60 (cultivate=3 -> 1.1x ATK/DEF/HP) */
@@ -1811,6 +1958,400 @@ static void lm_seat_cult_mul(const ShLiveMatch *lm, int32_t seat, const char *ch
     if (out_atk) *out_atk = atk;
     if (out_def) *out_def = def;
     if (out_hp)  *out_hp  = hp;
+}
+
+static void lm_parse_seat_not_owned(ShLiveMatch *lm, int32_t seat) {
+    if (!lm || !lm->rules_rt || !seat_valid(lm, seat)) return;
+    ShStandInResolver *sr = &lm->rules_rt->seats[seat].standin;
+    memset(sr, 0, sizeof(*sr));
+    const char *json = lm->seat_not_owned_json[seat];
+    if (!json || json[0] != '[') return;
+    const char *p = json + 1;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (*p == ']' || *p == '\0') break;
+        if (*p != '"') { p++; continue; }
+        p++;
+        char id[SH_RULES_ID_MAX];
+        size_t n = 0u;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            if (n + 1u < sizeof(id)) id[n++] = *p;
+            p++;
+        }
+        id[n] = '\0';
+        if (*p == '"') p++;
+        if (n > 0u) sh_standin_mark_dropped(sr, id);
+    }
+}
+
+static int32_t lm_diy_tier_of_slot_key(const ShLiveMatch *lm, const char *slot_key) {
+    if (!slot_key || !slot_key[0]) return 0;
+    if (lm && lm->rules_catalog) {
+        for (int32_t i = 0; i < lm->rules_catalog->diy.slot_count; i++) {
+            if (strcmp(lm->rules_catalog->diy.slots[i].base_id, slot_key) == 0) {
+                return lm->rules_catalog->diy.slots[i].tier;
+            }
+        }
+    }
+    if (strstr(slot_key, "_5_") || strstr(slot_key, "diyBench_5")) return 5;
+    if (strstr(slot_key, "_6_") || strstr(slot_key, "diyBench_6")) return 6;
+    return 0;
+}
+
+static void lm_parse_seat_diy_preset(const ShLiveMatch *lm, int32_t seat, ShDiyLoadout *out) {
+    memset(out, 0, sizeof(*out));
+    if (!lm || !seat_valid(lm, seat)) return;
+    const char *json = lm->seat_diy_json[seat];
+    if (!json || json[0] != '{') return;
+
+    const char *p = json + 1;
+    int32_t depth = 1;
+    while (*p && depth > 0) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (*p == '}' || *p == '\0') break;
+        if (*p != '"') { p++; continue; }
+        p++;
+        char key[SH_RULES_ID_MAX];
+        size_t kn = 0u;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            if (kn + 1u < sizeof(key)) key[kn++] = *p;
+            p++;
+        }
+        key[kn] = '\0';
+        if (*p == '"') p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != ':') continue;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == '{') {
+            const char *obj_start = p;
+            int32_t od = 0;
+            bool in_str = false;
+            while (*p) {
+                if (*p == '"' && (p == obj_start || p[-1] != '\\')) in_str = !in_str;
+                else if (!in_str) {
+                    if (*p == '{') od++;
+                    else if (*p == '}') { od--; p++; if (od == 0) break; continue; }
+                }
+                p++;
+            }
+            if (kn > 0u && out->pick_count < SH_DIY_MAX_PICKS) {
+                const char *cid_v = lm_json_find_in_obj(obj_start, "charId");
+                char cid[SH_RULES_ID_MAX] = {0};
+                if (cid_v && lm_json_read_str_val(cid_v, cid, sizeof(cid)) && cid[0]) {
+                    ShDiyPick *pk = &out->picks[out->pick_count++];
+                    memset(pk, 0, sizeof(*pk));
+                    copy_str_bounded(pk->slot_key, sizeof(pk->slot_key), key);
+                    copy_str_bounded(pk->char_id, sizeof(pk->char_id), cid);
+                    pk->skill_index = -1;
+                    const char *sv = lm_json_find_in_obj(obj_start, "skillIndex");
+                    int32_t si = -1;
+                    if (sv && lm_json_read_int_val(sv, &si)) pk->skill_index = si;
+                    const char *mv = lm_json_find_in_obj(obj_start, "uniEquipId");
+                    if (mv) (void)lm_json_read_str_val(mv, pk->uni_equip_id, sizeof(pk->uni_equip_id));
+                }
+            }
+        } else {
+            /* Skip scalar/array value */
+            int32_t ad = 0;
+            bool in_str = false;
+            while (*p) {
+                if (*p == '"' && p[-1] != '\\') in_str = !in_str;
+                else if (!in_str) {
+                    if (*p == '[' || *p == '{') ad++;
+                    else if (*p == ']' || *p == '}') {
+                        if (ad == 0) break;
+                        ad--;
+                    } else if (*p == ',' && ad == 0) break;
+                }
+                p++;
+            }
+        }
+    }
+}
+
+static bool lm_diy_char_off_status(const ShLiveMatch *lm, const char *char_id,
+                                   char banned_bonds[4][32], int32_t *out_banned_cnt) {
+    if (out_banned_cnt) *out_banned_cnt = 0;
+    if (!lm || !lm->rules_catalog || !char_id || !char_id[0]) return false;
+    uint32_t off_mask = lm->drawn_disabled_bond_mask | lm->static_disabled_bond_mask;
+    const ShDiyCatalog *dc = &lm->rules_catalog->diy;
+    for (int32_t i = 0; i < dc->operator_count; i++) {
+        if (strcmp(dc->operators[i].char_id, char_id) != 0) continue;
+        const ShDiyOperatorDef *op = &dc->operators[i];
+        if (op->bond_count <= 0) return false;
+        int32_t bcnt = 0;
+        for (int32_t bi = 0; bi < op->bond_count && bi < 4; bi++) {
+            int32_t rbi = sh_rules_find_bond(lm->rules_catalog, op->bond_ids[bi]);
+            if (rbi >= 0 && rbi < 32 && (off_mask & (UINT32_C(1) << (uint32_t)rbi)) != 0u) {
+                if (banned_bonds && bcnt < 4) {
+                    copy_str_bounded(banned_bonds[bcnt], 32u, op->bond_ids[bi]);
+                }
+                bcnt++;
+            }
+        }
+        if (out_banned_cnt) *out_banned_cnt = bcnt;
+        return (bcnt == op->bond_count);
+    }
+    return false;
+}
+
+static void lm_resolve_seat_diy(ShLiveMatch *lm, int32_t seat, bool reset_picks) {
+    if (!lm || !seat_valid(lm, seat)) return;
+    ShLiveSeat *ls = &lm->seats[seat];
+    if (reset_picks) {
+        ls->diy_picked_t5 = false;
+        ls->diy_picked_t6 = false;
+        ls->diy_chosen_t5_cnt = 0;
+        ls->diy_chosen_t6_cnt = 0;
+    }
+    ls->diy_active_count = 0;
+    if (lm->rules_rt) {
+        memset(&lm->rules_rt->seats[seat].diy, 0, sizeof(lm->rules_rt->seats[seat].diy));
+    }
+
+    ShDiyLoadout preset;
+    lm_parse_seat_diy_preset(lm, seat, &preset);
+    if (preset.pick_count <= 0) return;
+
+    /* For each tier (5 and 6), collect ordered candidates: slotted first, then diyBench_* */
+    for (int32_t tier = 5; tier <= 6; tier++) {
+        const ShDiyPick *cands[12];
+        bool is_bench[12];
+        int32_t nc = 0;
+        /* Collect default slot IDs for this tier */
+        char slot_ids[6][SH_LIVE_ID_MAX];
+        int32_t slot_shop_lvls[6];
+        int32_t nslots = 0;
+        if (lm->rules_catalog) {
+            for (int32_t si = 0; si < lm->rules_catalog->diy.slot_count && nslots < 6; si++) {
+                if (lm->rules_catalog->diy.slots[si].tier == tier) {
+                    copy_str_bounded(slot_ids[nslots], SH_LIVE_ID_MAX, lm->rules_catalog->diy.slots[si].base_id);
+                    slot_shop_lvls[nslots] = lm->rules_catalog->diy.slots[si].shop_level > 0
+                                                 ? lm->rules_catalog->diy.slots[si].shop_level : tier;
+                    nslots++;
+                }
+            }
+        }
+        if (nslots == 0) {
+            snprintf(slot_ids[0], SH_LIVE_ID_MAX, "chess_char_%d_diy1_a", tier);
+            snprintf(slot_ids[1], SH_LIVE_ID_MAX, "chess_char_%d_diy2_a", tier);
+            slot_shop_lvls[0] = tier;
+            slot_shop_lvls[1] = tier;
+            nslots = 2;
+        }
+        /* First pass: slotted picks */
+        for (int32_t i = 0; i < preset.pick_count && nc < 12; i++) {
+            if (lm_diy_tier_of_slot_key(lm, preset.picks[i].slot_key) != tier) continue;
+            if (strncmp(preset.picks[i].slot_key, "diyBench_", 9) == 0) continue;
+            cands[nc] = &preset.picks[i];
+            is_bench[nc] = false;
+            nc++;
+        }
+        /* Second pass: bench picks */
+        for (int32_t i = 0; i < preset.pick_count && nc < 12; i++) {
+            if (lm_diy_tier_of_slot_key(lm, preset.picks[i].slot_key) != tier) continue;
+            if (strncmp(preset.picks[i].slot_key, "diyBench_", 9) != 0) continue;
+            cands[nc] = &preset.picks[i];
+            is_bench[nc] = true;
+            nc++;
+        }
+        if (nc == 0) continue;
+
+        int32_t want = nc < nslots ? nc : nslots;
+        char (*chosen_arr)[SH_LIVE_ID_MAX] = (tier == 5) ? ls->diy_chosen_t5 : ls->diy_chosen_t6;
+        int32_t *chosen_cnt = (tier == 5) ? &ls->diy_chosen_t5_cnt : &ls->diy_chosen_t6_cnt;
+        bool picked = (tier == 5) ? ls->diy_picked_t5 : ls->diy_picked_t6;
+
+        /* Map chosen candidates to active slots: keep slotted chosen in original slot, fill freed slots with bench */
+        bool slot_used[6] = { false, false, false, false, false, false };
+        const ShDiyPick *slot_pick[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+        bool cand_placed[12] = { false };
+
+        if (nslots > 2) {
+            /* 12-slot seasons (diyBring): all up-to-6 slotted + promoted bench candidates occupy slots 1..6 */
+            for (int32_t ci = 0; ci < nc; ci++) {
+                if (is_bench[ci]) continue;
+                for (int32_t si = 0; si < nslots; si++) {
+                    if (!slot_used[si] && strcmp(slot_ids[si], cands[ci]->slot_key) == 0) {
+                        slot_used[si] = true;
+                        slot_pick[si] = cands[ci];
+                        cand_placed[ci] = true;
+                        break;
+                    }
+                }
+            }
+            for (int32_t ci = 0; ci < nc; ci++) {
+                if (cand_placed[ci]) continue;
+                for (int32_t si = 0; si < nslots; si++) {
+                    if (!slot_used[si]) {
+                        slot_used[si] = true;
+                        slot_pick[si] = cands[ci];
+                        cand_placed[ci] = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            if (!picked || *chosen_cnt != want) {
+                *chosen_cnt = 0;
+                for (int32_t pass = 0; pass < 2 && *chosen_cnt < want; pass++) {
+                    for (int32_t ci = 0; ci < nc && *chosen_cnt < want; ci++) {
+                        bool is_off = lm_diy_char_off_status(lm, cands[ci]->char_id, NULL, NULL);
+                        if ((pass == 0 && is_off) || (pass == 1 && !is_off)) continue;
+                        copy_str_bounded(chosen_arr[(*chosen_cnt)++], SH_LIVE_ID_MAX, cands[ci]->char_id);
+                    }
+                }
+            }
+            for (int32_t ch = 0; ch < *chosen_cnt; ch++) {
+                for (int32_t ci = 0; ci < nc; ci++) {
+                    if (cand_placed[ci] || is_bench[ci]) continue;
+                    if (strcmp(cands[ci]->char_id, chosen_arr[ch]) == 0) {
+                        for (int32_t si = 0; si < nslots; si++) {
+                            if (!slot_used[si] && strcmp(slot_ids[si], cands[ci]->slot_key) == 0) {
+                                slot_used[si] = true;
+                                slot_pick[si] = cands[ci];
+                                cand_placed[ci] = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            for (int32_t ch = 0; ch < *chosen_cnt; ch++) {
+                for (int32_t ci = 0; ci < nc; ci++) {
+                    if (cand_placed[ci]) continue;
+                    if (strcmp(cands[ci]->char_id, chosen_arr[ch]) == 0) {
+                        for (int32_t si = 0; si < nslots; si++) {
+                            if (!slot_used[si]) {
+                                slot_used[si] = true;
+                                slot_pick[si] = cands[ci];
+                                cand_placed[ci] = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        int32_t coop_mul = (lm->match.num_players >= 2) ? 2 : 1;
+        int32_t base_cap = (tier == 5) ? 8 : 5;
+        for (int32_t si = 0; si < nslots && ls->diy_active_count < 12; si++) {
+            if (!slot_pick[si]) continue;
+            int32_t ai = ls->diy_active_count++;
+            copy_str_bounded(ls->diy_active_slot[ai], SH_LIVE_ID_MAX, slot_ids[si]);
+            copy_str_bounded(ls->diy_active_char[ai], SH_LIVE_ID_MAX, slot_pick[si]->char_id);
+            ls->diy_active_skill[ai] = slot_pick[si]->skill_index;
+            copy_str_bounded(ls->diy_active_equip[ai], SH_LIVE_ID_MAX, slot_pick[si]->uni_equip_id);
+            ls->diy_active_tier[ai] = tier;
+            ls->diy_active_shop_lvl[ai] = slot_shop_lvls[si];
+            ls->diy_active_banned[ai] = lm_diy_char_off_status(lm, slot_pick[si]->char_id, NULL, NULL);
+            bool allowed_by_bring = true;
+            if (lm->cfg.has_diy_bring) {
+                if (!ls->diy_bring_confirmed) {
+                    allowed_by_bring = false;
+                } else {
+                    allowed_by_bring = false;
+                    for (int32_t bi = 0; bi < ls->diy_bring_slot_count; bi++) {
+                        if (strcmp(ls->diy_bring_slots[bi], slot_ids[si]) == 0) {
+                            allowed_by_bring = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            ls->diy_stock_cap[ai] = (!ls->diy_active_banned[ai] && allowed_by_bring) ? (base_cap * coop_mul) : 0;
+            ls->diy_stock_left[ai] = ls->diy_stock_cap[ai];
+            if (lm->rules_rt && lm->rules_rt->seats[seat].diy.pick_count < SH_DIY_MAX_PICKS) {
+                ShDiyPick *dp = &lm->rules_rt->seats[seat].diy.picks[lm->rules_rt->seats[seat].diy.pick_count++];
+                memset(dp, 0, sizeof(*dp));
+                copy_str_bounded(dp->slot_key, sizeof(dp->slot_key), slot_ids[si]);
+                copy_str_bounded(dp->char_id, sizeof(dp->char_id), slot_pick[si]->char_id);
+                dp->skill_index = slot_pick[si]->skill_index;
+                copy_str_bounded(dp->uni_equip_id, sizeof(dp->uni_equip_id), slot_pick[si]->uni_equip_id);
+            }
+        }
+    }
+}
+
+static int32_t lm_diy_stock_idx_for_chess(const ShLiveMatch *lm, int32_t seat, int32_t chess_idx) {
+    if (!lm || !seat_valid(lm, seat) || chess_idx < 0) return -1;
+    const ShLiveSeat *ls = &lm->seats[seat];
+    if (ls->diy_active_count <= 0) return -1;
+    char ctmp[32];
+    const char *cid_s = resolve_chess_id_str(lm, chess_idx, ctmp);
+    if (!cid_s || !cid_s[0]) return -1;
+    for (int32_t i = 0; i < ls->diy_active_count; i++) {
+        if (strcmp(ls->diy_active_slot[i], cid_s) == 0) return i;
+    }
+    return -1;
+}
+
+static void lm_inject_diy_into_shop(ShLiveMatch *lm, int32_t seat) {
+    if (!lm || !seat_valid(lm, seat) || !lm->match.catalog) return;
+    ShLiveSeat *ls = &lm->seats[seat];
+    if (ls->diy_active_count <= 0) return;
+    ShMatchPlayer *p = &lm->match.players[seat];
+    const ShMatchCatalog *cat = lm->match.catalog;
+    ShSharedPool *sp = sh_match_pool_for(&lm->match, seat);
+
+    for (int32_t sl = 0; sl < SH_MATCH_SHOP_SLOTS; sl++) {
+        if (p->shop[sl].kind != SH_SLOT_CHESS || p->shop[sl].bought || p->shop[sl].locked) continue;
+        int16_t cur_ci = p->shop[sl].chess_idx;
+        if (cur_ci < 0 || cur_ci >= cat->num_chess) continue;
+        int32_t slot_tier = (int32_t)cat->chess[cur_ci].tier;
+        if (slot_tier != 5 && slot_tier != 6) continue;
+
+        /* Compute total shared copies in this tier + eligible private DIY copies */
+        int32_t diy_total = 0;
+        int32_t diy_cands[12];
+        int32_t diy_cidx[12];
+        int32_t ndiy = 0;
+        for (int32_t k = 0; k < ls->diy_active_count; k++) {
+            if (ls->diy_active_banned[k] || ls->diy_stock_left[k] <= 0) continue;
+            if (ls->diy_active_tier[k] != slot_tier) continue;
+            if (p->level < ls->diy_active_shop_lvl[k]) continue;
+            int32_t cat_ci = -1;
+            for (int32_t ci = 0; ci < cat->num_chess; ci++) {
+                char ctmp[32];
+                if (strcmp(resolve_chess_id_str(lm, ci, ctmp), ls->diy_active_slot[k]) == 0) {
+                    cat_ci = ci;
+                    break;
+                }
+            }
+            if (cat_ci < 0) continue;
+            diy_cands[ndiy] = k;
+            diy_cidx[ndiy] = cat_ci;
+            diy_total += ls->diy_stock_left[k];
+            ndiy++;
+        }
+        if (ndiy == 0 || diy_total <= 0) continue;
+        int32_t shared_total = 0;
+        if (sp) {
+            for (int32_t ci = 0; ci < cat->num_chess && ci < sp->num_chess; ci++) {
+                if ((int32_t)cat->chess[ci].tier == slot_tier && sh_pool_has(sp, ci)) {
+                    shared_total += sh_pool_left(sp, ci);
+                }
+            }
+        }
+        int32_t roll = sh_rng_int(&lm->match.rng_shop, shared_total + diy_total);
+        if (roll < diy_total) {
+            int32_t acc = 0;
+            for (int32_t j = 0; j < ndiy; j++) {
+                acc += ls->diy_stock_left[diy_cands[j]];
+                if (roll < acc) {
+                    p->shop[sl].chess_idx = (int16_t)diy_cidx[j];
+                    p->shop[sl].price = cat->chess[diy_cidx[j]].price > 0 ? cat->chess[diy_cidx[j]].price : slot_tier;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static void spawn_player_board_into_battle_ex(ShLiveMatch *lm, int32_t seat, ShBattle *b,
@@ -2211,7 +2752,66 @@ typedef struct LmSeatVisCache {
     int32_t  unit_ids[256];
     uint64_t unit_flags[256];
     double   unit_iv[256];
+    int32_t  emitted_unit_count;
 } LmSeatVisCache;
+
+static void lm_battle_vis_diff(const ShBattle *b, LmSeatVisCache *vc, ShEventRing *ev_ring) {
+    if (!b || !vc || !ev_ring) return;
+    static const struct { uint64_t flag; uint8_t st_id; } kVisStatuses[] = {
+        { SH_FLAG_STUN,         SH_STATUS_STUN },
+        { SH_FLAG_FREEZE,       SH_STATUS_FREEZE },
+        { SH_FLAG_COLD,         SH_STATUS_COLD },
+        { SH_FLAG_SLEEP,        SH_STATUS_SLEEP },
+        { SH_FLAG_BIND,         SH_STATUS_BIND },
+        { SH_FLAG_SILENCE,      SH_STATUS_SILENCE },
+        { SH_FLAG_FEAR,         SH_STATUS_FEAR },
+        { SH_FLAG_TREMBLE,      SH_STATUS_TREMBLE },
+        { SH_FLAG_DISARM,       SH_STATUS_DISARM },
+        { SH_FLAG_TAUNT,        SH_STATUS_TAUNT },
+        { SH_FLAG_LEVITATE,     SH_STATUS_LEVITATE },
+        { SH_FLAG_CAMOU,        SH_STATUS_CAMOU },
+        { SH_FLAG_STEALTH,      SH_STATUS_STEALTH },
+        { SH_FLAG_INVULNERABLE, SH_STATUS_INVULNERABLE },
+    };
+    int32_t uc = b->unit_count < 256 ? b->unit_count : 256;
+    for (int32_t ui = 0; ui < uc; ui++) {
+        const ShUnit *u = &b->units[ui];
+        uint64_t cur_f = (u->alive && u->deployed && u->has_stats) ? u->s.flags : 0u;
+        double cur_iv = (u->alive && u->deployed && u->has_stats && u->s.interval > 0.05) ? u->s.interval : 0.0;
+        if (vc->unit_ids[ui] != u->id) {
+            vc->unit_ids[ui] = u->id;
+            vc->unit_flags[ui] = cur_f;
+            vc->unit_iv[ui] = cur_iv;
+            if (cur_f != 0u) {
+                for (size_t si = 0u; si < sizeof(kVisStatuses) / sizeof(kVisStatuses[0]); si++) {
+                    if (cur_f & kVisStatuses[si].flag) {
+                        sh_ev_push_status(ev_ring, u->id, kVisStatuses[si].st_id, 1.0);
+                    }
+                }
+            }
+            continue;
+        }
+        uint64_t diff = vc->unit_flags[ui] ^ cur_f;
+        if (diff != 0u) {
+            for (size_t si = 0u; si < sizeof(kVisStatuses) / sizeof(kVisStatuses[0]); si++) {
+                if (diff & kVisStatuses[si].flag) {
+                    bool on = (cur_f & kVisStatuses[si].flag) != 0u;
+                    sh_ev_push_status(ev_ring, u->id, kVisStatuses[si].st_id, on ? 1.0 : 0.0);
+                }
+            }
+            vc->unit_flags[ui] = cur_f;
+        }
+        if (cur_iv > 0.05) {
+            double prev_iv = vc->unit_iv[ui];
+            if (prev_iv > 0.05 && fabs(cur_iv - prev_iv) > prev_iv * 0.03) {
+                sh_ev_push_rate(ev_ring, u->id, cur_iv);
+                vc->unit_iv[ui] = cur_iv;
+            } else if (prev_iv <= 0.05) {
+                vc->unit_iv[ui] = cur_iv;
+            }
+        }
+    }
+}
 
 static uint8_t lm_compute_atk_vis(const ShBattle *b, const ShUnit *src) {
     if (!b || !src) return SH_ATK_VIS_NONE;
@@ -2558,7 +3158,11 @@ static void start_combat_phase(ShLiveMatch *lm, int64_t now_ms) {
     for (int32_t s = 0; s < SH_MAX_PLAYER_CAPACITY; s++) {
         lm->seats[s].pending_lp_loss = 0;
         lm->seats[s].unite_left = 0;
+        lm->seats[s].prev_battle_boss_dmg = 0.0;
     }
+    lm->last_b_pool_emit_ms = 0;
+    lm->last_b_pool_hp_sent = -1;
+    lm->last_b_pool_team_lp_sent = -1;
 
     /* Apply standing 2x speed vote at battle start (official speedVote.js _applySpeedVote):
      * votes never change a running battle's speed; each battle locks in the consensus at start. */
@@ -2566,6 +3170,58 @@ static void start_combat_phase(ShLiveMatch *lm, int64_t now_ms) {
         int32_t sv_voters = 0, sv_agreed = 0, sv_need = 1;
         live_speed_vote_tally(lm, NULL, &sv_voters, &sv_agreed, &sv_need);
         lm->combat_speed = (sv_voters > 0 && sv_agreed >= sv_need) ? 2 : 1;
+    }
+
+    /* Multi-human timed AFK idle-round check at PREP end (default limit = 2 rounds) */
+    if (!lm->is_test && lm->data_store != NULL && lm->round >= 2 && !live_is_solo_untimed(lm)) {
+        int32_t alive_humans = 0;
+        for (int32_t s = 0; s < lm->match.num_players; s++) {
+            if (seat_alive(lm, s) && !lm->match.players[s].is_bot) alive_humans++;
+        }
+        if (alive_humans >= 2) {
+            const int32_t afk_limit = 2;
+            for (int32_t s = 0; s < lm->match.num_players; s++) {
+                if (!seat_alive(lm, s) || lm->match.players[s].is_bot) continue;
+                ShLiveSeat *ls = &lm->seats[s];
+                ShMatchPlayer *mp = &lm->match.players[s];
+                if (!ls->connected || ls->autoplay) continue;
+                bool can_act = (mp->gold >= 2 || count_board_units_p(mp) < mp->deploy_cap);
+                if (!ls->afk_acted_this_prep && can_act) {
+                    ls->afk_rounds++;
+                    if (ls->afk_rounds == afk_limit - 1) {
+                        ls->afk_warn = true;
+                        lm_push_toast(lm, s, "warn", "本回合未进行任何操作，下回合继续挂机将被移出对局");
+                    } else if (ls->afk_rounds >= afk_limit) {
+                        ls->afk_warn = false;
+                        ls->left = true;
+                        ls->connected = false;
+                        mp->eliminated = 1;
+                        mp->ready = 1;
+                        if (ls->eliminated_round == 0) ls->eliminated_round = lm->round;
+                        lm->pending_afk_removed_seat = s;
+                        lm_release_seat_pool_units(lm, s);
+                        lm_reassign_watchers_after_departure(lm, s);
+                        char rmbuf[160];
+                        snprintf(rmbuf, sizeof(rmbuf), "{\"t\":\"m.removed\",\"reason\":\"afk\",\"rounds\":%d}", (int)ls->afk_rounds);
+                        lm_push_pending_msg(lm, s, rmbuf);
+                        ShJsonBuf njb;
+                        jbuf_init(&njb, lm->pending_notice_json, sizeof(lm->pending_notice_json));
+                        JBUF_LIT(&njb, "{\"t\":\"m.notice\",\"kind\":\"afkRemoved\",\"playerId\":");
+                        jbuf_str(&njb, lm->player_ids[s]);
+                        JBUF_LIT(&njb, ",\"name\":");
+                        jbuf_str(&njb, lm->player_names[s]);
+                        JBUF_LIT(&njb, ",\"rounds\":");
+                        jbuf_i64(&njb, ls->afk_rounds);
+                        jbuf_char(&njb, '}');
+                        (void)jbuf_finish(&njb);
+                        mark_dirty_seat(lm, s, true);
+                    }
+                } else {
+                    ls->afk_rounds = 0;
+                    ls->afk_warn = false;
+                }
+            }
+        }
     }
 
     /* Fire PREP_END hooks across bands/garrisons/items/effects before combat begins */
@@ -2608,6 +3264,14 @@ static void start_combat_phase(ShLiveMatch *lm, int64_t now_ms) {
         }
     }
 
+    for (int32_t s = 0; s < lm->match.num_players; s++) {
+        if (seat_alive(lm, s)) {
+            lm->seats[s].watch_seat = s;
+        } else if (!lm->match.players[s].is_bot && !lm->seats[s].left) {
+            int32_t fs = sh_live_match_resolve_follow_seat(lm, lm->seats[s].watch_pref_seat, s);
+            if (fs >= 0) lm->seats[s].watch_seat = fs;
+        }
+    }
     ShMatchPhase cphase = lm->data_store
                               ? (lm->hidden_core_active ? SH_PHASE_HIDDEN_CORE
                                                         : (is_boss ? SH_PHASE_FINAL_ASSAULT : SH_PHASE_COMBAT))
@@ -2980,6 +3644,7 @@ static void lm_complete_setup_reroll(ShLiveMatch *lm, int64_t now_ms) {
     clear_all_ready(lm);
     for (int32_t s = 0; s < lm->match.num_players; s++) {
         if (lm->match.players[s].is_bot) lm->match.players[s].ready = 1;
+        lm_resolve_seat_diy(lm, s, true);
     }
     bool untimed = live_is_solo_untimed(lm);
     lm->phase_deadline_ms = untimed ? 0 : (now_ms + lm->cfg.info_check_ms);
@@ -3118,6 +3783,74 @@ static bool lm_revival_target_eligible(const ShLiveMatch *lm, int32_t s) {
     return ls->pending_death && p->eliminated && !ls->left && !ls->revived;
 }
 
+static void lm_snapshot_seat_out_result(ShLiveMatch *lm, int32_t seat, int64_t now_ms);
+
+static void lm_release_seat_pool_units(ShLiveMatch *lm, int32_t seat) {
+    if (!lm || !seat_valid(lm, seat)) return;
+    ShMatchPlayer *p = &lm->match.players[seat];
+    ShSharedPool *sp = sh_match_pool_for(&lm->match, seat);
+    bool returned_any = false;
+    for (int32_t i = 0; i < SH_MATCH_BOARD_SLOTS; i++) {
+        if (p->board[i].active && p->board[i].kind == SH_PIECE_CHESS) {
+            int32_t copies = (p->board[i].star >= 2) ? 3 : 1;
+            if (sp) (void)sh_shared_pool_give(sp, p->board[i].chess_idx, copies);
+            p->board[i].active = 0;
+            returned_any = true;
+        }
+    }
+    for (int32_t i = 0; i < SH_MATCH_HAND_SLOTS; i++) {
+        if (p->hand[i].active && p->hand[i].kind == SH_PIECE_CHESS) {
+            int32_t copies = (p->hand[i].star >= 2) ? 3 : 1;
+            if (sp) (void)sh_shared_pool_give(sp, p->hand[i].chess_idx, copies);
+            p->hand[i].active = 0;
+            returned_any = true;
+        }
+    }
+    for (int32_t i = 0; i < SH_MATCH_BENCH_SLOTS; i++) {
+        if (p->bench[i].active && p->bench[i].kind == SH_PIECE_CHESS) {
+            int32_t copies = (p->bench[i].star >= 2) ? 3 : 1;
+            if (sp) (void)sh_shared_pool_give(sp, p->bench[i].chess_idx, copies);
+            p->bench[i].active = 0;
+            returned_any = true;
+        }
+    }
+    if (returned_any) lm_mark_pool_peers_dirty(lm, seat);
+}
+
+static void lm_reassign_watchers_after_departure(ShLiveMatch *lm, int32_t departed_seat) {
+    if (!lm || !seat_valid(lm, departed_seat)) return;
+    for (int32_t s = 0; s < lm->match.num_players; s++) {
+        if (lm->seats[s].left || lm->match.players[s].is_bot) continue;
+        bool is_follower = !seat_alive(lm, s);
+        if (s == departed_seat || lm->seats[s].watch_seat == departed_seat) {
+            int32_t next_s = sh_live_match_resolve_follow_seat(lm, lm->seats[s].watch_pref_seat, s);
+            if (next_s >= 0) {
+                lm->seats[s].watch_seat = next_s;
+                if (is_follower || !sh_phase_is_combat(lm->phase)) {
+                    lm->seat_follow_field_pending_mask |= (UINT32_C(1) << (uint32_t)s);
+                }
+            }
+        }
+    }
+}
+
+static void lm_on_seat_eliminated(ShLiveMatch *lm, int32_t seat, int64_t now_ms) {
+    if (!lm || !seat_valid(lm, seat)) return;
+    ShMatchPlayer *p = &lm->match.players[seat];
+    ShLiveSeat *ls = &lm->seats[seat];
+    if (ls->eliminated_round == 0) ls->eliminated_round = lm->round;
+    /* Snapshot m.private.out BEFORE releasing board/hand copies back to shared pool */
+    lm_snapshot_seat_out_result(lm, seat, now_ms);
+    lm_release_seat_pool_units(lm, seat);
+    lm_reassign_watchers_after_departure(lm, seat);
+    char msg[192];
+    snprintf(msg, sizeof(msg), "%s 已被淘汰", lm->player_names[seat]);
+    lm_push_ticker(lm, "CUSTOM", 3, lm->player_ids[seat], msg);
+    if (!p->is_bot && !ls->left) {
+        lm_push_toast(lm, seat, "warn", "目标生命值归零，你已被淘汰，进入观战模式");
+    }
+}
+
 static void lm_perform_rescue(ShLiveMatch *lm, int32_t donor, int32_t target) {
     ShMatchPlayer *dp = &lm->match.players[donor];
     ShLiveSeat *dls = &lm->seats[donor];
@@ -3136,6 +3869,11 @@ static void lm_perform_rescue(ShLiveMatch *lm, int32_t donor, int32_t target) {
     snprintf(lm->pending_notice_json, sizeof(lm->pending_notice_json),
              "{\"t\":\"m.notice\",\"kind\":\"revived\",\"donorId\":\"%s\",\"targetId\":\"%s\"}",
              lm->player_ids[donor], lm->player_ids[target]);
+    char rmsg[192];
+    snprintf(rmsg, sizeof(rmsg), "%s 消耗 %d 点目标生命值救援了 %s",
+             lm->player_names[donor], SH_REVIVAL_COST, lm->player_names[target]);
+    lm_push_ticker(lm, "CUSTOM", 4, lm->player_ids[donor], rmsg);
+    lm_push_toast(lm, SH_EMIT_ALL, "info", rmsg);
     mark_dirty_seat(lm, donor, true);
     mark_dirty_seat(lm, target, true);
 }
@@ -3147,7 +3885,7 @@ static bool lm_any_pending_death(const ShLiveMatch *lm) {
     return false;
 }
 
-static void lm_finalize_pending_deaths(ShLiveMatch *lm, const char *reason) {
+static void lm_finalize_pending_deaths(ShLiveMatch *lm, const char *reason, int64_t now_ms) {
     lm->revival_window_open = false;
     lm->revival_deadline_ms = 0;
     for (int32_t s = 0; s < lm->match.num_players; s++) {
@@ -3160,6 +3898,7 @@ static void lm_finalize_pending_deaths(ShLiveMatch *lm, const char *reason) {
         if (reason && reason[0] && ls->revival_unavail_reason[0] == '\0') {
             copy_str_bounded(ls->revival_unavail_reason, sizeof(ls->revival_unavail_reason), reason);
         }
+        lm_on_seat_eliminated(lm, s, now_ms);
         mark_dirty_seat(lm, s, true);
     }
 }
@@ -3227,12 +3966,34 @@ static void lm_settle_kick_vote(ShLiveMatch *lm, int64_t now_ms) {
         lm->match.players[tgt].ready = 1;
         if (lm->seats[tgt].eliminated_round == 0) lm->seats[tgt].eliminated_round = lm->round;
         lm->pending_kicked_seat = tgt;
-        snprintf(lm->pending_notice_json, sizeof(lm->pending_notice_json),
-                 "{\"t\":\"m.notice\",\"kind\":\"kickPassed\",\"voteId\":%u,\"targetId\":\"%s\",\"agreed\":%d,\"need\":%d}",
-                 vid, lm->player_ids[tgt], (int)agreed, (int)lm->kick_vote_need);
+        lm_release_seat_pool_units(lm, tgt);
+        lm_reassign_watchers_after_departure(lm, tgt);
+        {
+            ShJsonBuf njb;
+            jbuf_init(&njb, lm->pending_notice_json, sizeof(lm->pending_notice_json));
+            JBUF_LIT(&njb, "{\"t\":\"m.notice\",\"kind\":\"kickPassed\",\"voteId\":");
+            jbuf_u64(&njb, vid);
+            JBUF_LIT(&njb, ",\"targetId\":");
+            jbuf_str(&njb, lm->player_ids[tgt]);
+            JBUF_LIT(&njb, ",\"name\":");
+            jbuf_str(&njb, lm->player_names[tgt]);
+            JBUF_LIT(&njb, ",\"agreed\":");
+            jbuf_i64(&njb, agreed);
+            JBUF_LIT(&njb, ",\"need\":");
+            jbuf_i64(&njb, lm->kick_vote_need);
+            jbuf_char(&njb, '}');
+            (void)jbuf_finish(&njb);
+        }
+        {
+            char rmbuf[160];
+            snprintf(rmbuf, sizeof(rmbuf), "{\"t\":\"m.removed\",\"reason\":\"kicked\",\"rounds\":%d}",
+                     (int)(lm->round > 0 ? lm->round : 1));
+            lm_push_pending_msg(lm, tgt, rmbuf);
+        }
         mark_dirty_seat(lm, tgt, true);
         if (count_alive_seats(lm) == 0 && lm->phase != SH_PHASE_RESULT && lm->phase != SH_PHASE_ENDED) {
             lm->victory = false;
+            copy_str_bounded(lm->end_reason, sizeof(lm->end_reason), "eliminated");
             enter_phase(lm, SH_PHASE_RESULT, now_ms);
         }
         return;
@@ -3250,11 +4011,17 @@ void sh_live_match_set_connected(ShLiveMatch *lm, int32_t seat,
     if (!lm || !seat_valid(lm, seat)) return;
     ShLiveSeat *ls = &lm->seats[seat];
     if (lm->match.players[seat].is_bot) return;
+    bool was_connected = ls->connected;
     ls->connected = connected;
     if (!connected) {
-        if (offline_takeover) {
+        if (offline_takeover && !ls->offline_takeover) {
             ls->offline_takeover = true;
             ls->autoplay = true;
+            if (was_connected) {
+                char omsg[192];
+                snprintf(omsg, sizeof(omsg), "%s 已离线，由智能体暂代操作", lm->player_names[seat]);
+                lm_push_ticker(lm, "CUSTOM", 2, lm->player_ids[seat], omsg);
+            }
         }
         uint32_t sbit = (UINT32_C(1) << (uint32_t)seat);
         if (lm->reroll_vote_active && (lm->reroll_vote_voters_mask & sbit)) {
@@ -3269,7 +4036,33 @@ void sh_live_match_set_connected(ShLiveMatch *lm, int32_t seat,
             lm->kick_vote_rejected_mask &= ~sbit;
             lm_settle_kick_vote(lm, now_ms);
         }
+        /* Offline Hold: if all non-left humans are disconnected in a live data match, freeze timers & battles */
+        if (lm->data_store != NULL && lm->phase != SH_PHASE_RESULT && lm->phase != SH_PHASE_ENDED) {
+            int32_t total_h = 0, conn_h = 0;
+            for (int32_t s = 0; s < lm->match.num_players; s++) {
+                if (lm->match.players[s].is_bot || lm->seats[s].left) continue;
+                total_h++;
+                if (lm->seats[s].connected) conn_h++;
+            }
+            if (total_h > 0 && conn_h == 0 && !lm->offline_hold) {
+                lm->offline_hold = true;
+                lm->offline_hold_at_ms = now_ms;
+                lm->offline_hold_deadline_ms = now_ms + 300000;
+            }
+        }
     } else {
+        if (lm->offline_hold) {
+            int64_t delta = (lm->offline_hold_at_ms > 0 && now_ms > lm->offline_hold_at_ms)
+                                ? (now_ms - lm->offline_hold_at_ms) : 0;
+            if (delta > 0) {
+                if (lm->phase_deadline_ms > 0) lm->phase_deadline_ms += delta;
+                if (lm->boss_overtime_at_ms > 0) lm->boss_overtime_at_ms += delta;
+            }
+            lm->offline_hold = false;
+            lm->offline_hold_at_ms = 0;
+            lm->offline_hold_deadline_ms = 0;
+            lm->last_tick_ms = now_ms;
+        }
         if (ls->offline_takeover) {
             ls->offline_takeover = false;
             ls->autoplay = false;
@@ -3321,6 +4114,13 @@ static void enter_phase(ShLiveMatch *lm, ShMatchPhase next_phase, int64_t now_ms
             lm->phase_deadline_ms = untimed ? 0 : (now_ms + lm->cfg.sp_draft_ms);
             for (int32_t s = 0; s < lm->match.num_players; s++) {
                 lm->seats[s].sp_id = -1;
+                if (!seat_alive(lm, s) && !lm->match.players[s].is_bot && !lm->seats[s].left) {
+                    int32_t fs = sh_live_match_resolve_follow_seat(lm, lm->seats[s].watch_pref_seat, s);
+                    if (fs >= 0) {
+                        lm->seats[s].watch_seat = fs;
+                        lm->seat_follow_field_pending_mask |= (UINT32_C(1) << (uint32_t)s);
+                    }
+                }
             }
             if (lm->rules_rt) {
                 (void)sh_sp_draft_enter(lm->rules_rt, lm->round, untimed, !untimed, true);
@@ -3339,6 +4139,16 @@ static void enter_phase(ShLiveMatch *lm, ShMatchPhase next_phase, int64_t now_ms
         case SH_PHASE_PREP:
             clear_all_ready(lm);
             lm->phase_deadline_ms = untimed ? 0 : (now_ms + lm->cfg.prep_ms);
+            for (int32_t s = 0; s < lm->match.num_players; s++) {
+                lm->seats[s].afk_acted_this_prep = false;
+                if (!seat_alive(lm, s) && !lm->match.players[s].is_bot && !lm->seats[s].left) {
+                    int32_t fs = sh_live_match_resolve_follow_seat(lm, lm->seats[s].watch_pref_seat, s);
+                    if (fs >= 0) {
+                        lm->seats[s].watch_seat = fs;
+                        lm->seat_follow_field_pending_mask |= (UINT32_C(1) << (uint32_t)s);
+                    }
+                }
+            }
             break;
         case SH_PHASE_COMBAT:
         case SH_PHASE_FINAL_ASSAULT:
@@ -3610,19 +4420,30 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
     /* Commands allowed even after elimination: WATCH, LEAVE, SET_SPEED */
     if (cmd->type == SH_CMD_WATCH) {
         int32_t target = cmd->slot;
-        if (cmd->field_id_str[0] == 'n' && cmd->field_id_str[1] == ':') {
-            const char *pid = cmd->field_id_str + 2;
-            target = -1;
-            for (int32_t s = 0; s < lm->match.num_players; s++) {
-                if (strcmp(lm->player_ids[s], pid) == 0) { target = s; break; }
+        bool is_n_fid = (cmd->field_id_str[0] == 'n' && cmd->field_id_str[1] == ':');
+        bool is_unite_fid = false;
+        if (is_n_fid) {
+            target = sh_live_match_resolve_field_seat(lm, cmd->field_id_str, cmd->player_id_str, &is_unite_fid);
+            if (sh_phase_is_combat(lm->phase)) {
+                /* In normal SH_PHASE_COMBAT live fields have fieldId "n:<pid>"; during UNITE/BOSS n:<pid> is invalid */
+                if (lm->phase != SH_PHASE_COMBAT || target < 0 || !lm_battle_of_seat(lm, target)) {
+                    return SH_LIVE_ERR_BAD_TARGET;
+                }
+            } else if (target < 0 || !seat_alive(lm, target)) {
+                return SH_LIVE_ERR_BAD_TARGET;
             }
-        } else if (cmd->player_id_str[0] != '\0') {
-            for (int32_t s = 0; s < lm->match.num_players; s++) {
-                if (strcmp(lm->player_ids[s], cmd->player_id_str) == 0) { target = s; break; }
-            }
+        } else if (cmd->field_id_str[0] != '\0' || cmd->player_id_str[0] != '\0') {
+            int32_t resolved = sh_live_match_resolve_field_seat(lm, cmd->field_id_str, cmd->player_id_str, &is_unite_fid);
+            if (resolved >= 0) target = resolved;
         }
         if (target < 0 || target >= lm->match.num_players) return SH_LIVE_ERR_INVALID_SEAT;
         ls->watch_seat = target;
+        if (!is_unite_fid) {
+            ls->watch_pref_seat = (target != seat) ? target : -1;
+        }
+        if (!sh_phase_is_combat(lm->phase) && target != seat) {
+            lm->seat_follow_field_pending_mask |= (UINT32_C(1) << (uint32_t)seat);
+        }
         if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
         mark_dirty_seat(lm, seat, false);
         return SH_LIVE_OK;
@@ -3670,7 +4491,18 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
         if (lm->match.num_players > 1 || !sh_phase_is_combat(lm->phase)) {
             return SH_LIVE_ERR_WRONG_PHASE;
         }
+        bool was_paused = lm->paused;
         lm->paused = (cmd->value < 0) ? !lm->paused : (cmd->value != 0);
+        if (!was_paused && lm->paused) {
+            lm->paused_at_ms = now_ms;
+        } else if (was_paused && !lm->paused) {
+            if (lm->paused_at_ms > 0 && now_ms > lm->paused_at_ms) {
+                int64_t delta = now_ms - lm->paused_at_ms;
+                if (lm->phase_deadline_ms > 0) lm->phase_deadline_ms += delta;
+                if (lm->boss_overtime_at_ms > 0) lm->boss_overtime_at_ms += delta;
+            }
+            lm->paused_at_ms = 0;
+        }
         lm->last_tick_ms = now_ms;
         if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
         lm->dirty_public = true;
@@ -4002,6 +4834,8 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
             int32_t gold_before = p->gold;
             ShMatchErr err = sh_match_shop_refresh(&lm->match, seat, false, false);
             if (err != SH_MATCH_OK) return map_match_err(err);
+            lm_inject_diy_into_shop(lm, seat);
+            ls->afk_acted_this_prep = true;
             ls->refreshes++;
             int32_t spent = (gold_before > p->gold) ? (gold_before - p->gold) : 0;
             ls->gold_spent += spent;
@@ -4035,10 +4869,20 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
             }
             ShMatchErr err = sh_match_shop_buy(&lm->match, seat, cmd->slot);
             if (err != SH_MATCH_OK) return map_match_err(err);
+            ls->afk_acted_this_prep = true;
+            int32_t diy_k = (bought_kind == SH_PIECE_CHESS) ? lm_diy_stock_idx_for_chess(lm, seat, bought_def) : -1;
+            if (diy_k >= 0 && ls->diy_stock_left[diy_k] > 0) {
+                ls->diy_stock_left[diy_k]--;
+            }
             int32_t spent = (gold_before > p->gold) ? (gold_before - p->gold) : 0;
             ls->gold_spent += spent;
             bool merged = (count_elite_units_p(p) > elites_before);
-            if (merged) ls->merges++;
+            if (merged) {
+                ls->merges++;
+                char tmsg[192];
+                snprintf(tmsg, sizeof(tmsg), "%s 晋升了一名精锐干员", lm->player_names[seat]);
+                lm_push_ticker(lm, "GOLDEN_CHAR", 2, lm->player_ids[seat], tmsg);
+            }
             if (lm->rules_rt) {
                 ShRuleEvent bev;
                 memset(&bev, 0, sizeof(bev));
@@ -4066,8 +4910,8 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
             }
             if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
             mark_dirty_seat(lm, seat, true);
-            if (!lm->match.static_pool_split && (lm->cfg.exp_flags & SH_EXP_DISABLE_SHARED) == 0u) {
-                mark_dirty_all_priv(lm);
+            if ((lm->cfg.exp_flags & SH_EXP_DISABLE_SHARED) == 0u) {
+                lm_mark_pool_peers_dirty(lm, seat);
             }
             return SH_LIVE_OK;
         }
@@ -4100,9 +4944,22 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
             const ShMatchUnit *pre_u = find_seat_unit(p, cmd->uid, &sell_area);
             uint8_t sold_kind = pre_u ? pre_u->kind : SH_PIECE_CHESS;
             int16_t sold_def = pre_u ? pre_u->chess_idx : -1;
+            int32_t sold_copies = (pre_u && pre_u->star >= 2) ? 3 : 1;
             int32_t gold_before = p->gold;
 
             ShMatchErr err = sh_match_sell(&lm->match, seat, cmd->uid);
+            if (err == SH_MATCH_OK) {
+                ls->afk_acted_this_prep = true;
+                int32_t diy_k = (sold_kind == SH_PIECE_CHESS) ? lm_diy_stock_idx_for_chess(lm, seat, sold_def) : -1;
+                if (diy_k >= 0) {
+                    ls->diy_stock_left[diy_k] += sold_copies;
+                    if (ls->diy_stock_left[diy_k] > ls->diy_stock_cap[diy_k]) {
+                        ls->diy_stock_left[diy_k] = ls->diy_stock_cap[diy_k];
+                    }
+                } else if ((lm->cfg.exp_flags & SH_EXP_DISABLE_SHARED) == 0u) {
+                    lm_mark_pool_peers_dirty(lm, seat);
+                }
+            }
             if (err == SH_MATCH_ERR_BAD_TARGET) {
                 /* Also support selling unequipped item pieces in hand/bench */
                 int32_t area = -1;
@@ -4154,8 +5011,8 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
             }
             if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
             mark_dirty_seat(lm, seat, true);
-            if (!lm->match.static_pool_split && (lm->cfg.exp_flags & SH_EXP_DISABLE_SHARED) == 0u) {
-                mark_dirty_all_priv(lm);
+            if ((lm->cfg.exp_flags & SH_EXP_DISABLE_SHARED) == 0u) {
+                lm_mark_pool_peers_dirty(lm, seat);
             }
             return SH_LIVE_OK;
         }
@@ -4166,6 +5023,12 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
             int32_t lvl_before = p->level;
             ShMatchErr err = sh_match_buy_xp(&lm->match, seat);
             if (err != SH_MATCH_OK) return map_match_err(err);
+            ls->afk_acted_this_prep = true;
+            if (p->level >= 6 && lvl_before < 6) {
+                char smsg[192];
+                snprintf(smsg, sizeof(smsg), "%s 将补给站升至 6 级", lm->player_names[seat]);
+                lm_push_ticker(lm, "SHOP_LEVEL", 2, lm->player_ids[seat], smsg);
+            }
             int32_t spent = (gold_before > p->gold) ? (gold_before - p->gold) : 0;
             ls->gold_spent += spent;
             if (lm->rules_rt) {
@@ -4400,6 +5263,7 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
 
         case SH_CMD_UNEQUIP: {
             if (lm->phase != SH_PHASE_PREP) return SH_LIVE_ERR_WRONG_PHASE;
+            if (lm->data_store != NULL && !lm->is_test) return SH_LIVE_ERR_WRONG_PHASE;
             ShMatchUnit *holder = NULL;
             int32_t eq_slot = -1;
             ShMatchUnit *arrays[3] = { p->board, p->hand, p->bench };
@@ -4665,9 +5529,16 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
 
         case SH_CMD_BOND_GROUP: {
             if (lm->phase != SH_PHASE_INFO_CHECK) return SH_LIVE_ERR_WRONG_PHASE;
+            if (lm->reroll_vote_active || p->ready) return SH_LIVE_ERR_WRONG_PHASE;
+            if (cmd->has_setup_revision && cmd->setup_revision != lm->setup_revision) {
+                return SH_LIVE_ERR_BAD_TARGET;
+            }
             if (cmd->slot < 0 || cmd->slot > 1) return SH_LIVE_ERR_BAD_SLOT;
             if (lm->has_bond_choice) {
                 apply_regulation_bond_group(lm, cmd->slot);
+                for (int32_t s = 0; s < lm->match.num_players; s++) {
+                    lm_resolve_seat_diy(lm, s, true);
+                }
             }
             if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
             mark_dirty_seat(lm, seat, true);
@@ -4705,6 +5576,52 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
 
         case SH_CMD_DIY_CHOOSE: {
             if (lm->phase != SH_PHASE_INFO_CHECK) return SH_LIVE_ERR_WRONG_PHASE;
+            int32_t tier = cmd->diy_tier;
+            if (tier != 5 && tier != 6) return SH_LIVE_ERR_BAD_TARGET;
+            ShDiyLoadout preset;
+            lm_parse_seat_diy_preset(lm, seat, &preset);
+            char cands[8][SH_LIVE_ID_MAX];
+            int32_t nc = 0;
+            for (int32_t i = 0; i < preset.pick_count && nc < 8; i++) {
+                if (lm_diy_tier_of_slot_key(lm, preset.picks[i].slot_key) == tier) {
+                    copy_str_bounded(cands[nc++], SH_LIVE_ID_MAX, preset.picks[i].char_id);
+                }
+            }
+            int32_t nslots = 0;
+            if (lm->rules_catalog) {
+                for (int32_t si = 0; si < lm->rules_catalog->diy.slot_count; si++) {
+                    if (lm->rules_catalog->diy.slots[si].tier == tier) nslots++;
+                }
+            }
+            if (nslots <= 0) nslots = 2;
+            if (nc <= nslots) return SH_LIVE_ERR_BAD_TARGET;
+            int32_t want = nc < nslots ? nc : nslots;
+            if (cmd->diy_char_count != want || cmd->diy_char_count > 4) return SH_LIVE_ERR_BAD_TARGET;
+            /* Verify distinct and all in cands[] */
+            for (int32_t i = 0; i < cmd->diy_char_count && i < 4; i++) {
+                bool in_c = false;
+                for (int32_t k = 0; k < nc && k < 8; k++) {
+                    if (strcmp(cands[k], cmd->diy_char_ids[i]) == 0) { in_c = true; break; }
+                }
+                if (!in_c) return SH_LIVE_ERR_BAD_TARGET;
+                for (int32_t j = 0; j < i; j++) {
+                    if (strcmp(cmd->diy_char_ids[j], cmd->diy_char_ids[i]) == 0) return SH_LIVE_ERR_BAD_TARGET;
+                }
+            }
+            if (tier == 5) {
+                ls->diy_chosen_t5_cnt = cmd->diy_char_count;
+                for (int32_t i = 0; i < cmd->diy_char_count; i++) {
+                    copy_str_bounded(ls->diy_chosen_t5[i], SH_LIVE_ID_MAX, cmd->diy_char_ids[i]);
+                }
+                ls->diy_picked_t5 = true;
+            } else {
+                ls->diy_chosen_t6_cnt = cmd->diy_char_count;
+                for (int32_t i = 0; i < cmd->diy_char_count; i++) {
+                    copy_str_bounded(ls->diy_chosen_t6[i], SH_LIVE_ID_MAX, cmd->diy_char_ids[i]);
+                }
+                ls->diy_picked_t6 = true;
+            }
+            lm_resolve_seat_diy(lm, seat, false);
             if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
             mark_dirty_seat(lm, seat, false);
             return SH_LIVE_OK;
@@ -4715,9 +5632,51 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
                 return SH_LIVE_ERR_WRONG_PHASE;
             }
             if (ls->diy_bring_confirmed) return SH_LIVE_ERR_WRONG_PHASE;
-            ls->diy_bring_confirmed = true;
             const char *sj = (cmd->diy_slots_json[0] == '[') ? cmd->diy_slots_json : "[]";
+            /* Parse & validate slot IDs against active non-banned DIY slots and per-tier cap (<= 2) */
+            char parsed_slots[12][SH_LIVE_ID_MAX];
+            int32_t ps_cnt = 0;
+            int32_t cnt_t5 = 0, cnt_t6 = 0;
+            const char *sp = sj + 1;
+            while (*sp && ps_cnt < 12) {
+                while (*sp == ' ' || *sp == '\t' || *sp == ',') sp++;
+                if (*sp == ']' || *sp == '\0') break;
+                if (*sp != '"') { sp++; continue; }
+                sp++;
+                char sid[SH_LIVE_ID_MAX];
+                size_t sn = 0u;
+                while (*sp && *sp != '"') {
+                    if (*sp == '\\' && sp[1]) sp++;
+                    if (sn + 1u < sizeof(sid)) sid[sn++] = *sp;
+                    sp++;
+                }
+                sid[sn] = '\0';
+                if (*sp == '"') sp++;
+                if (sn == 0u) continue;
+                bool dup = false;
+                for (int32_t j = 0; j < ps_cnt; j++) {
+                    if (strcmp(parsed_slots[j], sid) == 0) { dup = true; break; }
+                }
+                if (dup) continue;
+                /* Validate against active non-banned slots if seat has active DIY slots */
+                if (ls->diy_active_count > 0) {
+                    int32_t match_ai = -1;
+                    for (int32_t ai = 0; ai < ls->diy_active_count; ai++) {
+                        if (strcmp(ls->diy_active_slot[ai], sid) == 0) { match_ai = ai; break; }
+                    }
+                    if (match_ai < 0 || ls->diy_active_banned[match_ai]) return SH_LIVE_ERR_BAD_TARGET;
+                    if (ls->diy_active_tier[match_ai] == 5 && ++cnt_t5 > 2) return SH_LIVE_ERR_BAD_TARGET;
+                    if (ls->diy_active_tier[match_ai] == 6 && ++cnt_t6 > 2) return SH_LIVE_ERR_BAD_TARGET;
+                }
+                copy_str_bounded(parsed_slots[ps_cnt++], SH_LIVE_ID_MAX, sid);
+            }
+            ls->diy_bring_slot_count = ps_cnt;
+            for (int32_t i = 0; i < ps_cnt; i++) {
+                copy_str_bounded(ls->diy_bring_slots[i], SH_LIVE_ID_MAX, parsed_slots[i]);
+            }
+            ls->diy_bring_confirmed = true;
             copy_str_bounded(ls->diy_bring_json, sizeof(ls->diy_bring_json), sj);
+            lm_resolve_seat_diy(lm, seat, false);
             if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
             mark_dirty_seat(lm, seat, true);
             if (lm->phase == SH_PHASE_CUSTOM_CHECK) {
@@ -4857,6 +5816,18 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
             if (lm->phase != SH_PHASE_INFO_CHECK && lm->phase != SH_PHASE_BAND_DRAFT &&
                 lm->phase != SH_PHASE_SP_DRAFT && lm->phase != SH_PHASE_PREP) {
                 return SH_LIVE_ERR_WRONG_PHASE;
+            }
+            if (lm->phase == SH_PHASE_INFO_CHECK) {
+                if (lm->reroll_vote_active) return SH_LIVE_ERR_WRONG_PHASE;
+                if (cmd->has_setup_revision && cmd->setup_revision != lm->setup_revision) {
+                    return SH_LIVE_ERR_BAD_TARGET;
+                }
+            }
+            if (lm->phase == SH_PHASE_PREP && cmd->value != 0) {
+                if (lm->rules_rt && lm->rules_rt->seats[seat].personal_choice.active) {
+                    return SH_LIVE_ERR_WRONG_PHASE;
+                }
+                ls->afk_acted_this_prep = true;
             }
             p->ready = (cmd->value == 0) ? 0 : 1;
             if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
@@ -5202,6 +6173,43 @@ ShLiveErr sh_live_match_parse_cmd_json(const char *json, size_t len, int32_t sea
             int64_t v = 0;
             if (!jscan_int64(&sc, &v)) return SH_LIVE_ERR_BAD_JSON;
             if (out_cmd->r < 0) out_cmd->r = (int32_t)v;
+        } else if (slice_eq(kptr, klen, "tier")) {
+            int64_t v = 0;
+            if (!jscan_int64(&sc, &v)) return SH_LIVE_ERR_BAD_JSON;
+            out_cmd->diy_tier = (int32_t)v;
+        } else if (slice_eq(kptr, klen, "setupRevision") || slice_eq(kptr, klen, "revision")) {
+            int64_t v = 0;
+            if (!jscan_int64(&sc, &v)) return SH_LIVE_ERR_BAD_JSON;
+            out_cmd->setup_revision = (int32_t)v;
+            out_cmd->has_setup_revision = true;
+        } else if (slice_eq(kptr, klen, "charIds") && *sc.p == '[') {
+            out_cmd->diy_char_count = 0;
+            sc.p++;
+            jscan_ws(&sc);
+            if (sc.p < sc.end && *sc.p == ']') {
+                sc.p++;
+            } else {
+                for (;;) {
+                    jscan_ws(&sc);
+                    if (sc.p >= sc.end) return SH_LIVE_ERR_BAD_JSON;
+                    if (*sc.p == '"') {
+                        const char *vp = NULL; size_t vl = 0u;
+                        if (!jscan_string(&sc, &vp, &vl)) return SH_LIVE_ERR_BAD_JSON;
+                        if (vl > 0u && out_cmd->diy_char_count < 4) {
+                            size_t cp = vl < (SH_LIVE_ID_MAX - 1u) ? vl : (SH_LIVE_ID_MAX - 1u);
+                            memcpy(out_cmd->diy_char_ids[out_cmd->diy_char_count], vp, cp);
+                            out_cmd->diy_char_ids[out_cmd->diy_char_count][cp] = '\0';
+                            out_cmd->diy_char_count++;
+                        }
+                    } else {
+                        if (!jscan_skip_val(&sc, 1)) return SH_LIVE_ERR_BAD_JSON;
+                    }
+                    jscan_ws(&sc);
+                    if (sc.p < sc.end && *sc.p == ',') { sc.p++; continue; }
+                    if (sc.p < sc.end && *sc.p == ']') { sc.p++; break; }
+                    return SH_LIVE_ERR_BAD_JSON;
+                }
+            }
         } else if (slice_eq(kptr, klen, "slots") && *sc.p == '[') {
             const char *astart = sc.p;
             if (!jscan_skip_val(&sc, 1)) return SH_LIVE_ERR_BAD_JSON;
@@ -7011,6 +8019,107 @@ static void emit_battle_rect_json(ShJsonBuf *jb, ShBattleKind kind) {
     jbuf_char(jb, '}');
 }
 
+static void emit_prep_scout_unit_ex(ShJsonBuf *jb, const ShLiveMatch *lm, int32_t seat,
+                                    const ShMatchUnit *u, int32_t x, int32_t y,
+                                    const char *area, bool include_dir, int32_t dir_override);
+
+static void lm_emit_leader_top_json(ShJsonBuf *jb, const ShLiveMatch *lm) {
+    typedef struct LeaderRow {
+        int32_t seat;
+        uint32_t uid;
+        char chess_id[48];
+        int32_t tier;
+        double dmg;
+    } LeaderRow;
+    LeaderRow rows[128];
+    int32_t n = 0;
+
+    for (int32_t s = 0; s < lm->match.num_players; s++) {
+        const ShBattle *b = lm->battles[s];
+        if (!b) continue;
+        for (int32_t i = 0; i < b->unit_count; i++) {
+            const ShUnit *u = &b->units[i];
+            if (u->side != SH_SIDE_ALLY || !(u->stat_boss_dmg > 1e-6)) continue;
+            /* Attribute summons back to their root operator if owner_slot is set */
+            const ShUnit *root = u;
+            if (u->owner_slot >= 0 && u->owner_slot < b->unit_count) {
+                root = &b->units[u->owner_slot];
+            }
+            int32_t useat = lm_resolve_unit_owner_seat(lm, b, s, root);
+            uint32_t ruid = root->match_uid > 0u ? root->match_uid : (uint32_t)root->id;
+            int32_t found = -1;
+            for (int32_t r = 0; r < n; r++) {
+                if (rows[r].seat == useat && rows[r].uid == ruid) { found = r; break; }
+            }
+            if (found >= 0) {
+                rows[found].dmg += u->stat_boss_dmg;
+            } else if (n < 128) {
+                LeaderRow *lr = &rows[n++];
+                memset(lr, 0, sizeof(*lr));
+                lr->seat = useat;
+                lr->uid = ruid;
+                lr->dmg = u->stat_boss_dmg;
+                lr->tier = 1;
+                const char *cid_s = NULL;
+                const ShUnitDefEntry *udef = (lm->gd && root->def_id >= 0) ? sh_gd_get_unit(lm->gd, root->def_id) : NULL;
+                if (udef && udef->id_str[0]) {
+                    cid_s = udef->id_str;
+                }
+                if (cid_s) {
+                    copy_str_bounded(lr->chess_id, sizeof(lr->chess_id), cid_s);
+                    if (lm->data_store) {
+                        int32_t dci = sh_data_find_chess(lm->data_store, cid_s);
+                        if (dci >= 0 && lm->data_store->chess[dci].tier > 0) {
+                            lr->tier = lm->data_store->chess[dci].tier;
+                        }
+                    }
+                } else {
+                    snprintf(lr->chess_id, sizeof(lr->chess_id), "unit_%d", root->def_id);
+                }
+                if (lr->tier < 0) lr->tier = 0;
+                if (lr->tier > 10) lr->tier = 10;
+            }
+        }
+    }
+
+    /* Sort by dmg desc, seat asc, uid asc */
+    for (int32_t i = 0; i < n; i++) {
+        int32_t best = i;
+        for (int32_t j = i + 1; j < n; j++) {
+            bool better = false;
+            if (rows[j].dmg > rows[best].dmg + 1e-9) better = true;
+            else if (fabs(rows[j].dmg - rows[best].dmg) <= 1e-9) {
+                if (rows[j].seat < rows[best].seat) better = true;
+                else if (rows[j].seat == rows[best].seat && rows[j].uid < rows[best].uid) better = true;
+            }
+            if (better) best = j;
+        }
+        if (best != i) {
+            LeaderRow tmp = rows[i]; rows[i] = rows[best]; rows[best] = tmp;
+        }
+    }
+
+    JBUF_LIT(jb, ",\"leaderTop\":[");
+    int32_t lim = n < 3 ? n : 3;
+    for (int32_t i = 0; i < lim; i++) {
+        if (i > 0) jbuf_char(jb, ',');
+        int64_t dv = lm_round_i64(rows[i].dmg);
+        if (dv < 1) dv = 1;
+        JBUF_LIT(jb, "{\"pid\":");
+        jbuf_str(jb, seat_valid(lm, rows[i].seat) ? lm->player_ids[rows[i].seat] : "");
+        JBUF_LIT(jb, ",\"uid\":");
+        jbuf_u64(jb, rows[i].uid);
+        JBUF_LIT(jb, ",\"chess\":");
+        jbuf_str(jb, rows[i].chess_id);
+        JBUF_LIT(jb, ",\"tier\":");
+        jbuf_i64(jb, rows[i].tier);
+        JBUF_LIT(jb, ",\"dmg\":");
+        jbuf_i64(jb, dv);
+        jbuf_char(jb, '}');
+    }
+    jbuf_char(jb, ']');
+}
+
 size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
                                       char *buf, size_t cap) {
     if (!lm) return 0u;
@@ -7272,6 +8381,41 @@ size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
                    (lm->round > 0 && (lm->round == 3 || lm->round == 6 || lm->round == 9)));
     JBUF_LIT(&jb, ",\"combatMode\":\"server\",\"localReplica\":false,\"paused\":");
     jbuf_bool(&jb, lm->paused);
+    if (lm->paused && lm->paused_at_ms > 0) {
+        JBUF_LIT(&jb, ",\"pausedAt\":");
+        jbuf_i64(&jb, lm->paused_at_ms);
+    }
+    if (lm->offline_hold) {
+        JBUF_LIT(&jb, ",\"offlineHold\":true");
+    }
+    int32_t pcap = lm->cfg.room_capacity > 0
+                       ? (int32_t)lm->cfg.room_capacity
+                       : (lm->match.num_players > 4 ? lm->match.num_players : 4);
+    JBUF_LIT(&jb, ",\"playerCapacity\":");
+    jbuf_i64(&jb, pcap);
+    JBUF_LIT(&jb, ",\"poolGroups\":[");
+    {
+        int32_t ng = (lm->match.num_players + 3) / 4;
+        if (ng < 1) ng = 1;
+        for (int32_t g = 0; g < ng; g++) {
+            if (g > 0) jbuf_char(&jb, ',');
+            int32_t s0 = g * 4;
+            int32_t s1 = s0 + 4;
+            if (s1 > lm->match.num_players) s1 = lm->match.num_players;
+            int32_t gcnt = s1 - s0;
+            JBUF_LIT(&jb, "{\"id\":");
+            jbuf_i64(&jb, g);
+            JBUF_LIT(&jb, ",\"scale\":");
+            jbuf_i64(&jb, gcnt > 1 ? 2 : 1);
+            JBUF_LIT(&jb, ",\"playerIds\":[");
+            for (int32_t gs = s0; gs < s1; gs++) {
+                if (gs > s0) jbuf_char(&jb, ',');
+                jbuf_str(&jb, lm->player_ids[gs]);
+            }
+            JBUF_LIT(&jb, "]}");
+        }
+    }
+    jbuf_char(&jb, ']');
     JBUF_LIT(&jb, ",\"combatSpeed\":");
     jbuf_i64(&jb, lm->combat_speed);
     JBUF_LIT(&jb, ",\"teamLp\":");
@@ -7438,6 +8582,10 @@ size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
         }
         JBUF_LIT(&jb, ",\"winStreak\":");
         jbuf_i64(&jb, p->win_streak);
+        if (p->win_streak >= 3) {
+            JBUF_LIT(&jb, ",\"winStreakLevel\":");
+            jbuf_i64(&jb, p->win_streak >= 5 ? 2 : 1);
+        }
         JBUF_LIT(&jb, ",\"loseStreak\":");
         jbuf_i64(&jb, p->lose_streak);
         JBUF_LIT(&jb, ",\"kills\":");
@@ -7446,6 +8594,24 @@ size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
         jbuf_i64(&jb, ls->total_leaks);
         JBUF_LIT(&jb, ",\"bossDmg\":");
         jbuf_i64(&jb, lm_round_i64(ls->total_boss_dmg));
+        if (lm->shared_boss_max_hp > 0.0 && ls->total_boss_dmg > 0.0) {
+            double br = ls->total_boss_dmg / lm->shared_boss_max_hp;
+            int32_t bdl = br >= 0.80 ? 3 : (br >= 0.50 ? 2 : (br >= 0.20 ? 1 : 0));
+            if (bdl > 0) {
+                JBUF_LIT(&jb, ",\"bossDamageLevel\":");
+                jbuf_i64(&jb, bdl);
+            }
+        }
+        if (ls->ai_takeover_round > 0) {
+            JBUF_LIT(&jb, ",\"aiTakeoverRound\":");
+            jbuf_i64(&jb, ls->ai_takeover_round);
+        }
+        JBUF_LIT(&jb, ",\"skins\":");
+        if (lm->seat_skins_json[s] && lm->seat_skins_json[s][0] == '{') {
+            jbuf_raw(&jb, lm->seat_skins_json[s], strlen(lm->seat_skins_json[s]));
+        } else {
+            JBUF_LIT(&jb, "{}");
+        }
         jbuf_char(&jb, '}');
     }
     jbuf_char(&jb, ']');
@@ -7576,7 +8742,7 @@ size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
         JBUF_LIT(&jb, "],\"losses\":{");
         fp = true;
         for (int32_t s = 0; s < lm->match.num_players; s++) {
-            if ((lm->unite_result_leaker_mask & (UINT32_C(1) << (uint32_t)s)) == 0u) continue;
+            if (!seat_alive(lm, s) && (lm->unite_result_leaker_mask & (UINT32_C(1) << (uint32_t)s)) == 0u) continue;
             if (!fp) jbuf_char(&jb, ',');
             fp = false;
             jbuf_str(&jb, lm->player_ids[s]);
@@ -7586,13 +8752,17 @@ size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
         JBUF_LIT(&jb, "}}");
     }
 
-    /* Conditional bossHp on boss round */
+    /* Conditional bossHp & leaderTop on boss round */
     if (is_boss_round) {
         JBUF_LIT(&jb, ",\"bossHp\":{\"hp\":");
         jbuf_i64(&jb, lm_round_i64(lm->shared_boss_hp > 0.0 ? lm->shared_boss_hp : 0.0));
         JBUF_LIT(&jb, ",\"max\":");
         jbuf_i64(&jb, lm_round_i64(lm->shared_boss_max_hp));
         jbuf_char(&jb, '}');
+        if (lm->phase == SH_PHASE_FINAL_ASSAULT || lm->phase == SH_PHASE_HIDDEN_CORE ||
+            lm->phase == SH_PHASE_COMBAT || lm->phase == SH_PHASE_SETTLE) {
+            lm_emit_leader_top_json(&jb, lm);
+        }
     }
 
     /* Conditional diyCheck object during CUSTOM_CHECK */
@@ -7801,10 +8971,39 @@ size_t sh_live_match_emit_private_json(const ShLiveMatch *lm, int32_t seat,
     JBUF_LIT(&jb, ",\"revivalUnavailableReason\":");
     if (ls->revival_unavail_reason[0] != '\0') jbuf_str(&jb, ls->revival_unavail_reason);
     else JBUF_LIT(&jb, "null");
-    if (lm->seat_boss_partner[seat] >= 0 && seat_valid(lm, lm->seat_boss_partner[seat]) &&
+    if (ls->ai_takeover_round > 0) {
+        JBUF_LIT(&jb, ",\"aiTakeoverRound\":");
+        jbuf_i64(&jb, ls->ai_takeover_round);
+    }
+    if (ls->afk_warn) {
+        JBUF_LIT(&jb, ",\"afkWarn\":true");
+    }
+    if (!alive && ls->out_result_json && ls->out_result_json[0] == '{') {
+        JBUF_LIT(&jb, ",\"out\":");
+        jbuf_raw(&jb, ls->out_result_json, strlen(ls->out_result_json));
+    }
+    if (!sh_phase_is_combat(lm->phase) && alive &&
+        lm->seat_boss_partner[seat] >= 0 && seat_valid(lm, lm->seat_boss_partner[seat]) &&
         ((lm->boss_round > 0 && lm->round == lm->boss_round) || lm->hidden_core_active)) {
-        JBUF_LIT(&jb, ",\"bossMate\":");
-        jbuf_str(&jb, lm->player_ids[lm->seat_boss_partner[seat]]);
+        int32_t mate = lm->seat_boss_partner[seat];
+        int32_t p_idx = lm->seat_boss_pair_idx[mate];
+        char mate_side = (p_idx >= 0 && p_idx < lm->boss_pair_count && lm->boss_pairs[p_idx][1] == mate) ? 'R' : 'L';
+        const ShMatchPlayer *mp = &lm->match.players[mate];
+        JBUF_LIT(&jb, ",\"bossMate\":{\"playerId\":");
+        jbuf_str(&jb, lm->player_ids[mate]);
+        JBUF_LIT(&jb, ",\"side\":");
+        jbuf_str(&jb, mate_side == 'R' ? "R" : "L");
+        JBUF_LIT(&jb, ",\"units\":[");
+        bool first_mu = true;
+        for (int32_t bi = 0; bi < SH_MATCH_BOARD_SLOTS; bi++) {
+            const ShMatchUnit *mu = &mp->board[bi];
+            if (!mu->active) continue;
+            ShBossPlacement bp = sh_boss_field_placement(mate_side, mu->r, mu->c, mu->dir);
+            if (!first_mu) jbuf_char(&jb, ',');
+            first_mu = false;
+            emit_prep_scout_unit_ex(&jb, lm, mate, mu, bp.col, bp.row, "board", true, (int32_t)bp.dir);
+        }
+        JBUF_LIT(&jb, "]}");
     }
     JBUF_LIT(&jb, ",\"lp\":");
     jbuf_i64(&jb, p->hp > 0 ? p->hp : 0);
@@ -7852,19 +9051,83 @@ size_t sh_live_match_emit_private_json(const ShLiveMatch *lm, int32_t seat,
         for (int32_t ci = 0; ci < pc->card_count && ci < SH_SP_PERSONAL_OFFER_SIZE; ci++) {
             if (ci > 0) jbuf_char(&jb, ',');
             const ShSpDraftCard *card = &pc->cards[ci];
+            const char *ckind = (card->kind == SH_SP_CARD_BOUNTY) ? "bounty"
+                              : (card->kind == SH_SP_CARD_TACTIC) ? "tactic"
+                              : (card->kind == SH_SP_CARD_ITEM)   ? "item"
+                                                                  : "chess";
+            const char *cpay = (card->payout == SH_SP_PAYOUT_PERFECT) ? "perfect" : "kill";
             JBUF_LIT(&jb, "{\"idx\":");
             jbuf_i64(&jb, ci);
+            JBUF_LIT(&jb, ",\"kind\":");
+            jbuf_str(&jb, ckind);
             JBUF_LIT(&jb, ",\"id\":");
             jbuf_str(&jb, card->id);
             JBUF_LIT(&jb, ",\"name\":");
             jbuf_str(&jb, card->name[0] ? card->name : card->id);
+            JBUF_LIT(&jb, ",\"desc\":");
+            jbuf_str(&jb, card->desc);
+            JBUF_LIT(&jb, ",\"descRaw\":");
+            jbuf_str(&jb, card->desc_raw[0] ? card->desc_raw : card->desc);
             JBUF_LIT(&jb, ",\"tier\":");
             jbuf_i64(&jb, card->tier);
+            if (card->coin > 0) {
+                JBUF_LIT(&jb, ",\"coin\":");
+                jbuf_i64(&jb, card->coin);
+                JBUF_LIT(&jb, ",\"payout\":");
+                jbuf_str(&jb, cpay);
+            }
+            if (card->rounds > 0) {
+                JBUF_LIT(&jb, ",\"rounds\":");
+                jbuf_i64(&jb, card->rounds);
+            }
+            if (card->enemy_key[0] != '\0') {
+                JBUF_LIT(&jb, ",\"enemyKey\":");
+                jbuf_str(&jb, card->enemy_key);
+            }
+            if (card->count > 0) {
+                JBUF_LIT(&jb, ",\"count\":");
+                jbuf_i64(&jb, card->count);
+            }
             jbuf_char(&jb, '}');
         }
         JBUF_LIT(&jb, "]}");
     } else {
         JBUF_LIT(&jb, "null");
+    }
+    /* stashCount (temp/overflow slots occupied) & spBlocked (concurrent SP_DRAFT exhausted items) */
+    {
+        int32_t stash_n = 0;
+        for (int32_t bi = 0; bi < SH_MATCH_BENCH_SLOTS; bi++) {
+            if (p->bench[bi].active) stash_n++;
+        }
+        JBUF_LIT(&jb, ",\"stashCount\":");
+        jbuf_i64(&jb, stash_n);
+    }
+    if (lm->phase == SH_PHASE_SP_DRAFT && lm->rules_rt && lm->rules_rt->sp.active && lm->rules_rt->sp.concurrent) {
+        ShSharedItemPool *sip = sh_match_item_pool_for((ShMatchState *)&lm->match, seat);
+        JBUF_LIT(&jb, ",\"spBlocked\":[");
+        bool first_sb = true;
+        for (int32_t ci = 0; ci < lm->rules_rt->sp.card_count; ci++) {
+            const ShSpDraftCard *card = &lm->rules_rt->sp.cards[ci];
+            bool blocked = card->sold_out;
+            if (!blocked && card->kind == SH_SP_CARD_ITEM && sip) {
+                for (int32_t ii = 0; ii < sip->num_items; ii++) {
+                    char itmp[32];
+                    if (strcmp(resolve_item_id_str(lm, ii, itmp), card->id) == 0) {
+                        if (sh_item_pool_has_cap(sip, ii) && sh_item_pool_left(sip, ii) <= 0) {
+                            blocked = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (blocked) {
+                if (!first_sb) jbuf_char(&jb, ',');
+                first_sb = false;
+                jbuf_i64(&jb, ci);
+            }
+        }
+        jbuf_char(&jb, ']');
     }
 
     /* shop object */
@@ -7882,7 +9145,9 @@ size_t sh_live_match_emit_private_json(const ShLiveMatch *lm, int32_t seat,
     jbuf_bool(&jb, p->shop_frozen != 0);
     JBUF_LIT(&jb, ",\"refreshSeq\":");
     jbuf_u64(&jb, p->refresh_seq);
-    JBUF_LIT(&jb, ",\"specialRefresh\":false,\"specialRefreshArmed\":false,\"layout\":{\"chess\":");
+    JBUF_LIT(&jb, ",\"specialRefresh\":false,\"specialRefreshArmed\":");
+    jbuf_bool(&jb, lm->rules_rt != NULL && lm->rules_rt->seats[seat].bond_refresh_count > 0);
+    JBUF_LIT(&jb, ",\"layout\":{\"chess\":");
     jbuf_u64(&jb, p->shop_chess_slots);
     JBUF_LIT(&jb, ",\"item\":");
     jbuf_u64(&jb, p->shop_item_slots);
@@ -8170,15 +9435,123 @@ size_t sh_live_match_emit_private_json(const ShLiveMatch *lm, int32_t seat,
     JBUF_LIT(&jb, ",\"standIns\":");
     jbuf_raw(&jb, (lm->seat_not_owned_json[seat] && lm->seat_not_owned_json[seat][0]) ? lm->seat_not_owned_json[seat] : "[]",
              strlen((lm->seat_not_owned_json[seat] && lm->seat_not_owned_json[seat][0]) ? lm->seat_not_owned_json[seat] : "[]"));
-    JBUF_LIT(&jb, ",\"diy\":");
-    jbuf_raw(&jb, (lm->seat_diy_json[seat] && lm->seat_diy_json[seat][0]) ? lm->seat_diy_json[seat] : "{}",
-             strlen((lm->seat_diy_json[seat] && lm->seat_diy_json[seat][0]) ? lm->seat_diy_json[seat] : "{}"));
-    JBUF_LIT(&jb, ",\"diyBanned\":[],\"diyBring\":");
-    if (ls->diy_bring_confirmed) {
-        const char *dbj = ls->diy_bring_json[0] ? ls->diy_bring_json : "[]";
-        jbuf_raw(&jb, dbj, strlen(dbj));
-    } else {
-        JBUF_LIT(&jb, "null");
+    /* Emit ONLY resolved active DIY slots (never leaking diyBench_* keys) */
+    JBUF_LIT(&jb, ",\"diy\":{");
+    if (ls->diy_active_count > 0) {
+        for (int32_t ai = 0; ai < ls->diy_active_count; ai++) {
+            if (ai > 0) jbuf_char(&jb, ',');
+            jbuf_str(&jb, ls->diy_active_slot[ai]);
+            JBUF_LIT(&jb, ":{\"charId\":");
+            jbuf_str(&jb, ls->diy_active_char[ai]);
+            if (ls->diy_active_skill[ai] >= 0) {
+                JBUF_LIT(&jb, ",\"skillIndex\":");
+                jbuf_i64(&jb, ls->diy_active_skill[ai]);
+            }
+            if (ls->diy_active_equip[ai][0] != '\0') {
+                JBUF_LIT(&jb, ",\"uniEquipId\":");
+                jbuf_str(&jb, ls->diy_active_equip[ai]);
+            }
+            jbuf_char(&jb, '}');
+        }
+    }
+    JBUF_LIT(&jb, "},\"diyBanned\":[");
+    {
+        bool first_db = true;
+        for (int32_t ai = 0; ai < ls->diy_active_count; ai++) {
+            if (!ls->diy_active_banned[ai]) continue;
+            if (!first_db) jbuf_char(&jb, ',');
+            first_db = false;
+            jbuf_str(&jb, ls->diy_active_slot[ai]);
+        }
+    }
+    jbuf_char(&jb, ']');
+    if (lm->phase == SH_PHASE_INFO_CHECK && lm->seat_diy_json[seat] && lm->seat_diy_json[seat][0] == '{') {
+        ShDiyLoadout preset;
+        lm_parse_seat_diy_preset(lm, seat, &preset);
+        bool has_choice = false;
+        int32_t tier_cands[2] = { 0, 0 };
+        int32_t tier_slots[2] = { 0, 0 };
+        for (int32_t ti = 0; ti < 2; ti++) {
+            int32_t tier = (ti == 0) ? 5 : 6;
+            if (lm->rules_catalog) {
+                for (int32_t si = 0; si < lm->rules_catalog->diy.slot_count; si++) {
+                    if (lm->rules_catalog->diy.slots[si].tier == tier) tier_slots[ti]++;
+                }
+            }
+            if (tier_slots[ti] <= 0) tier_slots[ti] = 2;
+            for (int32_t pi = 0; pi < preset.pick_count; pi++) {
+                if (lm_diy_tier_of_slot_key(lm, preset.picks[pi].slot_key) == tier) tier_cands[ti]++;
+            }
+            if (tier_cands[ti] > tier_slots[ti]) has_choice = true;
+        }
+        if (has_choice) {
+            JBUF_LIT(&jb, ",\"diyChoice\":{\"tiers\":[");
+            bool first_t = true;
+            for (int32_t ti = 0; ti < 2; ti++) {
+                if (tier_cands[ti] <= tier_slots[ti]) continue;
+                int32_t tier = (ti == 0) ? 5 : 6;
+                if (!first_t) jbuf_char(&jb, ',');
+                first_t = false;
+                JBUF_LIT(&jb, "{\"tier\":");
+                jbuf_i64(&jb, tier);
+                JBUF_LIT(&jb, ",\"slots\":");
+                jbuf_i64(&jb, tier_slots[ti]);
+                JBUF_LIT(&jb, ",\"candidates\":[");
+                bool first_cd = true;
+                for (int32_t pass = 0; pass < 2; pass++) {
+                    for (int32_t pi = 0; pi < preset.pick_count; pi++) {
+                        if (lm_diy_tier_of_slot_key(lm, preset.picks[pi].slot_key) != tier) continue;
+                        bool bench = (strncmp(preset.picks[pi].slot_key, "diyBench_", 9) == 0);
+                        if ((pass == 0 && bench) || (pass == 1 && !bench)) continue;
+                        if (!first_cd) jbuf_char(&jb, ',');
+                        first_cd = false;
+                        char bb[4][32];
+                        int32_t bbc = 0;
+                        bool is_off = lm_diy_char_off_status(lm, preset.picks[pi].char_id, bb, &bbc);
+                        JBUF_LIT(&jb, "{\"charId\":");
+                        jbuf_str(&jb, preset.picks[pi].char_id);
+                        if (preset.picks[pi].skill_index >= 0) {
+                            JBUF_LIT(&jb, ",\"skillIndex\":");
+                            jbuf_i64(&jb, preset.picks[pi].skill_index);
+                        }
+                        if (preset.picks[pi].uni_equip_id[0]) {
+                            JBUF_LIT(&jb, ",\"uniEquipId\":");
+                            jbuf_str(&jb, preset.picks[pi].uni_equip_id);
+                        }
+                        if (bbc > 0) {
+                            JBUF_LIT(&jb, ",\"banned\":[");
+                            for (int32_t bi = 0; bi < bbc; bi++) {
+                                if (bi > 0) jbuf_char(&jb, ',');
+                                jbuf_str(&jb, bb[bi]);
+                            }
+                            jbuf_char(&jb, ']');
+                        }
+                        if (is_off) JBUF_LIT(&jb, ",\"off\":true");
+                        jbuf_char(&jb, '}');
+                    }
+                }
+                JBUF_LIT(&jb, "],\"chosen\":[");
+                const char (*ch_arr)[SH_LIVE_ID_MAX] = (tier == 5) ? ls->diy_chosen_t5 : ls->diy_chosen_t6;
+                int32_t ch_cnt = (tier == 5) ? ls->diy_chosen_t5_cnt : ls->diy_chosen_t6_cnt;
+                for (int32_t ci = 0; ci < ch_cnt; ci++) {
+                    if (ci > 0) jbuf_char(&jb, ',');
+                    jbuf_str(&jb, ch_arr[ci]);
+                }
+                JBUF_LIT(&jb, "],\"picked\":");
+                jbuf_bool(&jb, tier == 5 ? ls->diy_picked_t5 : ls->diy_picked_t6);
+                jbuf_char(&jb, '}');
+            }
+            JBUF_LIT(&jb, "]}");
+        }
+    }
+    if (lm->cfg.has_diy_bring || ls->diy_bring_confirmed) {
+        JBUF_LIT(&jb, ",\"diyBring\":");
+        if (ls->diy_bring_confirmed) {
+            const char *dbj = ls->diy_bring_json[0] ? ls->diy_bring_json : "[]";
+            jbuf_raw(&jb, dbj, strlen(dbj));
+        } else {
+            JBUF_LIT(&jb, "null");
+        }
     }
     if (lm->rules_rt) {
         char cmd_buf[4096];
@@ -8724,12 +10097,14 @@ size_t sh_live_match_emit_field_json(const ShLiveMatch *lm, int32_t seat,
     JBUF_LIT(&jb, "],\"sides\":{");
     if (bkind == SH_BATTLE_UNITE) {
         bool fp = true;
+        int32_t hi = 0;
         for (int32_t s = 0; s < lm->match.num_players; s++) {
             if ((lm->unite_helper_mask & (UINT32_C(1) << (uint32_t)s)) == 0u) continue;
             if (!fp) jbuf_char(&jb, ',');
             fp = false;
             jbuf_str(&jb, lm->player_ids[s]);
-            JBUF_LIT(&jb, ":\"L\"");
+            JBUF_LIT(&jb, hi == 0 ? ":\"L\"" : ":\"R\"");
+            hi++;
         }
         if (fp) { jbuf_str(&jb, lm->player_ids[seat]); JBUF_LIT(&jb, ":\"L\""); }
     } else {
@@ -8771,16 +10146,17 @@ size_t sh_live_match_emit_field_json(const ShLiveMatch *lm, int32_t seat,
             if (u->hidden && u->alive && u->deployed) continue;
             if (!first_st) jbuf_char(&jb, ',');
             first_st = false;
-            emit_battle_unit_stats_entry_json(&jb, lm, b, seat, u);
+            int32_t useat = lm_resolve_unit_owner_seat(lm, b, seat, u);
+            emit_battle_unit_stats_entry_json(&jb, lm, b, useat, u);
         }
     }
     JBUF_LIT(&jb, "]}");
     return jbuf_finish(&jb);
 }
 
-static void emit_prep_scout_unit(ShJsonBuf *jb, const ShLiveMatch *lm, int32_t seat,
-                                 const ShMatchUnit *u, int32_t x, int32_t y,
-                                 const char *area, bool include_dir) {
+static void emit_prep_scout_unit_ex(ShJsonBuf *jb, const ShLiveMatch *lm, int32_t seat,
+                                    const ShMatchUnit *u, int32_t x, int32_t y,
+                                    const char *area, bool include_dir, int32_t dir_override) {
     bool is_item = (u->kind == SH_PIECE_ITEM);
     char id_tmp[32];
     const char *def_id = is_item ? resolve_item_id_str(lm, u->chess_idx, id_tmp)
@@ -8867,8 +10243,11 @@ static void emit_prep_scout_unit(ShJsonBuf *jb, const ShLiveMatch *lm, int32_t s
     JBUF_LIT(jb, ",\"y\":");
     jbuf_i64(jb, y);
     if (include_dir) {
+        uint8_t d = (dir_override >= 0) ? (uint8_t)dir_override : u->dir;
         JBUF_LIT(jb, ",\"dir\":");
-        jbuf_str(jb, dir_name(u->dir));
+        jbuf_str(jb, dir_name(d));
+        JBUF_LIT(jb, ",\"facing\":");
+        jbuf_str(jb, dir_name(d));
     }
     JBUF_LIT(jb, ",\"maxHp\":");
     jbuf_i64(jb, max_hp);
@@ -8894,12 +10273,37 @@ size_t sh_live_match_emit_prep_field_json(const ShLiveMatch *lm, int32_t seat,
     char fid[SH_LIVE_ID_MAX + 4];
     snprintf(fid, sizeof(fid), "n:%s", lm->player_ids[seat]);
 
+    bool is_boss_prep = (lm->data_store != NULL) &&
+                        ((lm->boss_round > 0 && lm->round == lm->boss_round) || lm->hidden_core_active);
+    int32_t mate = is_boss_prep ? lm->seat_boss_partner[seat] : -1;
+    if (mate >= 0 && !seat_valid(lm, mate)) mate = -1;
+    int32_t pidx = lm->seat_boss_pair_idx[seat];
+    char my_side = (pidx >= 0 && pidx < lm->boss_pair_count && lm->boss_pairs[pidx][1] == seat) ? 'R' : 'L';
+    char mate_side = (my_side == 'L') ? 'R' : 'L';
+
     JBUF_LIT(&jb, "{\"t\":\"m.field\",\"fieldId\":");
     jbuf_str(&jb, fid);
-    JBUF_LIT(&jb, ",\"kind\":\"normal\",\"rect\":{\"r0\":9,\"r1\":12,\"c0\":0,\"c1\":10},\"stageId\":");
+    if (is_boss_prep) {
+        JBUF_LIT(&jb, ",\"kind\":\"boss\",\"rect\":{\"r0\":0,\"r1\":10,\"c0\":0,\"c1\":14},\"side\":");
+        jbuf_str(&jb, my_side == 'R' ? "R" : "L");
+        if (mate >= 0) {
+            JBUF_LIT(&jb, ",\"mate\":{\"playerId\":");
+            jbuf_str(&jb, lm->player_ids[mate]);
+            JBUF_LIT(&jb, ",\"side\":");
+            jbuf_str(&jb, mate_side == 'R' ? "R" : "L");
+            jbuf_char(&jb, '}');
+        }
+    } else {
+        JBUF_LIT(&jb, ",\"kind\":\"normal\",\"rect\":{\"r0\":9,\"r1\":12,\"c0\":0,\"c1\":10}");
+    }
+    JBUF_LIT(&jb, ",\"stageId\":");
     jbuf_str(&jb, lm->stage_id);
     JBUF_LIT(&jb, ",\"players\":[");
     jbuf_str(&jb, lm->player_ids[seat]);
+    if (mate >= 0) {
+        jbuf_char(&jb, ',');
+        jbuf_str(&jb, lm->player_ids[mate]);
+    }
     JBUF_LIT(&jb, "],\"prep\":true,\"units\":[");
 
     bool first = true;
@@ -8908,24 +10312,41 @@ size_t sh_live_match_emit_prep_field_json(const ShLiveMatch *lm, int32_t seat,
         if (!u->active) continue;
         if (!first) jbuf_char(&jb, ',');
         first = false;
-        emit_prep_scout_unit(&jb, lm, seat, u, u->c, u->r, "board", true);
+        if (is_boss_prep) {
+            ShBossPlacement bp = sh_boss_field_placement(my_side, u->r, u->c, u->dir);
+            emit_prep_scout_unit_ex(&jb, lm, seat, u, bp.col, bp.row, "board", true, (int32_t)bp.dir);
+        } else {
+            emit_prep_scout_unit_ex(&jb, lm, seat, u, u->c, u->r, "board", true, -1);
+        }
+    }
+    if (is_boss_prep && mate >= 0) {
+        const ShMatchPlayer *mp = &lm->match.players[mate];
+        for (int32_t i = 0; i < SH_MATCH_BOARD_SLOTS; i++) {
+            const ShMatchUnit *u = &mp->board[i];
+            if (!u->active) continue;
+            if (!first) jbuf_char(&jb, ',');
+            first = false;
+            ShBossPlacement bp = sh_boss_field_placement(mate_side, u->r, u->c, u->dir);
+            emit_prep_scout_unit_ex(&jb, lm, mate, u, bp.col, bp.row, "board", true, (int32_t)bp.dir);
+        }
     }
     for (int32_t i = 0; i < 10 && i < SH_MATCH_HAND_SLOTS; i++) {
         const ShMatchUnit *u = &p->hand[i];
         if (!u->active) continue;
         if (!first) jbuf_char(&jb, ',');
         first = false;
-        emit_prep_scout_unit(&jb, lm, seat, u, i, 7, "hand", false);
+        emit_prep_scout_unit_ex(&jb, lm, seat, u, i, 7, "hand", false, -1);
     }
     for (int32_t i = 0; i < 5 && i < SH_MATCH_BENCH_SLOTS; i++) {
         const ShMatchUnit *u = &p->bench[i];
         if (!u->active) continue;
         if (!first) jbuf_char(&jb, ',');
         first = false;
-        emit_prep_scout_unit(&jb, lm, seat, u, 4 + i, 8, "temp", false);
+        emit_prep_scout_unit_ex(&jb, lm, seat, u, 4 + i, 8, "temp", false, -1);
     }
     JBUF_LIT(&jb, "],\"effects\":[");
     {
+        bool first_eff = true;
         char bnd_tmp[32];
         const char *bstr = resolve_band_id_str(lm, seat, bnd_tmp);
         if (bstr) {
@@ -8951,6 +10372,47 @@ size_t sh_live_match_emit_prep_field_json(const ShLiveMatch *lm, int32_t seat,
             JBUF_LIT(&jb, ",\"iconKind\":\"band\",\"iconId\":");
             jbuf_str(&jb, bstr);
             jbuf_char(&jb, '}');
+            first_eff = false;
+        }
+        if (lm->rules_rt) {
+            const ShRulesSeatState *rst = &lm->rules_rt->seats[seat];
+            for (int32_t ei = 0; ei < rst->effect_count && ei < SH_RULES_MAX_EFFECTS; ei++) {
+                const ShRuleEffectRef *ef = &rst->effects[ei];
+                if (!ef->key[0] && !ef->name[0]) continue;
+                if (!first_eff) jbuf_char(&jb, ',');
+                first_eff = false;
+                JBUF_LIT(&jb, "{\"id\":");
+                jbuf_str(&jb, ef->key[0] ? ef->key : ef->name);
+                JBUF_LIT(&jb, ",\"name\":");
+                jbuf_str(&jb, ef->name[0] ? ef->name : ef->key);
+                JBUF_LIT(&jb, ",\"desc\":");
+                jbuf_str(&jb, ef->name[0] ? ef->name : ef->key);
+                JBUF_LIT(&jb, ",\"iconKind\":\"choice\",\"iconId\":");
+                jbuf_str(&jb, ef->key[0] ? ef->key : "choice");
+                if (ef->counter > 0) {
+                    JBUF_LIT(&jb, ",\"counter\":");
+                    jbuf_i64(&jb, ef->counter);
+                }
+                jbuf_char(&jb, '}');
+            }
+            for (int32_t bi = 0; bi < rst->bounty_count && bi < SH_RULES_MAX_BOUNTIES; bi++) {
+                const ShActiveBounty *bt = &rst->bounties[bi];
+                if (!first_eff) jbuf_char(&jb, ',');
+                first_eff = false;
+                JBUF_LIT(&jb, "{\"id\":");
+                jbuf_str(&jb, bt->card.id[0] ? bt->card.id : "bounty");
+                JBUF_LIT(&jb, ",\"name\":");
+                jbuf_str(&jb, bt->card.name[0] ? bt->card.name : "悬赏");
+                JBUF_LIT(&jb, ",\"desc\":");
+                jbuf_str(&jb, bt->card.desc[0] ? bt->card.desc : bt->card.desc_raw);
+                JBUF_LIT(&jb, ",\"iconKind\":\"choice\",\"iconId\":");
+                jbuf_str(&jb, bt->card.id[0] ? bt->card.id : "bounty");
+                if (bt->rounds_left < 90) {
+                    JBUF_LIT(&jb, ",\"counter\":");
+                    jbuf_i64(&jb, bt->rounds_left);
+                }
+                jbuf_char(&jb, '}');
+            }
         }
     }
     JBUF_LIT(&jb, "],\"nextEnemies\":");
@@ -9014,6 +10476,11 @@ static void lm_assign_result_titles(const ShLiveMatch *lm, int32_t out_title_idx
         for (int32_t s = 0; s < np; s++) {
             const ShMatchPlayer *p = &lm->match.players[s];
             const ShLiveSeat *ls = &lm->seats[s];
+            if (ls->ai_takeover_round > 0) {
+                vals[s] = 0.0;
+                elig[s] = false;
+                continue;
+            }
             bool alive = (!p->eliminated && !ls->left);
             double v = 0.0;
             switch (ti) {
@@ -9106,7 +10573,8 @@ static int32_t lm_reward_for(const ShLiveMatch *lm, int32_t rounds_passed) {
     int32_t diff = parse_difficulty_idx(lm->difficulty);
     static const double kDiffMul[4] = { 1.0, 1.6, 1.7, 1.7 };
     double df = (diff >= 0 && diff <= 3) ? kDiffMul[diff] : 1.0;
-    return (int32_t)lm_round_i64((double)kBase[r] * df * 1.25);
+    double mode_mul = (lm->match.num_players <= 1) ? 1.0 : 1.25;
+    return (int32_t)lm_round_i64((double)kBase[r] * df * mode_mul);
 }
 
 static void lm_record_final_damage(ShLiveMatch *lm, int32_t seat, const ShBattle *b, bool is_hidden) {
@@ -9202,7 +10670,10 @@ static void emit_final_dmg_entry_json(ShJsonBuf *jb, const char *kind, const ShF
     JBUF_LIT(jb, "]}");
 }
 
-size_t sh_live_match_emit_result_json(const ShLiveMatch *lm, char *buf, size_t cap) {
+size_t sh_live_match_emit_result_json_for_seat(const ShLiveMatch *lm, int32_t seat,
+                                               const char *recipient_pid,
+                                               char *buf, size_t cap) {
+    (void)seat;
     if (!lm) return 0u;
     ShJsonBuf jb;
     jbuf_init(&jb, buf, cap);
@@ -9216,6 +10687,10 @@ size_t sh_live_match_emit_result_json(const ShLiveMatch *lm, char *buf, size_t c
 
     JBUF_LIT(&jb, "{\"t\":\"m.result\",\"matchId\":");
     jbuf_str(&jb, mid_str);
+    if (recipient_pid && recipient_pid[0] != '\0') {
+        JBUF_LIT(&jb, ",\"playerId\":");
+        jbuf_str(&jb, recipient_pid);
+    }
     JBUF_LIT(&jb, ",\"victory\":");
     jbuf_bool(&jb, lm->victory);
     JBUF_LIT(&jb, ",\"roundsPassed\":");
@@ -9229,7 +10704,7 @@ size_t sh_live_match_emit_result_json(const ShLiveMatch *lm, char *buf, size_t c
     JBUF_LIT(&jb, ",\"hiddenCleared\":");
     jbuf_bool(&jb, lm->hidden_core_cleared);
     JBUF_LIT(&jb, ",\"reason\":");
-    jbuf_str(&jb, lm->victory ? "victory" : "defeat");
+    jbuf_str(&jb, lm->end_reason[0] ? lm->end_reason : (lm->victory ? "victory" : "defeat"));
     JBUF_LIT(&jb, ",\"teamLp\":");
     if (lm->boss_round > 0 && lm->round >= lm->boss_round) jbuf_i64(&jb, lm->team_lp);
     else JBUF_LIT(&jb, "null");
@@ -9428,10 +10903,14 @@ size_t sh_live_match_emit_result_json(const ShLiveMatch *lm, char *buf, size_t c
         } else {
             JBUF_LIT(&jb, "null");
         }
+        if (ls->ai_takeover_round > 0) {
+            JBUF_LIT(&jb, ",\"aiTakeoverRound\":");
+            jbuf_i64(&jb, ls->ai_takeover_round);
+        }
         JBUF_LIT(&jb, ",\"trophies\":");
-        jbuf_i64(&jb, lm_trophies_for(lm, p_rounds, lm->victory && alive && lm->hidden_core_cleared));
+        jbuf_i64(&jb, ls->ai_takeover_round > 0 ? 0 : lm_trophies_for(lm, p_rounds, lm->victory && alive && lm->hidden_core_cleared));
         JBUF_LIT(&jb, ",\"reward\":");
-        jbuf_i64(&jb, lm_reward_for(lm, p_rounds));
+        jbuf_i64(&jb, ls->ai_takeover_round > 0 ? 0 : lm_reward_for(lm, p_rounds));
         JBUF_LIT(&jb, ",\"kills\":");
         jbuf_i64(&jb, ls->total_kills);
         JBUF_LIT(&jb, ",\"leaks\":");
@@ -9447,6 +10926,231 @@ size_t sh_live_match_emit_result_json(const ShLiveMatch *lm, char *buf, size_t c
     JBUF_LIT(&jb, "]}");
 
     return jbuf_finish(&jb);
+}
+
+size_t sh_live_match_emit_result_json(const ShLiveMatch *lm, char *buf, size_t cap) {
+    return sh_live_match_emit_result_json_for_seat(lm, -1, NULL, buf, cap);
+}
+
+static void lm_snapshot_seat_out_result(ShLiveMatch *lm, int32_t seat, int64_t now_ms) {
+    if (!lm || !seat_valid(lm, seat)) return;
+    ShMatchPlayer *p = &lm->match.players[seat];
+    ShLiveSeat *ls = &lm->seats[seat];
+    if (p->is_bot || ls->left || ls->out_result_json != NULL) return;
+    if (lm->phase == SH_PHASE_RESULT || lm->phase == SH_PHASE_ENDED) return;
+
+    int32_t elim_r = ls->eliminated_round > 0 ? ls->eliminated_round : lm->round;
+    int32_t r_cap = (lm->boss_round > 0 && elim_r > lm->boss_round) ? lm->boss_round : elim_r;
+    int32_t p_rounds = r_cap > 0 ? (r_cap - 1) : 0;
+    if (p_rounds < 0) p_rounds = 0;
+
+    char mid_str[32];
+    format_match_id_str(mid_str, lm->match.match_id);
+    int64_t dur = now_ms - lm->match_started_ms;
+    if (dur < 0) dur = 0;
+    char bnd_tmp[32];
+    const char *band_str = resolve_band_id_str(lm, seat, bnd_tmp);
+    const ShMatchCatalog *cat = lm->match.catalog;
+
+    size_t cap = 16384u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
+    ShJsonBuf jb;
+    jbuf_init(&jb, buf, cap);
+
+    JBUF_LIT(&jb, "{\"provisional\":true,\"victory\":false,\"roundsPassed\":");
+    jbuf_i64(&jb, p_rounds);
+    JBUF_LIT(&jb, ",\"hiddenReached\":false,\"hiddenCleared\":false,\"reason\":\"eliminated\",\"modeId\":");
+    jbuf_str(&jb, lm->mode_id);
+    JBUF_LIT(&jb, ",\"difficulty\":");
+    jbuf_str(&jb, lm->difficulty);
+    JBUF_LIT(&jb, ",\"stageId\":");
+    jbuf_str(&jb, lm->stage_id);
+    if (lm->version_str[0] != '\0' && strcmp(lm->version_str, "act2autochess") != 0) {
+        JBUF_LIT(&jb, ",\"version\":");
+        jbuf_str(&jb, lm->version_str);
+    }
+    JBUF_LIT(&jb, ",\"bossId\":");
+    jbuf_str(&jb, lm->boss_id);
+    JBUF_LIT(&jb, ",\"hiddenBossId\":");
+    if (lm->hidden_boss_id[0] != '\0') jbuf_str(&jb, lm->hidden_boss_id);
+    else JBUF_LIT(&jb, "null");
+    JBUF_LIT(&jb, ",\"matchId\":");
+    jbuf_str(&jb, mid_str);
+    JBUF_LIT(&jb, ",\"durationMs\":");
+    jbuf_i64(&jb, dur);
+    JBUF_LIT(&jb, ",\"players\":[{\"playerId\":");
+    jbuf_str(&jb, lm->player_ids[seat]);
+    JBUF_LIT(&jb, ",\"seat\":");
+    jbuf_i64(&jb, seat);
+    JBUF_LIT(&jb, ",\"name\":");
+    jbuf_str(&jb, lm->player_names[seat]);
+    JBUF_LIT(&jb, ",\"isBot\":false,\"left\":false,\"alive\":false,\"victory\":false,\"roundsPassed\":");
+    jbuf_i64(&jb, p_rounds);
+    JBUF_LIT(&jb, ",\"creditedKills\":");
+    jbuf_i64(&jb, ls->total_kills);
+    JBUF_LIT(&jb, ",\"eliminatedRound\":");
+    jbuf_i64(&jb, elim_r);
+    JBUF_LIT(&jb, ",\"lp\":0,\"bandId\":");
+    if (band_str) jbuf_str(&jb, band_str);
+    else JBUF_LIT(&jb, "null");
+    JBUF_LIT(&jb, ",\"lineup\":[");
+    bool first_u = true;
+    for (int32_t i = 0; i < SH_MATCH_BOARD_SLOTS; i++) {
+        const ShMatchUnit *u = &p->board[i];
+        if (!u->active || u->kind != SH_PIECE_CHESS) continue;
+        if (!first_u) jbuf_char(&jb, ',');
+        first_u = false;
+        char cid_tmp[32];
+        const char *cid_str = resolve_chess_id_str(lm, u->chess_idx, cid_tmp);
+        const char *char_id_str = NULL;
+        if (lm->data_store && cid_str && cid_str[0]) {
+            int32_t dci = sh_data_find_chess(lm->data_store, cid_str);
+            if (dci >= 0) {
+                if (u->star >= 2 && lm->data_store->chess[dci].golden_id[0] != '\0') {
+                    cid_str = lm->data_store->chess[dci].golden_id;
+                }
+                if (lm->data_store->chess[dci].char_id[0] != '\0') {
+                    char_id_str = lm->data_store->chess[dci].char_id;
+                }
+            }
+        }
+        int32_t tier = (cat && u->chess_idx >= 0 && u->chess_idx < cat->num_chess)
+                           ? (int32_t)cat->chess[u->chess_idx].tier : 1;
+        JBUF_LIT(&jb, "{\"id\":");
+        jbuf_str(&jb, cid_str);
+        if (char_id_str) {
+            char skin_buf[64];
+            if (lm_seat_skin_for(lm, seat, char_id_str, skin_buf, sizeof(skin_buf))) {
+                JBUF_LIT(&jb, ",\"skinId\":");
+                jbuf_str(&jb, skin_buf);
+            }
+        }
+        JBUF_LIT(&jb, ",\"golden\":");
+        jbuf_bool(&jb, u->star >= 2);
+        JBUF_LIT(&jb, ",\"tier\":");
+        jbuf_i64(&jb, tier);
+        JBUF_LIT(&jb, ",\"items\":[");
+        for (int32_t k = 0; k < u->item_count && k < SH_MATCH_MAX_EQUIP; k++) {
+            if (k > 0) jbuf_char(&jb, ',');
+            char itmp[32];
+            jbuf_str(&jb, resolve_item_id_str(lm, u->items[k], itmp));
+        }
+        JBUF_LIT(&jb, "]}");
+    }
+    JBUF_LIT(&jb, "],\"bonds\":");
+    emit_bond_array(&jb, lm, p, false, true);
+    JBUF_LIT(&jb, ",\"stats\":{\"dmgDealt\":");
+    jbuf_i64(&jb, lm_round_i64(ls->total_dmg_dealt));
+    JBUF_LIT(&jb, ",\"kills\":");
+    jbuf_i64(&jb, ls->total_kills);
+    JBUF_LIT(&jb, ",\"leaks\":");
+    jbuf_i64(&jb, ls->total_leaks);
+    JBUF_LIT(&jb, ",\"gold\":");
+    jbuf_i64(&jb, ls->gold_spent);
+    JBUF_LIT(&jb, ",\"refreshes\":");
+    jbuf_i64(&jb, ls->refreshes);
+    JBUF_LIT(&jb, ",\"merges\":");
+    jbuf_i64(&jb, ls->merges);
+    JBUF_LIT(&jb, ",\"itemsEquipped\":");
+    jbuf_i64(&jb, ls->items_equipped);
+    JBUF_LIT(&jb, ",\"bossDamage\":");
+    jbuf_i64(&jb, lm_round_i64(ls->total_boss_dmg));
+    JBUF_LIT(&jb, ",\"activatedLayers\":");
+    jbuf_i64(&jb, lm_seat_activated_layers(lm, seat));
+    JBUF_LIT(&jb, ",\"lpLost\":");
+    jbuf_i64(&jb, ls->lp_lost);
+    JBUF_LIT(&jb, ",\"perfectRounds\":");
+    jbuf_i64(&jb, ls->perfect_rounds);
+    JBUF_LIT(&jb, "},\"title\":null,\"trophies\":");
+    jbuf_i64(&jb, ls->ai_takeover_round > 0 ? 0 : lm_trophies_for(lm, p_rounds, false));
+    JBUF_LIT(&jb, ",\"reward\":");
+    jbuf_i64(&jb, ls->ai_takeover_round > 0 ? 0 : lm_reward_for(lm, p_rounds));
+    JBUF_LIT(&jb, "}]}");
+
+    size_t len = jbuf_finish(&jb);
+    if (len > 0u && len < cap) {
+        ls->out_result_json = buf;
+    } else {
+        free(buf);
+    }
+}
+
+int32_t sh_live_match_resolve_follow_seat(const ShLiveMatch *lm, int32_t pref_seat, int32_t exclude_seat) {
+    if (!lm) return -1;
+    if (pref_seat >= 0 && pref_seat < lm->match.num_players &&
+        pref_seat != exclude_seat && seat_alive(lm, pref_seat)) {
+        return pref_seat;
+    }
+    for (int32_t s = 0; s < lm->match.num_players; s++) {
+        if (s != exclude_seat && seat_alive(lm, s)) return s;
+    }
+    return -1;
+}
+
+int32_t sh_live_match_resolve_field_seat(const ShLiveMatch *lm, const char *field_id,
+                                         const char *player_id, bool *out_is_unite) {
+    if (out_is_unite) *out_is_unite = false;
+    if (!lm) return -1;
+    if (field_id && field_id[0] != '\0') {
+        if (strcmp(field_id, "u") == 0) {
+            if (out_is_unite) *out_is_unite = true;
+            for (int32_t s = 0; s < lm->match.num_players; s++) {
+                if ((lm->unite_helper_mask & (UINT32_C(1) << (uint32_t)s)) != 0u) return s;
+            }
+            return sh_live_match_resolve_follow_seat(lm, -1, -1);
+        }
+        if (field_id[0] == 'b' && field_id[1] >= '1' && field_id[1] <= '9') {
+            int32_t pi = atoi(field_id + 1) - 1;
+            if (pi >= 0 && pi < lm->boss_pair_count) {
+                int32_t p0 = lm->boss_pairs[pi][0];
+                int32_t p1 = lm->boss_pairs[pi][1];
+                if (player_id && player_id[0] != '\0') {
+                    if (p1 >= 0 && seat_valid(lm, p1) && strcmp(lm->player_ids[p1], player_id) == 0) return p1;
+                }
+                return p0;
+            }
+        }
+        if (field_id[0] == 'n' && field_id[1] == ':') {
+            const char *pid = field_id + 2;
+            for (int32_t s = 0; s < lm->match.num_players; s++) {
+                if (strcmp(lm->player_ids[s], pid) == 0) return s;
+            }
+            return -1;
+        }
+        if (field_id[0] == 'f' && field_id[1] >= '0' && field_id[1] <= '9') {
+            int32_t fs = atoi(field_id + 1);
+            if (seat_valid(lm, fs)) return fs;
+        }
+    }
+    if (player_id && player_id[0] != '\0') {
+        for (int32_t s = 0; s < lm->match.num_players; s++) {
+            if (strcmp(lm->player_ids[s], player_id) == 0) return s;
+        }
+    }
+    return -1;
+}
+
+size_t sh_live_match_emit_snap_for_seat(const ShLiveMatch *lm, int32_t target_seat,
+                                        bool is_unite, char *buf, size_t cap) {
+    if (!lm || !buf || cap == 0u) return 0u;
+    if (is_unite || lm->phase == SH_PHASE_UNITE) {
+        if (!lm->unite_battle) return 0u;
+        return sh_wire_emit_snap(lm->unite_battle, "u", buf, cap);
+    }
+    if (!seat_valid(lm, target_seat)) return 0u;
+    const ShBattle *b = lm_battle_of_seat(lm, target_seat);
+    if (!b) return 0u;
+    char fid[64];
+    format_seat_field_id(fid, lm, target_seat);
+    return sh_wire_emit_snap(b, fid, buf, cap);
+}
+
+int32_t sh_live_match_take_afk_removed_seat(ShLiveMatch *lm) {
+    if (!lm || lm->pending_afk_removed_seat < 0) return -1;
+    int32_t s = lm->pending_afk_removed_seat;
+    lm->pending_afk_removed_seat = -1;
+    return s;
 }
 
 /* =========================================================================
@@ -9530,6 +11234,18 @@ static void emit_field_frame(ShLiveMatch *lm, int32_t seat,
     emit_fn(emit_ctx, seat, "m.field", lm->emit_buf, len);
 }
 
+static int32_t lm_resolve_unit_owner_seat(const ShLiveMatch *lm, const ShBattle *b,
+                                          int32_t fallback_seat, const ShUnit *u) {
+    if (!lm || !b || !u) return fallback_seat;
+    if (u->side == SH_SIDE_ALLY && u->player_idx >= 0 && u->player_idx < b->player_count) {
+        uint32_t opid = (uint32_t)b->players[u->player_idx].id;
+        for (int32_t ms = 0; ms < lm->match.num_players; ms++) {
+            if (lm->match.players[ms].player_id == opid) return ms;
+        }
+    }
+    return fallback_seat;
+}
+
 static size_t emit_spawn_events_json(const ShLiveMatch *lm, int32_t seat,
                                      const ShBattle *b, int32_t from_idx,
                                      const char *fid, char *buf, size_t cap) {
@@ -9546,8 +11262,9 @@ static size_t emit_spawn_events_json(const ShLiveMatch *lm, int32_t seat,
         if (!u->alive && !u->deployed) continue;
         if (!first) jbuf_char(&jb, ',');
         first = false;
+        int32_t useat = lm_resolve_unit_owner_seat(lm, b, seat, u);
         JBUF_LIT(&jb, "[\"spawn\",");
-        emit_battle_unit_info_json(&jb, lm, b, seat, u);
+        emit_battle_unit_info_json(&jb, lm, b, useat, u);
         jbuf_char(&jb, ']');
     }
     JBUF_LIT(&jb, "]}");
@@ -9566,48 +11283,115 @@ static void emit_result_frame(ShLiveMatch *lm, ShMatchEmitFn emit_fn, void *emit
     emit_fn(emit_ctx, SH_EMIT_ALL, "m.result", lm->emit_buf, len);
 }
 
-static void emit_match_damage_frame(ShLiveMatch *lm, bool frozen,
-                                    ShMatchEmitFn emit_fn, void *emit_ctx) {
-    if (!emit_fn || !lm) return;
-    if (!ensure_emit_buf(lm, SH_LIVE_EMIT_INIT_CAP)) return;
+static void lm_cache_damage_json(ShLiveMatch *lm, const char *json, size_t len) {
+    if (!lm || !json || len == 0u) return;
+    char *cp = (char *)malloc(len + 1u);
+    if (!cp) return;
+    memcpy(cp, json, len);
+    cp[len] = '\0';
+    free(lm->last_damage_json);
+    lm->last_damage_json = cp;
+    lm->last_damage_len = len;
+}
 
+static size_t lm_build_damage_json(const ShLiveMatch *lm, bool frozen, char *buf, size_t cap) {
+    if (!lm || !buf || cap == 0u) return 0u;
     char mid_str[32];
     format_match_id_str(mid_str, lm->match.match_id);
     bool is_boss = (lm->boss_round > 0 && lm->round == lm->boss_round) || lm->hidden_core_active;
     const char *phase_str = lm->hidden_core_active ? "hidden" : (is_boss ? "boss" : "normal");
 
     const ShBattle *battle_ptrs[SH_MAX_PLAYER_CAPACITY];
+    int32_t pidx_arr[SH_MAX_PLAYER_CAPACITY];
     const char *pid_ptrs[SH_MAX_PLAYER_CAPACITY];
     const char *pname_ptrs[SH_MAX_PLAYER_CAPACITY];
     int32_t np = lm->match.num_players;
     if (np > SH_MAX_PLAYER_CAPACITY) np = SH_MAX_PLAYER_CAPACITY;
     bool any_battle = false;
-    for (int32_t s = 0; s < np; s++) {
-        battle_ptrs[s] = lm->battles[s];
-        pid_ptrs[s] = lm->player_ids[s];
-        pname_ptrs[s] = lm->player_names[s];
-        if (lm->battles[s]) {
+
+    if (lm->phase == SH_PHASE_UNITE && lm->unite_battle) {
+        phase_str = "unite";
+        const ShBattle *ub = lm->unite_battle;
+        for (int32_t s = 0; s < np; s++) {
+            battle_ptrs[s] = NULL;
+            pidx_arr[s] = -1;
+            pid_ptrs[s] = lm->player_ids[s];
+            pname_ptrs[s] = lm->player_names[s];
+            if ((lm->unite_helper_mask & (UINT32_C(1) << (uint32_t)s)) == 0u) continue;
+            uint32_t spid = lm->match.players[s].player_id;
+            for (int32_t pi = 0; pi < ub->player_count; pi++) {
+                if ((uint32_t)ub->players[pi].id == spid) {
+                    battle_ptrs[s] = ub;
+                    pidx_arr[s] = pi;
+                    any_battle = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (int32_t s = 0; s < np; s++) {
+            const ShBattle *b = lm_battle_of_seat(lm, s);
+            battle_ptrs[s] = NULL;
+            pidx_arr[s] = -1;
+            pid_ptrs[s] = lm->player_ids[s];
+            pname_ptrs[s] = lm->player_names[s];
+            if (!b) continue;
+            int32_t found_pi = 0;
+            uint32_t spid = lm->match.players[s].player_id;
+            for (int32_t pi = 0; pi < b->player_count; pi++) {
+                if ((uint32_t)b->players[pi].id == spid) { found_pi = pi; break; }
+            }
+            battle_ptrs[s] = b;
+            pidx_arr[s] = found_pi;
             any_battle = true;
-            if (lm->battles[s]->cfg.kind == SH_BATTLE_UNITE) phase_str = "unite";
-            else if (lm->battles[s]->cfg.kind == SH_BATTLE_HIDDEN) phase_str = "hidden";
-            else if (lm->battles[s]->cfg.kind == SH_BATTLE_BOSS) phase_str = "boss";
+            if (b->cfg.kind == SH_BATTLE_UNITE) phase_str = "unite";
+            else if (b->cfg.kind == SH_BATTLE_HIDDEN) phase_str = "hidden";
+            else if (b->cfg.kind == SH_BATTLE_BOSS) phase_str = "boss";
         }
     }
-    if (!any_battle) return;
+    if (!any_battle) return 0u;
+    return sh_wire_emit_match_damage_multi_ex(battle_ptrs, pidx_arr, np, mid_str, phase_str,
+                                              lm->round, frozen, pid_ptrs, pname_ptrs,
+                                              lm->gd, buf, cap);
+}
 
-    size_t len = sh_wire_emit_match_damage_multi(battle_ptrs, np, mid_str, phase_str,
-                                                 lm->round, frozen, pid_ptrs, pname_ptrs,
-                                                 lm->gd, lm->emit_buf, lm->emit_buf_cap);
-    if (len >= lm->emit_buf_cap) {
-        if (ensure_emit_buf(lm, len + 1u)) {
-            len = sh_wire_emit_match_damage_multi(battle_ptrs, np, mid_str, phase_str,
-                                                  lm->round, frozen, pid_ptrs, pname_ptrs,
-                                                  lm->gd, lm->emit_buf, lm->emit_buf_cap);
-        }
+static void emit_match_damage_frame(ShLiveMatch *lm, bool frozen,
+                                    ShMatchEmitFn emit_fn, void *emit_ctx) {
+    if (!emit_fn || !lm) return;
+    if (!ensure_emit_buf(lm, SH_LIVE_EMIT_INIT_CAP)) return;
+
+    size_t len = lm_build_damage_json(lm, frozen, lm->emit_buf, lm->emit_buf_cap);
+    if (len >= lm->emit_buf_cap && ensure_emit_buf(lm, len + 1u)) {
+        len = lm_build_damage_json(lm, frozen, lm->emit_buf, lm->emit_buf_cap);
     }
     if (len > 0u && len < lm->emit_buf_cap) {
+        lm_cache_damage_json(lm, lm->emit_buf, len);
         emit_fn(emit_ctx, SH_EMIT_ALL, "m.damage", lm->emit_buf, len);
     }
+}
+
+size_t sh_live_match_emit_damage_snapshot(const ShLiveMatch *lm, char *buf, size_t cap) {
+    if (!lm || !buf || cap == 0u) return 0u;
+    if (sh_phase_is_combat(lm->phase)) {
+        size_t len = lm_build_damage_json(lm, false, buf, cap);
+        if (len > 0u) return len;
+    }
+    if (lm->last_damage_json && lm->last_damage_len > 0u) {
+        /* Return frozen copy of last battle's m.damage */
+        size_t n = lm->last_damage_len;
+        if (n >= cap) return n;
+        memcpy(buf, lm->last_damage_json, n + 1u);
+        char *live_pos = strstr(buf, "\"status\":\"live\"");
+        if (live_pos && n + 2u < cap) {
+            /* Replace "live" (4 chars) with "frozen" (6 chars) */
+            size_t tail_off = (size_t)(live_pos - buf) + 14u;
+            memmove(buf + tail_off + 2u, buf + tail_off, n - tail_off + 1u);
+            memcpy(live_pos + 10u, "frozen", 6u);
+            n += 2u;
+        }
+        return n;
+    }
+    return 0u;
 }
 
 static void emit_peek_frame(ShLiveMatch *lm, int32_t seat,
@@ -10007,63 +11791,8 @@ static void emit_battle_frames(ShLiveMatch *lm, int32_t seat, ShBattle *b,
     ShEventRing *ev_ring = (seat >= 0 && seat < SH_MAX_PLAYER_CAPACITY && lm->seat_events[seat])
                                ? lm->seat_events[seat]
                                : &lm->events;
-    /* Diff status flags & attack interval to emit ['status', id, key, 1|0] and ['rate', id, iv] */
     if (seat >= 0 && seat < SH_MAX_PLAYER_CAPACITY && lm->seat_vis[seat] && ev_ring) {
-        static const struct { uint64_t flag; uint8_t st_id; } kVisStatuses[] = {
-            { SH_FLAG_STUN,         SH_STATUS_STUN },
-            { SH_FLAG_FREEZE,       SH_STATUS_FREEZE },
-            { SH_FLAG_COLD,         SH_STATUS_COLD },
-            { SH_FLAG_SLEEP,        SH_STATUS_SLEEP },
-            { SH_FLAG_BIND,         SH_STATUS_BIND },
-            { SH_FLAG_SILENCE,      SH_STATUS_SILENCE },
-            { SH_FLAG_FEAR,         SH_STATUS_FEAR },
-            { SH_FLAG_TREMBLE,      SH_STATUS_TREMBLE },
-            { SH_FLAG_DISARM,       SH_STATUS_DISARM },
-            { SH_FLAG_TAUNT,        SH_STATUS_TAUNT },
-            { SH_FLAG_LEVITATE,     SH_STATUS_LEVITATE },
-            { SH_FLAG_CAMOU,        SH_STATUS_CAMOU },
-            { SH_FLAG_STEALTH,      SH_STATUS_STEALTH },
-            { SH_FLAG_INVULNERABLE, SH_STATUS_INVULNERABLE },
-        };
-        LmSeatVisCache *vc = (LmSeatVisCache *)lm->seat_vis[seat];
-        int32_t uc = b->unit_count < 256 ? b->unit_count : 256;
-        for (int32_t ui = 0; ui < uc; ui++) {
-            const ShUnit *u = &b->units[ui];
-            uint64_t cur_f = (u->alive && u->deployed && u->has_stats) ? u->s.flags : 0u;
-            double cur_iv = (u->alive && u->deployed && u->has_stats && u->s.interval > 0.05) ? u->s.interval : 0.0;
-            if (vc->unit_ids[ui] != u->id) {
-                vc->unit_ids[ui] = u->id;
-                vc->unit_flags[ui] = cur_f;
-                vc->unit_iv[ui] = cur_iv;
-                if (cur_f != 0u) {
-                    for (size_t si = 0u; si < sizeof(kVisStatuses) / sizeof(kVisStatuses[0]); si++) {
-                        if (cur_f & kVisStatuses[si].flag) {
-                            sh_ev_push_status(ev_ring, u->id, kVisStatuses[si].st_id, 1.0);
-                        }
-                    }
-                }
-                continue;
-            }
-            uint64_t diff = vc->unit_flags[ui] ^ cur_f;
-            if (diff != 0u) {
-                for (size_t si = 0u; si < sizeof(kVisStatuses) / sizeof(kVisStatuses[0]); si++) {
-                    if (diff & kVisStatuses[si].flag) {
-                        bool on = (cur_f & kVisStatuses[si].flag) != 0u;
-                        sh_ev_push_status(ev_ring, u->id, kVisStatuses[si].st_id, on ? 1.0 : 0.0);
-                    }
-                }
-                vc->unit_flags[ui] = cur_f;
-            }
-            if (cur_iv > 0.05) {
-                double prev_iv = vc->unit_iv[ui];
-                if (prev_iv > 0.05 && fabs(cur_iv - prev_iv) > prev_iv * 0.03) {
-                    sh_ev_push_rate(ev_ring, u->id, cur_iv);
-                    vc->unit_iv[ui] = cur_iv;
-                } else if (prev_iv <= 0.05) {
-                    vc->unit_iv[ui] = cur_iv;
-                }
-            }
-        }
+        lm_battle_vis_diff(b, (LmSeatVisCache *)lm->seat_vis[seat], ev_ring);
     }
     if (ev_ring->count > 0u) {
         size_t len = sh_wire_emit_events(ev_ring, fid, b->time,
@@ -10148,7 +11877,40 @@ static void step_combat_phase(ShLiveMatch *lm, int64_t now_ms,
                 double dealt = lm->seats[s].prev_boss_hp - b->shared_boss_hp;
                 if (dealt > 0.0) {
                     total_delta += dealt;
-                    lm->seats[s].total_boss_dmg += dealt;
+                }
+            }
+            /* Attribute per-seat boss damage accurately (works for 2P paired boss fields!) */
+            for (int32_t s = 0; s < lm->match.num_players; s++) {
+                ShBattle *sb = lm_battle_of_seat(lm, s);
+                if (!sb) continue;
+                int32_t pi = -1;
+                uint32_t spid = lm->match.players[s].player_id;
+                for (int32_t k = 0; k < sb->player_count; k++) {
+                    if ((uint32_t)sb->players[k].id == spid) { pi = k; break; }
+                }
+                if (pi >= 0) {
+                    double cur_bd = sb->players[pi].boss_dmg;
+                    double delta_s = cur_bd - lm->seats[s].prev_battle_boss_dmg;
+                    if (delta_s > 0.0) {
+                        lm->seats[s].prev_battle_boss_dmg = cur_bd;
+                        lm->seats[s].total_boss_dmg += delta_s;
+                        /* 20% / 50% / 80% boss HP hit ticker milestones */
+                        if (lm->shared_boss_max_hp > 0.0) {
+                            double ratio = lm->seats[s].total_boss_dmg / lm->shared_boss_max_hp;
+                            static const double kMs[3] = { 0.20, 0.50, 0.80 };
+                            static const int32_t kPct[3] = { 20, 50, 80 };
+                            for (int32_t mi = 0; mi < 3; mi++) {
+                                uint8_t bit = (uint8_t)(1u << (uint32_t)mi);
+                                if (ratio >= kMs[mi] && (lm->seats[s].boss_dmg_milestone_mask & bit) == 0u) {
+                                    lm->seats[s].boss_dmg_milestone_mask |= bit;
+                                    char tmsg[192];
+                                    snprintf(tmsg, sizeof(tmsg), "%s 对领袖造成了 %d%% 累计伤害",
+                                             lm->player_names[s], kPct[mi]);
+                                    lm_push_ticker(lm, "BOSS_HIT", 2 + mi, lm->player_ids[s], tmsg);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if (total_delta > 0.0) {
@@ -10173,6 +11935,7 @@ static void step_combat_phase(ShLiveMatch *lm, int64_t now_ms,
                             lm->team_lp = 0;
                             overtime_defeat = true;
                         }
+                        lm_sync_team_lp(lm);
                         lm->dirty_public = true;
                     }
                 }
@@ -10206,6 +11969,46 @@ static void step_combat_phase(ShLiveMatch *lm, int64_t now_ms,
                     }
                 }
             }
+            /* Throttled b.pool broadcast (<= 4Hz, forced on boss clear/overtime) */
+            int64_t cur_hp_i = lm_round_i64(lm->shared_boss_hp > 0.0 ? lm->shared_boss_hp : 0.0);
+            bool force_pool = (lm->shared_boss_hp <= 0.0 || overtime_defeat);
+            if (emit_fn && (force_pool ||
+                ((now_ms - lm->last_b_pool_emit_ms >= 250) &&
+                 (cur_hp_i != lm->last_b_pool_hp_sent || lm->team_lp != lm->last_b_pool_team_lp_sent)))) {
+                char pbuf[512];
+                ShJsonBuf pjb;
+                jbuf_init(&pjb, pbuf, sizeof(pbuf));
+                JBUF_LIT(&pjb, "{\"t\":\"b.pool\",\"hp\":");
+                jbuf_i64(&pjb, cur_hp_i);
+                JBUF_LIT(&pjb, ",\"max\":");
+                jbuf_i64(&pjb, lm_round_i64(lm->shared_boss_max_hp));
+                JBUF_LIT(&pjb, ",\"teamLp\":");
+                jbuf_i64(&pjb, lm->team_lp);
+                JBUF_LIT(&pjb, ",\"acked\":{");
+                bool fa = true;
+                for (int32_t pi = 0; pi < lm->boss_pair_count; pi++) {
+                    int32_t p0 = lm->boss_pairs[pi][0];
+                    if (!seat_valid(lm, p0)) continue;
+                    int32_t p1 = lm->boss_pairs[pi][1];
+                    double pdmg = lm->seats[p0].total_boss_dmg +
+                                  ((p1 >= 0 && seat_valid(lm, p1)) ? lm->seats[p1].total_boss_dmg : 0.0);
+                    char fid[64];
+                    format_seat_field_id(fid, lm, p0);
+                    if (!fa) jbuf_char(&pjb, ',');
+                    fa = false;
+                    jbuf_str(&pjb, fid);
+                    jbuf_char(&pjb, ':');
+                    jbuf_i64(&pjb, lm_round_i64(pdmg));
+                }
+                JBUF_LIT(&pjb, "}}");
+                size_t plen = jbuf_finish(&pjb);
+                if (plen > 0u && plen < sizeof(pbuf)) {
+                    emit_fn(emit_ctx, SH_EMIT_ALL, "b.pool", pbuf, plen);
+                    lm->last_b_pool_emit_ms = now_ms;
+                    lm->last_b_pool_hp_sent = cur_hp_i;
+                    lm->last_b_pool_team_lp_sent = lm->team_lp;
+                }
+            }
         }
 
         bool emit_dmg = sh_wire_tracker_poll_damage(&lm->wire, now_ms);
@@ -10219,13 +12022,30 @@ static void step_combat_phase(ShLiveMatch *lm, int64_t now_ms,
             /* Sync kill/leak counters (real per-unit die/leak tuples are pushed by battle hooks) */
             if (b->killed > ls->prev_killed) ls->prev_killed = b->killed;
             if (b->leaked_count > ls->prev_leaked) {
-                ls->prev_leaked = b->leaked_count;
                 int32_t cur_lpr = (b->player_count > 0 && b->players[0].leak_lpr > 0)
                                       ? b->players[0].leak_lpr : b->leaked_count;
-                if (cur_lpr != ls->pending_lp_loss) {
+                if (is_boss && lm->data_store != NULL) {
+                    int32_t delta_lpr = cur_lpr - ls->pending_lp_loss;
+                    if (delta_lpr > 0) {
+                        ls->pending_lp_loss = cur_lpr;
+                        lm->team_lp -= delta_lpr;
+                        if (lm->team_lp < 0) lm->team_lp = 0;
+                        lm_sync_team_lp(lm);
+                        lm->dirty_public = true;
+                        if (lm->team_lp <= 0) {
+                            for (int32_t bs = 0; bs < lm->match.num_players; bs++) {
+                                if (lm->battles[bs] && !lm->battles[bs]->finished) {
+                                    lm->battles[bs]->finished = true;
+                                    lm->battles[bs]->reason = SH_END_TIMEOUT;
+                                }
+                            }
+                        }
+                    }
+                } else if (cur_lpr != ls->pending_lp_loss) {
                     ls->pending_lp_loss = cur_lpr;
                     lm->dirty_public = true;
                 }
+                ls->prev_leaked = b->leaked_count;
             }
 
             bool just_finished = b->finished && !ls->battle_done;
@@ -10461,6 +12281,7 @@ static bool start_unite_phase(ShLiveMatch *lm, int64_t now_ms) {
     lm->unite_leaker_mask = leaker_mask;
     lm->unite_last_snap_tick = -999999;
     lm->unite_engaged_mask = 0u;
+    if (lm->unite_vis) ((LmSeatVisCache *)lm->unite_vis)->emitted_unit_count = ub->unit_count;
 
     lm->phase = SH_PHASE_UNITE;
     lm->match.phase = (uint32_t)SH_PHASE_UNITE;
@@ -10580,6 +12401,23 @@ static void step_unite_phase(ShLiveMatch *lm, int64_t now_ms,
     }
 
     if (emit_fn && ensure_emit_buf(lm, SH_LIVE_EMIT_INIT_CAP)) {
+        LmSeatVisCache *uvc = (LmSeatVisCache *)lm->unite_vis;
+        int32_t first_helper = 0;
+        for (int32_t s = 0; s < lm->match.num_players; s++) {
+            if ((lm->unite_helper_mask & (UINT32_C(1) << (uint32_t)s)) != 0u) { first_helper = s; break; }
+        }
+        if (uvc && ub->unit_count > uvc->emitted_unit_count) {
+            size_t sp_len = emit_spawn_events_json(lm, first_helper, ub, uvc->emitted_unit_count,
+                                                   "u", lm->emit_buf, lm->emit_buf_cap);
+            if (sp_len >= lm->emit_buf_cap && ensure_emit_buf(lm, sp_len + 1u)) {
+                sp_len = emit_spawn_events_json(lm, first_helper, ub, uvc->emitted_unit_count,
+                                                "u", lm->emit_buf, lm->emit_buf_cap);
+            }
+            uvc->emitted_unit_count = ub->unit_count;
+            if (sp_len > 0u && sp_len < lm->emit_buf_cap) {
+                emit_fn(emit_ctx, SH_EMIT_ALL, "b.ev", lm->emit_buf, sp_len);
+            }
+        }
         if (force_final || ub->tick_count - lm->unite_last_snap_tick >= lm->wire.snapshot_every) {
             size_t slen = sh_wire_emit_snap(ub, "u", lm->emit_buf, lm->emit_buf_cap);
             if (slen >= lm->emit_buf_cap && ensure_emit_buf(lm, slen + 1u)) {
@@ -10589,6 +12427,9 @@ static void step_unite_phase(ShLiveMatch *lm, int64_t now_ms,
                 emit_fn(emit_ctx, SH_EMIT_ALL, "b.snap", lm->emit_buf, slen);
                 lm->unite_last_snap_tick = ub->tick_count;
             }
+        }
+        if (uvc && lm->unite_events) {
+            lm_battle_vis_diff(ub, uvc, lm->unite_events);
         }
         if (lm->unite_events && lm->unite_events->count > 0u) {
             size_t elen = sh_wire_emit_events(lm->unite_events, "u", ub->time,
@@ -10600,6 +12441,9 @@ static void step_unite_phase(ShLiveMatch *lm, int64_t now_ms,
             if (elen > 0u && elen < lm->emit_buf_cap) {
                 emit_fn(emit_ctx, SH_EMIT_ALL, "b.ev", lm->emit_buf, elen);
             }
+        }
+        if (force_final || sh_wire_tracker_poll_damage(&lm->wire, now_ms)) {
+            emit_match_damage_frame(lm, force_final, emit_fn, emit_ctx);
         }
     }
 
@@ -10659,6 +12503,7 @@ static void execute_round_start(ShLiveMatch *lm, int64_t now_ms) {
         }
         p->ready = 0;
         sh_match_shop_refresh(&lm->match, s, p->shop_frozen != 0, true);
+        lm_inject_diy_into_shop(lm, s);
         if (lm->rules_rt) {
             ShRuleEvent pev;
             memset(&pev, 0, sizeof(pev));
@@ -11024,6 +12869,8 @@ static void execute_settle(ShLiveMatch *lm, int64_t now_ms) {
     }
 
     /* Pass 2: Apply live UNITE results (if live UNITE ran) or fallback synchronous rescue */
+    int32_t pre_unite_leaks[SH_MAX_PLAYER_CAPACITY];
+    memcpy(pre_unite_leaks, seat_leaks, sizeof(pre_unite_leaks));
     if (!is_boss_round && lm->has_unite_result) {
         for (int32_t s = 0; s < lm->match.num_players; s++) {
             if ((lm->unite_result_leaker_mask & (UINT32_C(1) << (uint32_t)s)) != 0u) {
@@ -11068,6 +12915,11 @@ static void execute_settle(ShLiveMatch *lm, int64_t now_ms) {
             if (p->hp <= 0) {
                 hit_zero_mask |= (UINT32_C(1) << (uint32_t)s);
             }
+        } else if (pre_unite_leaks[s] > 0) {
+            /* Leaked on own field (rescued by UNITE): no LP lost, but breaks perfect win streak */
+            p->win_streak = 0;
+            p->lose_streak = 0;
+            ls->rounds_won++;
         } else {
             p->lose_streak = 0;
             p->win_streak++;
@@ -11116,6 +12968,7 @@ static void execute_settle(ShLiveMatch *lm, int64_t now_ms) {
                               : !can_revive_round ? "disabled"
                                                   : "donor-lp";
                 copy_str_bounded(ls->revival_unavail_reason, sizeof(ls->revival_unavail_reason), r);
+                lm_on_seat_eliminated(lm, s, now_ms);
                 mark_dirty_seat(lm, s, true);
             }
         }
@@ -11155,7 +13008,7 @@ static void execute_settle(ShLiveMatch *lm, int64_t now_ms) {
             lm->seq++;
             return;
         }
-        lm_finalize_pending_deaths(lm, "donor-lp");
+        lm_finalize_pending_deaths(lm, "donor-lp", now_ms);
     }
 
     if (lm->data_store && lm->cfg.team_lp <= 0) {
@@ -11181,8 +13034,16 @@ void sh_live_match_tick(ShLiveMatch *lm, int64_t now_ms,
                         ShMatchEmitFn emit_fn, void *emit_ctx) {
     if (!lm) return;
 
-    if (lm->paused) {
+    if (lm->paused || lm->offline_hold) {
         lm->last_tick_ms = now_ms;
+        if (lm->offline_hold && lm->offline_hold_deadline_ms > 0 &&
+            now_ms >= lm->offline_hold_deadline_ms &&
+            lm->phase != SH_PHASE_RESULT && lm->phase != SH_PHASE_ENDED) {
+            lm->offline_hold = false;
+            lm->victory = false;
+            copy_str_bounded(lm->end_reason, sizeof(lm->end_reason), "abandoned");
+            enter_phase(lm, SH_PHASE_RESULT, now_ms);
+        }
         if (lm->dirty_public) {
             emit_public_frame(lm, now_ms, emit_fn, emit_ctx);
             lm->dirty_public = false;
@@ -11333,7 +13194,7 @@ void sh_live_match_tick(ShLiveMatch *lm, int64_t now_ms,
         case SH_PHASE_SETTLE:
             if (lm->revival_window_open) {
                 if (!lm_any_pending_death(lm) || now_ms >= lm->revival_deadline_ms) {
-                    lm_finalize_pending_deaths(lm, "window-expired");
+                    lm_finalize_pending_deaths(lm, "window-expired", now_ms);
                     lm_finish_settle_transition(lm, now_ms);
                 }
             } else {
@@ -11410,6 +13271,42 @@ void sh_live_match_tick(ShLiveMatch *lm, int64_t now_ms,
         for (int32_t s = 0; s < lm->match.num_players; s++) {
             if (mask & (UINT32_C(1) << (uint32_t)s)) {
                 emit_unit_stats_frame(lm, s, emit_fn, emit_ctx);
+            }
+        }
+    }
+    if (lm->seat_follow_field_pending_mask != 0u && emit_fn) {
+        uint32_t fmask = lm->seat_follow_field_pending_mask;
+        lm->seat_follow_field_pending_mask = 0u;
+        for (int32_t s = 0; s < lm->match.num_players; s++) {
+            if (!(fmask & (UINT32_C(1) << (uint32_t)s))) continue;
+            if (sh_phase_is_combat(lm->phase)) continue;
+            int32_t tgt = lm->seats[s].watch_seat;
+            if (!seat_valid(lm, tgt) || !seat_alive(lm, tgt) || tgt == s) continue;
+            if (!ensure_emit_buf(lm, SH_LIVE_EMIT_INIT_CAP)) break;
+            size_t flen = sh_live_match_emit_prep_field_json(lm, tgt, lm->emit_buf, lm->emit_buf_cap);
+            if (flen >= lm->emit_buf_cap && ensure_emit_buf(lm, flen + 1u)) {
+                flen = sh_live_match_emit_prep_field_json(lm, tgt, lm->emit_buf, lm->emit_buf_cap);
+            }
+            if (flen > 0u && flen < lm->emit_buf_cap) {
+                emit_fn(emit_ctx, s, "m.field", lm->emit_buf, flen);
+            }
+            size_t dlen = sh_live_match_emit_damage_snapshot(lm, lm->emit_buf, lm->emit_buf_cap);
+            if (dlen > 0u && dlen < lm->emit_buf_cap) {
+                emit_fn(emit_ctx, s, "m.damage", lm->emit_buf, dlen);
+            }
+        }
+    }
+    if (lm->pending_msg_count > 0) {
+        int32_t cnt = lm->pending_msg_count;
+        lm->pending_msg_count = 0;
+        if (emit_fn) {
+            for (int32_t mi = 0; mi < cnt; mi++) {
+                const char *mj = lm->pending_msgs[mi].json;
+                const char *mtype = "m.toast";
+                if (strstr(mj, "\"t\":\"m.ticker\"")) mtype = "m.ticker";
+                else if (strstr(mj, "\"t\":\"m.layer\"")) mtype = "m.layer";
+                else if (strstr(mj, "\"t\":\"m.removed\"")) mtype = "m.removed";
+                emit_fn(emit_ctx, lm->pending_msgs[mi].target_seat, mtype, mj, strlen(mj));
             }
         }
     }
@@ -11899,11 +13796,37 @@ SH_API ShLiveErr sh_live_match_apply_test_cmd_ex(ShLiveMatch *lm, int32_t seat,
             bool ok_p = true;
             if (strcmp(arg_str, "INFO_CHECK") == 0)       np = SH_PHASE_INFO_CHECK;
             else if (strcmp(arg_str, "BAND_DRAFT") == 0)  np = SH_PHASE_BAND_DRAFT;
-            else if (strcmp(arg_str, "CUSTOM_CHECK") == 0) np = SH_PHASE_CUSTOM_CHECK;
-            else if (strcmp(arg_str, "SP_DRAFT") == 0)    np = SH_PHASE_SP_DRAFT;
-            else if (strcmp(arg_str, "PREP") == 0)        np = SH_PHASE_PREP;
-            else if (strcmp(arg_str, "COMBAT") == 0)      { start_combat_phase(lm, now_ms); res = SH_LIVE_OK; ok_p = false; }
-            else if (strcmp(arg_str, "RESULT") == 0)      { lm->victory = true; enter_phase(lm, SH_PHASE_RESULT, now_ms); res = SH_LIVE_OK; ok_p = false; }
+            else if (strcmp(arg_str, "CUSTOM_CHECK") == 0 || strcmp(arg_str, "battleCheck") == 0)
+                                                          np = SH_PHASE_CUSTOM_CHECK;
+            else if (strcmp(arg_str, "SP_DRAFT") == 0 || strcmp(arg_str, "sp") == 0)
+                                                          np = SH_PHASE_SP_DRAFT;
+            else if (strcmp(arg_str, "PREP") == 0 || strcmp(arg_str, "prep") == 0)
+                                                          np = SH_PHASE_PREP;
+            else if (strcmp(arg_str, "COMBAT") == 0 || strcmp(arg_str, "combat") == 0) {
+                start_combat_phase(lm, now_ms);
+                res = SH_LIVE_OK;
+                ok_p = false;
+            } else if (strcmp(arg_str, "advance") == 0) {
+                if (lm->phase == SH_PHASE_INFO_CHECK)       np = SH_PHASE_BAND_DRAFT;
+                else if (lm->phase == SH_PHASE_BAND_DRAFT)  { finish_band_draft_transition(lm, now_ms); res = SH_LIVE_OK; ok_p = false; }
+                else if (lm->phase == SH_PHASE_CUSTOM_CHECK){ finish_custom_check_transition(lm, now_ms); res = SH_LIVE_OK; ok_p = false; }
+                else if (lm->phase == SH_PHASE_SP_DRAFT)    np = SH_PHASE_PREP;
+                else if (lm->phase == SH_PHASE_PREP)        { start_combat_phase(lm, now_ms); res = SH_LIVE_OK; ok_p = false; }
+                else if (sh_phase_is_combat(lm->phase))     {
+                    for (int32_t s = 0; s < lm->match.num_players; s++) {
+                        if (lm->battles[s] && !lm->battles[s]->finished) {
+                            lm->battles[s]->finished = true;
+                            lm->battles[s]->reason = SH_END_CLEARED;
+                        }
+                    }
+                    if (lm->unite_battle && !lm->unite_battle->finished) {
+                        lm->unite_battle->finished = true;
+                        lm->unite_battle->reason = SH_END_CLEARED;
+                    }
+                    np = SH_PHASE_SETTLE;
+                } else if (lm->phase == SH_PHASE_SETTLE)    { lm_finish_settle_transition(lm, now_ms); res = SH_LIVE_OK; ok_p = false; }
+                else ok_p = false;
+            } else if (strcmp(arg_str, "RESULT") == 0)      { lm->victory = true; enter_phase(lm, SH_PHASE_RESULT, now_ms); res = SH_LIVE_OK; ok_p = false; }
             else ok_p = false;
             if (ok_p) {
                 enter_phase(lm, np, now_ms);
@@ -11943,22 +13866,85 @@ SH_API ShLiveErr sh_live_match_apply_test_cmd_ex(ShLiveMatch *lm, int32_t seat,
             int32_t rbi = sh_rules_find_bond(lm->rules_catalog, arg_str);
             if (rbi >= 0 && rbi < SH_RULES_MAX_BONDS) {
                 int32_t max_lay = (lm->cfg.exp_flags & SH_EXP_DISABLE_LAYER_CAP) ? 99999 : 999;
-                if (has_int) {
+                int32_t parsed_layers = -1, parsed_count = -1;
+                bool has_lay = false, has_cnt = false;
+                if (args_json && args_json[0] == '{') {
+                    const char *lv = lm_json_find_in_obj(args_json, "layers");
+                    if (lv && lm_json_read_int_val(lv, &parsed_layers)) has_lay = true;
+                    const char *cv = lm_json_find_in_obj(args_json, "count");
+                    if (cv && lm_json_read_int_val(cv, &parsed_count)) has_cnt = true;
+                }
+                if (!has_lay && !has_cnt && has_int) {
+                    parsed_layers = (int32_t)arg_int;
+                    has_lay = true;
+                }
+                res = SH_LIVE_OK;
+                if (has_lay) {
                     int32_t cur = lm->rules_rt->seats[seat].layers[rbi];
-                    if (arg_int < cur || arg_int > max_lay) {
+                    if (parsed_layers < cur || parsed_layers > max_lay) {
                         res = SH_LIVE_ERR_BAD_TARGET;
                         err_code = "BAD_TARGET";
                     } else {
-                        lm->rules_rt->seats[seat].layers[rbi] = (int32_t)arg_int;
+                        int32_t add = parsed_layers - cur;
+                        lm->rules_rt->seats[seat].layers[rbi] = parsed_layers;
+                        if (add > 0) lm_push_layer(lm, seat, arg_str, add);
+                    }
+                }
+                if (res == SH_LIVE_OK && has_cnt) {
+                    if (parsed_count < 0 || parsed_count > 30) {
+                        res = SH_LIVE_ERR_BAD_TARGET;
+                        err_code = "BAD_TARGET";
+                    } else {
+                        lm->rules_rt->seats[seat].bond_count_bonus[rbi] = parsed_count;
+                    }
+                }
+                if (res == SH_LIVE_OK) {
+                    sync_seat_bonds(lm, seat);
+                    mark_dirty_seat(lm, seat, true);
+                }
+            } else {
+                res = SH_LIVE_ERR_BAD_TARGET;
+                err_code = "BAD_TARGET";
+            }
+        }
+    } else if (strcmp(cmd, "token") == 0) {
+        if (arg_str && arg_str[0] && lm->data_store) {
+            int32_t mci = -1;
+            if (lm->match.catalog) {
+                for (int32_t ci = 0; ci < lm->match.catalog->num_chess; ci++) {
+                    char ctmp[32];
+                    if (strcmp(resolve_chess_id_str(lm, ci, ctmp), arg_str) == 0) { mci = ci; break; }
+                }
+            }
+            if (mci < 0 && lm->data_store->token_count > 0) {
+                for (int32_t ti = 0; ti < lm->data_store->token_count; ti++) {
+                    if (strcmp(lm->data_store->tokens[ti].token_id, arg_str) == 0) {
+                        mci = 0;
+                        break;
+                    }
+                }
+            }
+            if (mci >= 0) {
+                ShMatchUnit u;
+                memset(&u, 0, sizeof(u));
+                u.uid = ++lm->match.next_uid;
+                u.chess_idx = (int16_t)mci;
+                u.r = -1; u.c = -1;
+                u.star = 1u;
+                u.kind = SH_PIECE_CHESS;
+                u.active = 1u;
+                for (int32_t ei = 0; ei < SH_MATCH_MAX_EQUIP; ei++) u.items[ei] = -1;
+                for (int32_t hi = 0; hi < SH_MATCH_HAND_SLOTS && res != SH_LIVE_OK; hi++) {
+                    if (!p->hand[hi].active) {
+                        p->hand[hi] = u;
                         sync_seat_bonds(lm, seat);
                         mark_dirty_seat(lm, seat, true);
                         res = SH_LIVE_OK;
                     }
-                } else {
-                    res = SH_LIVE_OK;
                 }
+                if (res != SH_LIVE_OK) { res = SH_LIVE_ERR_HAND_FULL; err_code = "HAND_FULL"; }
             } else {
-                res = SH_LIVE_ERR_BAD_TARGET;
+                res = SH_LIVE_ERR_BAD_SLOT;
                 err_code = "BAD_TARGET";
             }
         }

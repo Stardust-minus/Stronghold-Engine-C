@@ -1582,9 +1582,9 @@ static void test_setup_visuals_and_extended_commands(const TestFixture *f) {
     CHECK(strstr(buf, "\"fields\":[]") != NULL);
     CHECK(strstr(buf, "\"speedVote\":{\"agreed\":[],\"voters\":1,\"ids\":[\"p1\"],\"need\":1,\"next\":false,\"on\":false,\"speed\":1}") != NULL);
 
-    /* INFO_CHECK commands: g.bondGroup, g.diyChoose, g.rerollVote, g.bondPlan, g.diyBring */
+    /* INFO_CHECK commands: g.bondGroup, g.diyChoose (rejects empty/no-choice), g.rerollVote, g.bondPlan, g.diyBring */
     CHECK(send_json(lm, 0, "{\"t\":\"g.bondGroup\",\"idx\":0,\"setupRevision\":0,\"rid\":1}", 1010) == SH_LIVE_OK);
-    CHECK(send_json(lm, 0, "{\"t\":\"g.diyChoose\",\"tier\":5,\"charIds\":[],\"rid\":2}", 1011) == SH_LIVE_OK);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.diyChoose\",\"tier\":5,\"charIds\":[],\"rid\":2}", 1011) == SH_LIVE_ERR_BAD_TARGET);
     CHECK(send_json(lm, 0, "{\"t\":\"g.rerollVote\",\"voteId\":1,\"agree\":true,\"rid\":3}", 1012) == SH_LIVE_OK);
     CHECK(lm->setup_revision == 1);
     CHECK(send_json(lm, 0, "{\"t\":\"g.bondPlan\",\"bondId\":\"yanShip\",\"rid\":4}", 1013) == SH_LIVE_OK);
