@@ -388,14 +388,20 @@ try {
   p1.clear();
   p2.send({ t: 'g.speedVote', agree: true, rid: 8 });
   const sv2 = await p1.waitFor(m => m.t === 'm.public' && m.speedVote?.agreed?.length === 2);
-  check(sv2?.speedVote?.agreed?.length === 2 && sv2?.speedVote?.on === true && sv2?.speedVote?.speed === 4,
-    `2-human speedVote 2/2 -> on=true speed=4`);
+  check(sv2?.speedVote?.agreed?.length === 2 && sv2?.speedVote?.next === true && sv2?.speedVote?.on === false,
+    `2-human speedVote 2/2 in PREP -> next=true, on=false (deferred until battle start)`);
 
   // Mid-COMBAT disconnect & reconnect for p2!
   p1.clear(); p2.clear();
   p1.send({ t: 'g.ready', ready: true, rid: 9 });
   p2.send({ t: 'g.ready', ready: true, rid: 9 });
-  const [f1, f2] = await Promise.all([p1.waitFor(m => m.t === 'm.field', 6000), p2.waitFor(m => m.t === 'm.field', 6000)]);
+  const [f1, f2, cpub] = await Promise.all([
+    p1.waitFor(m => m.t === 'm.field', 6000),
+    p2.waitFor(m => m.t === 'm.field', 6000),
+    p1.waitFor(m => m.t === 'm.public' && m.phase === 'COMBAT', 6000)
+  ]);
+  check(cpub?.speedVote?.on === true && cpub?.speedVote?.speed === 4,
+    `2-human speedVote applied on COMBAT start -> on=true speed=4`);
   check(!!f1 && !!f2 && f1.fieldId !== f2.fieldId, `2-human COMBAT started with distinct fields`);
 
   p2.ws.close();

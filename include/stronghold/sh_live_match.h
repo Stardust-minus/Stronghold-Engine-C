@@ -174,6 +174,11 @@ typedef struct ShMatchCmd {
     int32_t        to_area;     /* 0=unspecified, 1=board, 2=hand, 3=temp */
     int32_t        to_idx;      /* optional target hand/temp slot index (-1 if unset) */
     char           diy_slots_json[256]; /* optional raw JSON array for g.diyBring.slots */
+    char           sub_ids[4][SH_LIVE_ID_MAX]; /* optional subIds[] for g.bondPlan */
+    int32_t        sub_id_count;
+    bool           has_sub_ids;
+    char           field_id_str[SH_LIVE_ID_MAX];  /* optional fieldId string for g.watch */
+    char           player_id_str[SH_LIVE_ID_MAX]; /* optional playerId string for g.watch */
 } ShMatchCmd;
 
 /* =========================================================================
@@ -412,6 +417,11 @@ typedef struct ShLiveMatch {
     int32_t                bond_choice_groups[2][SH_MATCH_MAX_BONDS];
     int32_t                bond_choice_picked;
     uint32_t               base_drawn_bond_mask;
+
+    /* 副盟约 (g.bondPlan subIds) & in-match change notice */
+    char                   seat_bond_plan_sub[SH_MAX_PLAYER_CAPACITY][4][SH_LIVE_ID_MAX];
+    int32_t                seat_bond_plan_sub_cnt[SH_MAX_PLAYER_CAPACITY];
+    int32_t                pending_bond_plan_seat;
 } ShLiveMatch;
 
 /* =========================================================================
@@ -490,6 +500,8 @@ SH_API size_t        sh_live_match_emit_b_start_json(const ShLiveMatch *lm, int3
                                                      int64_t now_ms, char *buf, size_t cap);
 SH_API size_t        sh_live_match_emit_field_json(const ShLiveMatch *lm, int32_t seat,
                                                    char *buf, size_t cap);
+SH_API size_t        sh_live_match_emit_prep_field_json(const ShLiveMatch *lm, int32_t seat,
+                                                        char *buf, size_t cap);
 SH_API size_t        sh_live_match_emit_result_json(const ShLiveMatch *lm,
                                                     char *buf, size_t cap);
 

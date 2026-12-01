@@ -1239,7 +1239,7 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
     CHECK(send_json(lm, 0, move_cmd, now + 60) == SH_LIVE_OK);
     CHECK(send_json(lm, 0, "{\"t\":\"g.levelUp\",\"rid\":16}", now + 65) == SH_LIVE_OK);
     CHECK(send_json(lm, 0, "{\"t\":\"g.speedVote\",\"agree\":true,\"rid\":17}", now + 70) == SH_LIVE_OK);
-    CHECK(lm->combat_speed == 2);
+    CHECK(lm->combat_speed == 1); /* deferred until next battle start (speedVote.js) */
 
     len = sh_live_match_emit_private_json(lm, 0, buf, sizeof(buf));
     assert_has_all_keys(buf, len, PRIVATE_KEYS);
@@ -1248,9 +1248,10 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
     CHECK(strstr(buf, "\"row\":9,\"col\":5,\"r\":9,\"c\":5,\"dir\":\"LEFT\"") != NULL);
     CHECK(strstr(buf, "\"deployCount\":1") != NULL);
 
-    /* 5. Ready -> COMBAT (round 1 normal) -> emit b.start & verify schema */
+    /* 5. Ready -> COMBAT (round 1 normal) -> applies speedVote & emits b.start */
     CHECK(send_json(lm, 0, "{\"t\":\"g.ready\",\"rid\":18}", now + 80) == SH_LIVE_OK);
     CHECK(lm->phase == SH_PHASE_COMBAT);
+    CHECK(lm->combat_speed == 2);
 
     len = sh_live_match_emit_b_start_json(lm, 0, now + 80, buf, sizeof(buf));
     CHECK(len > 0u && len < sizeof(buf));
@@ -1614,14 +1615,16 @@ static void test_setup_visuals_and_extended_commands(const TestFixture *f) {
     CHECK(strstr(buf, "\"diyBring\":[]") != NULL);
     CHECK(strstr(buf, "\"layerForecast\":{\"bonds\":") != NULL);
 
-    /* Test g.speedVote toggle on/off */
+    /* Test g.speedVote toggle on/off (deferred until next battle start) */
     CHECK(send_json(lm, 0, "{\"t\":\"g.speedVote\",\"agree\":true,\"rid\":9}", 30000010) == SH_LIVE_OK);
-    CHECK(lm->combat_speed == 2);
+    CHECK(lm->combat_speed == 1);
     len = sh_live_match_emit_public_json(lm, 30000010, buf, sizeof(buf));
     CHECK(strstr(buf, "\"agreed\":[\"p1\"]") != NULL);
-    CHECK(strstr(buf, "\"on\":true") != NULL);
+    CHECK(strstr(buf, "\"next\":true,\"on\":false") != NULL);
     CHECK(send_json(lm, 0, "{\"t\":\"g.speedVote\",\"agree\":false,\"rid\":10}", 30000020) == SH_LIVE_OK);
     CHECK(lm->combat_speed == 1);
+    len = sh_live_match_emit_public_json(lm, 30000020, buf, sizeof(buf));
+    CHECK(strstr(buf, "\"next\":false,\"on\":false") != NULL);
 
     /* Buy chess & 2 items, test g.move (area/zone), g.equip + replaceUid, g.unequip, g.destroy, g.art */
     lm->match.players[0].gold = 50;

@@ -176,8 +176,8 @@ try {
   await clickText(page, /刷新/, 450);
   await clickText(page, /冻结/, 450);
   await clickText(page, /2 倍速/, 450);
-  const spdOk = await page.evaluate(() => window.__lastPub?.speedVote?.on === true && document.body.innerText.includes('1/1'));
-  check(spdOk, `Chrome 2x speed vote activated (1/1)`);
+  const spdOk = await page.evaluate(() => window.__lastPub?.speedVote?.next === true && window.__lastPub?.speedVote?.on === false);
+  check(spdOk, `Chrome 2x speed vote queued for next battle (next=true, on=false)`);
 
   // Ready -> COMBAT -> verify enemy_* spawns, m.field rect, m.damage, settle into Round 2 PREP!
   await clickText(page, /准备就绪/, 500);
