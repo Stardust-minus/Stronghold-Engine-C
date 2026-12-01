@@ -1356,6 +1356,7 @@ void sh_live_match_deinit(ShLiveMatch *lm) {
         free(lm->seat_not_owned_json[s]); lm->seat_not_owned_json[s] = NULL;
         free(lm->seat_diy_json[s]);       lm->seat_diy_json[s] = NULL;
         free(lm->seat_skins_json[s]);     lm->seat_skins_json[s] = NULL;
+        free(lm->seat_events[s]);         lm->seat_events[s] = NULL;
     }
     if (lm->rules_rt) {
         sh_match_rules_runtime_destroy(lm->rules_rt);
@@ -1924,6 +1925,120 @@ static void spawn_player_board_into_battle(ShLiveMatch *lm, int32_t seat, ShBatt
     }
 }
 
+typedef struct LmSeatEvCtx {
+    ShLiveMatch *lm;
+    int32_t      seat;
+} LmSeatEvCtx;
+
+static LmSeatEvCtx g_lm_ev_dummy; /* unused; we pass &lm->seat_events[s] directly or a small inline ctx */
+
+static uint8_t lm_compute_atk_vis(const ShBattle *b, const ShUnit *src) {
+    if (!b || !src) return SH_ATK_VIS_NONE;
+    if (src->side == SH_SIDE_ENEMY) {
+        return src->is_ranged_enemy ? SH_ATK_VIS_ENEMY : SH_ATK_VIS_NONE;
+    }
+    const ShAttackProfile *p = sh_unit_profile_ro(b, src);
+    if (!p) return SH_ATK_VIS_NONE;
+    if (p->is_heal || p->dmg_type == SH_DMG_HEAL) return SH_ATK_VIS_HEAL;
+    if (p->ranged || p->projectile_speed > 0.0) {
+        return (p->dmg_type == SH_DMG_ARTS) ? SH_ATK_VIS_ORB : SH_ATK_VIS_ARROW;
+    }
+    return SH_ATK_VIS_NONE;
+}
+
+static void lm_ev_on_before_attack(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
+    if (!b || !ctx || !user_ctx || ctx->cancel || ctx->prevented) return;
+    ShEventRing *ring = (ShEventRing *)user_ctx;
+    int32_t sslot = ctx->source_slot >= 0 ? ctx->source_slot : ctx->unit_slot;
+    int32_t tslot = ctx->target_slot;
+    if (sslot < 0 || sslot >= b->unit_count || tslot < 0 || tslot >= b->unit_count) return;
+    const ShUnit *src = &b->units[sslot];
+    const ShUnit *tgt = &b->units[tslot];
+    if (!src->alive || !tgt->alive) return;
+    uint8_t vis = lm_compute_atk_vis(b, src);
+    if (src->side == SH_SIDE_ALLY && tgt->side == SH_SIDE_ENEMY &&
+        vis != SH_ATK_VIS_HEAL && src->stat_attacks == 0) {
+        sh_ev_push_engage(ring, src->id);
+    }
+    sh_ev_push_atk_vis(ring, src->id, tgt->id, vis);
+}
+
+static void lm_ev_on_damaged(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
+    if (!b || !ctx || !user_ctx || ctx->amount < 0.5) return;
+    ShEventRing *ring = (ShEventRing *)user_ctx;
+    int32_t tslot = ctx->target_slot >= 0 ? ctx->target_slot : ctx->unit_slot;
+    if (tslot < 0 || tslot >= b->unit_count) return;
+    int32_t src_id = (ctx->source_slot >= 0 && ctx->source_slot < b->unit_count)
+                         ? b->units[ctx->source_slot].id : -1;
+    sh_ev_push_dmg(ring, src_id, b->units[tslot].id, ctx->amount, (uint8_t)ctx->dmg_type);
+}
+
+static void lm_ev_on_heal(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
+    if (!b || !ctx || !user_ctx || ctx->amount < 0.5) return;
+    ShEventRing *ring = (ShEventRing *)user_ctx;
+    int32_t tslot = ctx->target_slot >= 0 ? ctx->target_slot : ctx->unit_slot;
+    if (tslot < 0 || tslot >= b->unit_count) return;
+    int32_t src_id = (ctx->source_slot >= 0 && ctx->source_slot < b->unit_count)
+                         ? b->units[ctx->source_slot].id : -1;
+    sh_ev_push_heal(ring, src_id, b->units[tslot].id, ctx->amount);
+}
+
+static void lm_ev_on_skill_start(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
+    if (!b || !ctx || !user_ctx) return;
+    ShEventRing *ring = (ShEventRing *)user_ctx;
+    int32_t uslot = ctx->unit_slot >= 0 ? ctx->unit_slot : ctx->source_slot;
+    if (uslot < 0 || uslot >= b->unit_count) return;
+    sh_ev_push_skill(ring, b->units[uslot].id, true);
+}
+
+static void lm_ev_on_skill_end(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
+    if (!b || !ctx || !user_ctx) return;
+    ShEventRing *ring = (ShEventRing *)user_ctx;
+    int32_t uslot = ctx->unit_slot >= 0 ? ctx->unit_slot : ctx->source_slot;
+    if (uslot < 0 || uslot >= b->unit_count) return;
+    sh_ev_push_skill(ring, b->units[uslot].id, false);
+}
+
+static void lm_ev_on_death(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
+    if (!b || !ctx || !user_ctx) return;
+    ShEventRing *ring = (ShEventRing *)user_ctx;
+    int32_t uslot = ctx->unit_slot >= 0 ? ctx->unit_slot : ctx->target_slot;
+    if (uslot < 0 || uslot >= b->unit_count) return;
+    int32_t killer_id = (ctx->source_slot >= 0 && ctx->source_slot < b->unit_count)
+                            ? b->units[ctx->source_slot].id : -1;
+    sh_ev_push_die(ring, b->units[uslot].id, killer_id);
+}
+
+static void lm_ev_on_leak(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
+    if (!b || !ctx || !user_ctx) return;
+    ShEventRing *ring = (ShEventRing *)user_ctx;
+    int32_t uslot = ctx->unit_slot >= 0 ? ctx->unit_slot : ctx->source_slot;
+    if (uslot < 0 || uslot >= b->unit_count) return;
+    sh_ev_push_leak(ring, b->units[uslot].id, b->units[uslot].lpr);
+}
+
+static void lm_install_display_event_hooks(ShLiveMatch *lm, int32_t seat) {
+    (void)g_lm_ev_dummy;
+    if (!lm || seat < 0 || seat >= SH_MAX_PLAYER_CAPACITY || !lm->battle_buses[seat]) return;
+    if (!lm->seat_events[seat]) {
+        lm->seat_events[seat] = (ShEventRing *)calloc(1u, sizeof(ShEventRing));
+    }
+    ShEventRing *ring = lm->seat_events[seat];
+    if (!ring) return;
+    sh_ev_ring_clear(ring);
+    lm->seat_engaged_mask[seat] = 0u;
+    ShHookBus *bus = lm->battle_buses[seat];
+    /* Low priority (-10000) so SH_HOOK_BEFORE_ATTACK runs AFTER all kit hooks & cancellation checks,
+     * yet strictly BEFORE resolve_hit/SH_HOOK_DAMAGED so ['atk', ...] precedes ['dmg', ...] in b.ev! */
+    sh_hooks_on(bus, SH_HOOK_BEFORE_ATTACK, lm_ev_on_before_attack, ring, -10000, -1, false);
+    sh_hooks_on(bus, SH_HOOK_DAMAGED,       lm_ev_on_damaged,       ring, -10000, -1, false);
+    sh_hooks_on(bus, SH_HOOK_HEAL,          lm_ev_on_heal,          ring, -10000, -1, false);
+    sh_hooks_on(bus, SH_HOOK_SKILL_START,   lm_ev_on_skill_start,   ring, -10000, -1, false);
+    sh_hooks_on(bus, SH_HOOK_SKILL_END,     lm_ev_on_skill_end,     ring, -10000, -1, false);
+    sh_hooks_on(bus, SH_HOOK_DEATH,         lm_ev_on_death,         ring, -10000, -1, false);
+    sh_hooks_on(bus, SH_HOOK_ENEMY_LEAK,    lm_ev_on_leak,          ring, -10000, -1, false);
+}
+
 static void inject_sp_bounty_spawns(ShLiveMatch *lm, int32_t seat, ShBattle *b) {
     if (!lm || !lm->rules_rt || !b || seat < 0 || seat >= SH_MAX_PLAYER_CAPACITY) return;
     ShRulesSeatState *rst = &lm->rules_rt->seats[seat];
@@ -2181,6 +2296,7 @@ static void start_combat_phase(ShLiveMatch *lm, int64_t now_ms) {
         if (lm->battle_buses[s]) {
             sh_hooks_reset(lm->battle_buses[s]);
             sh_battle_attach_hooks(b, lm->battle_buses[s]);
+            lm_install_display_event_hooks(lm, s);
         }
 
         if (grid) {
@@ -7912,12 +8028,15 @@ static void emit_battle_frames(ShLiveMatch *lm, int32_t seat, ShBattle *b,
         emit_match_damage_frame(lm, force_final || b->finished, emit_fn, emit_ctx);
     }
 
-    if (lm->events.count > 0u) {
-        size_t len = sh_wire_emit_events(&lm->events, fid, b->time,
+    ShEventRing *ev_ring = (seat >= 0 && seat < SH_MAX_PLAYER_CAPACITY && lm->seat_events[seat])
+                               ? lm->seat_events[seat]
+                               : &lm->events;
+    if (ev_ring->count > 0u) {
+        size_t len = sh_wire_emit_events(ev_ring, fid, b->time,
                                          lm->emit_buf, lm->emit_buf_cap);
         if (len >= lm->emit_buf_cap) {
             if (ensure_emit_buf(lm, len + 1u)) {
-                len = sh_wire_emit_events(&lm->events, fid, b->time,
+                len = sh_wire_emit_events(ev_ring, fid, b->time,
                                           lm->emit_buf, lm->emit_buf_cap);
             }
         }
@@ -8297,6 +8416,7 @@ static void run_coop_unite_rescue(ShLiveMatch *lm,
         if (lm->battle_buses[hs]) {
             sh_hooks_reset(lm->battle_buses[hs]);
             sh_battle_attach_hooks(ub, lm->battle_buses[hs]);
+            lm_install_display_event_hooks(lm, hs);
         }
         if (grid) sh_battle_attach_shared_grid(ub, grid);
         sh_battle_add_player(ub, (int32_t)lm->match.players[hs].player_id, 0, false, true);

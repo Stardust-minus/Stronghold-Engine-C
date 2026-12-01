@@ -2495,6 +2495,13 @@ static void tick_skill(ShBattle *b, ShUnit *u, double dt) {
                 sk->sp = 0.0;
                 int32_t bidx = sh_unit_find_buff(b, u, 0x5B110001u);
                 if (bidx >= 0) sh_unit_remove_buff_idx(b, u, bidx);
+                if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_SKILL_END)) {
+                    ShHookCtx sc;
+                    sh_hook_ctx_init(&sc);
+                    sc.unit_slot = u->slot;
+                    sc.source_slot = u->slot;
+                    sh_hooks_emit(b->hooks, b, SH_HOOK_SKILL_END, &sc);
+                }
             }
         }
         return;
@@ -2538,6 +2545,13 @@ static bool try_cast_skill(ShBattle *b, ShUnit *u) {
             if (sk->aspd_bonus != 0.0)    { sb.add_mask |= (1u << SH_ADD_ASPD);    sb.add_vals[SH_ADD_ASPD] = sk->aspd_bonus; }
             if (sk->range_extend_bonus != 0) { sb.add_mask |= (1u << SH_ADD_RANGE_EXTEND); sb.add_vals[SH_ADD_RANGE_EXTEND] = (double)sk->range_extend_bonus; }
             sh_unit_add_buff(b, u, &sb);
+        }
+        if (b->hooks && sh_hooks_has(b->hooks, SH_HOOK_SKILL_START)) {
+            ShHookCtx sc;
+            sh_hook_ctx_init(&sc);
+            sc.unit_slot = u->slot;
+            sc.source_slot = u->slot;
+            sh_hooks_emit(b->hooks, b, SH_HOOK_SKILL_START, &sc);
         }
     }
     return true;

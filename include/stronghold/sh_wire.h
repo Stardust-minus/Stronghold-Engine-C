@@ -122,8 +122,22 @@ typedef enum ShEventType {
     SH_EV_HEAL   = 6,
     SH_EV_SKILL  = 7,
     SH_EV_STATUS = 8,
-    SH_EV_FX     = 9
+    SH_EV_FX     = 9,
+    SH_EV_ENGAGE = 10,
+    SH_EV_RATE   = 11
 } ShEventType;
+
+typedef enum ShAtkVisKind {
+    SH_ATK_VIS_NONE       = 0,
+    SH_ATK_VIS_ARROW      = 1,
+    SH_ATK_VIS_ORB        = 2,
+    SH_ATK_VIS_HEAL       = 3,
+    SH_ATK_VIS_ENEMY      = 4,
+    SH_ATK_VIS_BEAM       = 5,
+    SH_ATK_VIS_BOLT       = 6,
+    SH_ATK_VIS_CHAIN      = 7,
+    SH_ATK_VIS_CHAIN_HEAL = 8
+} ShAtkVisKind;
 
 typedef struct ShEvent {
     uint8_t type;       /* ShEventType */
@@ -167,7 +181,19 @@ static inline void sh_ev_push_leak(ShEventRing *r, int32_t id, int32_t lpr) {
     sh_ev_ring_push(r, &e);
 }
 static inline void sh_ev_push_atk(ShEventRing *r, int32_t src_id, int32_t dst_id) {
-    ShEvent e = { .type = SH_EV_ATK, .src_id = src_id, .dst_id = dst_id };
+    ShEvent e = { .type = SH_EV_ATK, .subtype = SH_ATK_VIS_NONE, .src_id = src_id, .dst_id = dst_id };
+    sh_ev_ring_push(r, &e);
+}
+static inline void sh_ev_push_atk_vis(ShEventRing *r, int32_t src_id, int32_t dst_id, uint8_t vis) {
+    ShEvent e = { .type = SH_EV_ATK, .subtype = vis, .src_id = src_id, .dst_id = dst_id };
+    sh_ev_ring_push(r, &e);
+}
+static inline void sh_ev_push_engage(ShEventRing *r, int32_t id) {
+    ShEvent e = { .type = SH_EV_ENGAGE, .src_id = id, .dst_id = -1 };
+    sh_ev_ring_push(r, &e);
+}
+static inline void sh_ev_push_rate(ShEventRing *r, int32_t id, double interval) {
+    ShEvent e = { .type = SH_EV_RATE, .src_id = id, .dst_id = -1, .val = interval };
     sh_ev_ring_push(r, &e);
 }
 static inline void sh_ev_push_dmg(ShEventRing *r, int32_t src_id, int32_t dst_id, double amount, uint8_t dmg_type) {

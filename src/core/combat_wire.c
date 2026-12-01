@@ -1042,6 +1042,56 @@ void sh_ev_ring_push(ShEventRing *ring, const ShEvent *ev) {
     ring->count++;
 }
 
+static const char *atk_vis_str(uint8_t vis) {
+    switch ((ShAtkVisKind)vis) {
+        case SH_ATK_VIS_ARROW:      return "arrow";
+        case SH_ATK_VIS_ORB:        return "orb";
+        case SH_ATK_VIS_HEAL:       return "heal";
+        case SH_ATK_VIS_ENEMY:      return "enemy";
+        case SH_ATK_VIS_BEAM:       return "beam";
+        case SH_ATK_VIS_BOLT:       return "bolt";
+        case SH_ATK_VIS_CHAIN:      return "chain";
+        case SH_ATK_VIS_CHAIN_HEAL: return "chainHeal";
+        case SH_ATK_VIS_NONE:
+        default:                    return "none";
+    }
+}
+
+static const char *dmg_type_wire_str(uint8_t dt) {
+    switch ((ShDmgType)dt) {
+        case SH_DMG_PHYS: return "phys";
+        case SH_DMG_ARTS: return "arts";
+        case SH_DMG_TRUE: return "true";
+        case SH_DMG_HEAL: return "heal";
+        default:          return "phys";
+    }
+}
+
+static const char *status_wire_str(uint8_t st) {
+    switch ((ShStatusId)st) {
+        case SH_STATUS_STUN:       return "stun";
+        case SH_STATUS_COLD:       return "cold";
+        case SH_STATUS_FREEZE:     return "freeze";
+        case SH_STATUS_BIND:       return "bind";
+        case SH_STATUS_SLOW:       return "slow";
+        case SH_STATUS_SLEEP:      return "sleep";
+        case SH_STATUS_SILENCE:    return "silence";
+        case SH_STATUS_FEAR:       return "fear";
+        case SH_STATUS_LEVITATE:   return "levitate";
+        case SH_STATUS_TAUNT:      return "taunt";
+        case SH_STATUS_CAMOU:        return "camouflage";
+        case SH_STATUS_STEALTH:      return "invisible";
+        case SH_STATUS_INVULNERABLE: return "invuln";
+        case SH_STATUS_SLUGGISH:     return "slow";
+        case SH_STATUS_TREMBLE:      return "tremble";
+        case SH_STATUS_DISARM:       return "disarm";
+        case SH_STATUS_PALSY:        return "palsy";
+        case SH_STATUS_FRAGILE:      return "fragile";
+        case SH_STATUS_WEAKEN:       return "weaken";
+        default:                   return "status";
+    }
+}
+
 size_t sh_wire_emit_events(ShEventRing *ring, const char *field_id,
                            double gt, char *out, size_t cap) {
     if (!ring || ring->count == 0u) {
@@ -1063,7 +1113,7 @@ size_t sh_wire_emit_events(ShEventRing *ring, const char *field_id,
         const ShEvent *e = &ring->items[(ring->head + i) & (SH_EVENT_RING_CAP - 1u)];
         switch ((ShEventType)e->type) {
             case SH_EV_SPAWN:
-                BUF_LIT(&w, "{\"k\":\"spawn\",\"id\":");
+                BUF_LIT(&w, "[\"spawn\",{\"id\":");
                 buf_i64(&w, e->src_id);
                 BUF_LIT(&w, ",\"def\":");
                 buf_i64(&w, e->arg_i);
@@ -1071,86 +1121,81 @@ size_t sh_wire_emit_events(ShEventRing *ring, const char *field_id,
                 buf_r2(&w, e->x);
                 BUF_LIT(&w, ",\"y\":");
                 buf_r2(&w, e->y);
-                buf_char(&w, '}');
+                BUF_LIT(&w, "}]");
                 break;
             case SH_EV_DEPLOY:
-                BUF_LIT(&w, "{\"k\":\"deploy\",\"id\":");
+                BUF_LIT(&w, "[\"deploy\",");
                 buf_i64(&w, e->src_id);
-                BUF_LIT(&w, ",\"x\":");
-                buf_r2(&w, e->x);
-                BUF_LIT(&w, ",\"y\":");
-                buf_r2(&w, e->y);
-                BUF_LIT(&w, ",\"dir\":");
-                buf_i64(&w, e->arg_i);
-                buf_char(&w, '}');
+                buf_char(&w, ']');
                 break;
             case SH_EV_DIE:
-                BUF_LIT(&w, "{\"k\":\"die\",\"id\":");
+                BUF_LIT(&w, "[\"die\",");
                 buf_i64(&w, e->src_id);
-                BUF_LIT(&w, ",\"by\":");
-                buf_i64(&w, e->dst_id);
-                buf_char(&w, '}');
+                BUF_LIT(&w, ",\"kill\"]");
                 break;
             case SH_EV_LEAK:
-                BUF_LIT(&w, "{\"k\":\"leak\",\"id\":");
+                BUF_LIT(&w, "[\"leak\",");
                 buf_i64(&w, e->src_id);
-                BUF_LIT(&w, ",\"lpr\":");
-                buf_i64(&w, e->arg_i);
-                buf_char(&w, '}');
+                buf_char(&w, ']');
                 break;
             case SH_EV_ATK:
-                BUF_LIT(&w, "{\"k\":\"atk\",\"src\":");
+                BUF_LIT(&w, "[\"atk\",");
                 buf_i64(&w, e->src_id);
-                BUF_LIT(&w, ",\"dst\":");
+                buf_char(&w, ',');
                 buf_i64(&w, e->dst_id);
-                buf_char(&w, '}');
+                buf_char(&w, ',');
+                buf_json_str(&w, atk_vis_str(e->subtype));
+                buf_char(&w, ']');
                 break;
             case SH_EV_DMG:
-                BUF_LIT(&w, "{\"k\":\"dmg\",\"src\":");
-                buf_i64(&w, e->src_id);
-                BUF_LIT(&w, ",\"dst\":");
+                BUF_LIT(&w, "[\"dmg\",");
                 buf_i64(&w, e->dst_id);
-                BUF_LIT(&w, ",\"v\":");
+                buf_char(&w, ',');
                 buf_i64(&w, round_i64_nonneg(e->val));
-                BUF_LIT(&w, ",\"dt\":");
-                buf_u64(&w, e->subtype);
-                buf_char(&w, '}');
+                buf_char(&w, ',');
+                buf_json_str(&w, dmg_type_wire_str(e->subtype));
+                buf_char(&w, ']');
                 break;
             case SH_EV_HEAL:
-                BUF_LIT(&w, "{\"k\":\"heal\",\"src\":");
-                buf_i64(&w, e->src_id);
-                BUF_LIT(&w, ",\"dst\":");
+                BUF_LIT(&w, "[\"heal\",");
                 buf_i64(&w, e->dst_id);
-                BUF_LIT(&w, ",\"v\":");
+                buf_char(&w, ',');
                 buf_i64(&w, round_i64_nonneg(e->val));
-                buf_char(&w, '}');
+                buf_char(&w, ']');
                 break;
             case SH_EV_SKILL:
-                BUF_LIT(&w, "{\"k\":\"skill\",\"id\":");
+                BUF_LIT(&w, "[\"skill\",");
                 buf_i64(&w, e->src_id);
-                if (e->flags) { BUF_LIT(&w, ",\"on\":true}"); }
-                else          { BUF_LIT(&w, ",\"on\":false}"); }
+                if (e->flags) { BUF_LIT(&w, ",1]"); }
+                else          { BUF_LIT(&w, ",0]"); }
+                break;
+            case SH_EV_ENGAGE:
+                BUF_LIT(&w, "[\"engage\",");
+                buf_i64(&w, e->src_id);
+                buf_char(&w, ']');
+                break;
+            case SH_EV_RATE:
+                BUF_LIT(&w, "[\"rate\",");
+                buf_i64(&w, e->src_id);
+                buf_char(&w, ',');
+                buf_r3(&w, e->val);
+                buf_char(&w, ']');
                 break;
             case SH_EV_STATUS:
-                BUF_LIT(&w, "{\"k\":\"status\",\"id\":");
+                BUF_LIT(&w, "[\"status\",");
                 buf_i64(&w, e->dst_id);
-                BUF_LIT(&w, ",\"st\":");
-                buf_u64(&w, e->subtype);
-                BUF_LIT(&w, ",\"dur\":");
-                buf_r2(&w, e->val);
-                buf_char(&w, '}');
+                buf_char(&w, ',');
+                buf_json_str(&w, status_wire_str(e->subtype));
+                if (e->val > 0.0 || e->flags) { BUF_LIT(&w, ",1]"); }
+                else                          { BUF_LIT(&w, ",0]"); }
                 break;
             case SH_EV_FX:
             default:
-                BUF_LIT(&w, "{\"k\":\"fx\",\"fx\":");
-                buf_u64(&w, e->subtype);
-                BUF_LIT(&w, ",\"x\":");
+                BUF_LIT(&w, "[\"fx\",\"fx\",");
                 buf_r2(&w, e->x);
-                BUF_LIT(&w, ",\"y\":");
+                buf_char(&w, ',');
                 buf_r2(&w, e->y);
-                BUF_LIT(&w, ",\"v\":");
-                buf_r2(&w, e->val);
-                buf_char(&w, '}');
+                BUF_LIT(&w, ",{}]");
                 break;
         }
     }

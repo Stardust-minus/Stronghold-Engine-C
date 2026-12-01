@@ -452,6 +452,10 @@ typedef struct ShLiveMatch {
     uint8_t                test_log_count;
     char                   seat_test_bounty_key[SH_MAX_PLAYER_CAPACITY][20][48];
     uint8_t                seat_test_bounty_cnt[SH_MAX_PLAYER_CAPACITY];
+
+    /* Per-seat lock-free combat display event rings (b.ev atk/dmg/heal/skill/die/leak) */
+    ShEventRing           *seat_events[SH_MAX_PLAYER_CAPACITY];
+    uint64_t               seat_engaged_mask[SH_MAX_PLAYER_CAPACITY];
 } ShLiveMatch;
 
 /* =========================================================================

@@ -43,6 +43,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -75,6 +76,19 @@ static inline int64_t srv_mono_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static inline int64_t srv_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+}
+
+static inline int64_t srv_cpu_us(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+    return (int64_t)ru.ru_utime.tv_sec * INT64_C(1000000) + (int64_t)ru.ru_utime.tv_usec +
+           (int64_t)ru.ru_stime.tv_sec * INT64_C(1000000) + (int64_t)ru.ru_stime.tv_usec;
 }
 
 static inline uint32_t srv_fnv1a_32(const char *s, size_t n) {
@@ -449,6 +463,32 @@ typedef struct ShRoomMatch {
     int32_t         last_cp_round;
 } ShRoomMatch;
 
+#define SH_SRV_PERF_SAMPLE_MS     10000
+#define SH_SRV_PERF_FIRST_MS       1000
+#define SH_SRV_PERF_MAX_SAMPLES     512u
+#define SH_SRV_TELEMETRY_PUSH_MS   5000
+#define SH_SRV_TELEMETRY_STALE_MS 30000
+
+typedef struct ShServerPerf {
+    bool     ready;
+    int64_t  window_start_mono_ms;
+    int64_t  sampled_at_ms;
+    int64_t  prev_cpu_us;
+    int64_t  active_ns;
+    double   tick_lat_ms[SH_SRV_PERF_MAX_SAMPLES];
+    uint32_t tick_lat_cnt;
+    uint32_t tick_lat_cursor;
+    int32_t  window_ms;
+    double   cpu_percent;
+    double   rss_mib;
+    double   heap_mib;
+    double   elu_percent;
+    double   p95_ms;
+    double   p99_ms;
+    char     load_state[16];
+    int64_t  last_telemetry_push_ms;
+} ShServerPerf;
+
 struct ShServer {
     ShServerConfig  cfg;
     int             listen_fd;
@@ -612,7 +652,8 @@ struct ShServer {
     uint8_t              *cp_buf;
     size_t                cp_cap;
 
-    /* Telemetry counters */
+    /* Telemetry counters & process load metrics */
+    ShServerPerf    perf;
     ShServerStats   stats;
 };
 
@@ -1443,6 +1484,265 @@ static bool js_get_i64(const uint8_t *obj, size_t len, const char *key, int64_t 
     size_t vl = 0u;
     if (!js_find_field(obj, len, key, &v, &vl)) return false;
     return js_parse_i64(v, vl, out);
+}
+
+static bool js_get_f64(const uint8_t *obj, size_t len, const char *key, double *out) {
+    const uint8_t *v = NULL;
+    size_t vl = 0u;
+    if (!js_find_field(obj, len, key, &v, &vl)) return false;
+    if (vl == 0u || vl > 32u) return false;
+    char tmp[40];
+    memcpy(tmp, v, vl);
+    tmp[vl] = '\0';
+    errno = 0;
+    char *end = NULL;
+    double d = strtod(tmp, &end);
+    if (errno != 0 || end != tmp + vl || !isfinite(d)) return false;
+    *out = d;
+    return true;
+}
+
+static int cmp_double_asc(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da < db) ? -1 : (da > db ? 1 : 0);
+}
+
+static double perf_round1(double v) {
+    if (!isfinite(v) || v < 0.0) return 0.0;
+    return floor(v * 10.0 + 0.5) / 10.0;
+}
+
+static const char *srv_perf_classify_load(double elu_pct, double p95_ms) {
+    if (p95_ms >= 100.0 || (elu_pct >= 95.0 && p95_ms >= 50.0)) return "overloaded";
+    if (elu_pct >= 85.0 || p95_ms >= 40.0) return "busy";
+    return "normal";
+}
+
+static bool srv_is_valid_load_state(const char *s) {
+    return s && (strcmp(s, "normal") == 0 ||
+                 strcmp(s, "busy") == 0 ||
+                 strcmp(s, "overloaded") == 0 ||
+                 strcmp(s, "unknown") == 0);
+}
+
+static void srv_perf_record_step(ShServer *srv, int64_t busy_ns) {
+    if (!srv || busy_ns < 0) return;
+    ShServerPerf *p = &srv->perf;
+    p->active_ns += busy_ns;
+    double ms = (double)busy_ns / 1000000.0;
+    p->tick_lat_ms[p->tick_lat_cursor % SH_SRV_PERF_MAX_SAMPLES] = ms;
+    p->tick_lat_cursor++;
+    if (p->tick_lat_cnt < SH_SRV_PERF_MAX_SAMPLES) p->tick_lat_cnt++;
+}
+
+static void srv_perf_sample(ShServer *srv, int64_t now_ms, bool force) {
+    if (!srv) return;
+    ShServerPerf *p = &srv->perf;
+    int64_t mono_now = srv_mono_ms();
+    int64_t elapsed_ms = mono_now - p->window_start_mono_ms;
+    if (elapsed_ms < 0) elapsed_ms = 0;
+
+    if (!force) {
+        int64_t need_ms = (!p->ready || p->window_ms < SH_SRV_PERF_FIRST_MS)
+                              ? SH_SRV_PERF_FIRST_MS
+                              : SH_SRV_PERF_SAMPLE_MS;
+        if (elapsed_ms < need_ms) return;
+    }
+
+    int32_t win_ms = (elapsed_ms < 1) ? 1 : (elapsed_ms > 300000 ? 300000 : (int32_t)elapsed_ms);
+    int64_t cpu_us = srv_cpu_us();
+    int64_t dcpu = (cpu_us >= p->prev_cpu_us) ? (cpu_us - p->prev_cpu_us) : 0;
+    double cpu_pct = ((double)dcpu / ((double)win_ms * 1000.0)) * 100.0;
+    if (!isfinite(cpu_pct) || cpu_pct < 0.0) cpu_pct = 0.0;
+    if (cpu_pct > 100000.0) cpu_pct = 100000.0;
+
+    double rss_mib = (double)srv_read_rss_kb() / 1024.0;
+    if (!isfinite(rss_mib) || rss_mib < 0.0) rss_mib = 0.0;
+    double heap_mib = rss_mib;
+
+    double elu_pct = ((double)p->active_ns / ((double)win_ms * 1000000.0)) * 100.0;
+    if (!isfinite(elu_pct) || elu_pct < 0.0) elu_pct = 0.0;
+    if (elu_pct > 100.0) elu_pct = 100.0;
+
+    double p95_ms = 0.0, p99_ms = 0.0;
+    if (p->tick_lat_cnt > 0u) {
+        double sorted[SH_SRV_PERF_MAX_SAMPLES];
+        uint32_t cnt = p->tick_lat_cnt;
+        if (cnt > SH_SRV_PERF_MAX_SAMPLES) cnt = SH_SRV_PERF_MAX_SAMPLES;
+        memcpy(sorted, p->tick_lat_ms, (size_t)cnt * sizeof(double));
+        qsort(sorted, (size_t)cnt, sizeof(double), cmp_double_asc);
+        uint32_t i95 = (uint32_t)ceil((double)cnt * 0.95);
+        if (i95 > 0u) i95--;
+        if (i95 >= cnt) i95 = cnt - 1u;
+        uint32_t i99 = (uint32_t)ceil((double)cnt * 0.99);
+        if (i99 > 0u) i99--;
+        if (i99 >= cnt) i99 = cnt - 1u;
+        p95_ms = sorted[i95];
+        p99_ms = sorted[i99];
+    }
+
+    p->window_ms = win_ms;
+    p->cpu_percent = perf_round1(cpu_pct);
+    p->rss_mib = perf_round1(rss_mib);
+    p->heap_mib = perf_round1(heap_mib);
+    p->elu_percent = perf_round1(elu_pct);
+    p->p95_ms = perf_round1(p95_ms);
+    p->p99_ms = perf_round1(p99_ms);
+    snprintf(p->load_state, sizeof(p->load_state), "%s",
+             srv_perf_classify_load(p->elu_percent, p->p95_ms));
+
+    p->window_start_mono_ms = mono_now;
+    p->sampled_at_ms = now_ms;
+    p->prev_cpu_us = cpu_us;
+    p->active_ns = 0;
+    p->tick_lat_cnt = 0u;
+    p->tick_lat_cursor = 0u;
+    p->ready = true;
+}
+
+static void srv_format_public_game_label(const char *node_id, uint32_t fallback_slot, char out[24]) {
+    uint32_t slot = 0u;
+    if (node_id && node_id[0]) {
+        /* Exact match "game-NN" or trailing digits in node_id (e.g. "game-01", "gn-2") */
+        const char *p = node_id;
+        size_t len = strlen(p);
+        size_t dstart = len;
+        while (dstart > 0u && isdigit((unsigned char)p[dstart - 1u])) dstart--;
+        if (dstart < len) {
+            unsigned long v = strtoul(p + dstart, NULL, 10);
+            if (v >= 1ul && v <= 256ul) slot = (uint32_t)v;
+        }
+    }
+    if (slot == 0u || slot > 256u) {
+        slot = (fallback_slot >= 1u && fallback_slot <= 256u) ? fallback_slot : 1u;
+    }
+    snprintf(out, 24u, "game-%02u", slot);
+}
+
+static int srv_format_load_details_json(
+    int32_t window_ms, int32_t age_ms,
+    double cpu_pct, double rss_mib, double heap_mib,
+    double elu_pct, double p95_ms, double p99_ms,
+    char *buf, size_t cap)
+{
+    if (window_ms < 1) window_ms = 1;
+    if (window_ms > 300000) window_ms = 300000;
+    if (age_ms < 0) age_ms = 0;
+    if (age_ms > SH_SRV_TELEMETRY_STALE_MS) age_ms = SH_SRV_TELEMETRY_STALE_MS;
+    return snprintf(
+        buf, cap,
+        "{\"windowMs\":%d,\"ageMs\":%d,\"cpuPercent\":%.1f,"
+        "\"rssMiB\":%.1f,\"heapMiB\":%.1f,\"eluPercent\":%.1f,"
+        "\"p95Ms\":%.1f,\"p99Ms\":%.1f}",
+        window_ms, age_ms,
+        perf_round1(cpu_pct), perf_round1(rss_mib), perf_round1(heap_mib),
+        perf_round1(elu_pct), perf_round1(p95_ms), perf_round1(p99_ms));
+}
+
+static int srv_format_cluster_load_json(ShServer *srv, int64_t now_ms, char *buf, size_t cap) {
+    if (!srv || !buf || cap < 64u) return 0;
+
+    if (srv->cfg.role == SH_ROLE_COORDINATOR && srv->game_node_count > 0u) {
+        size_t pos = 0u;
+        int n = snprintf(buf, cap, "{\"scope\":\"cluster\",\"nodes\":[");
+        if (n <= 0 || (size_t)n >= cap) return 0;
+        pos = (size_t)n;
+
+        for (uint32_t gi = 0u; gi < srv->game_node_count; gi++) {
+            const ShClusterNode *gn = &srv->game_nodes[gi];
+            char label[24];
+            srv_format_public_game_label(gn->node_id, gi + 1u, label);
+
+            int64_t age = gn->has_telemetry
+                              ? ((int64_t)gn->sample_age_ms + (now_ms - gn->telemetry_at_ms))
+                              : -1;
+            if (age < 0 && gn->has_telemetry) age = 0;
+            bool fresh = gn->has_telemetry && age >= 0 && age <= SH_SRV_TELEMETRY_STALE_MS;
+            const char *status = !gn->healthy ? "unavailable" : (fresh ? "ready" : "unknown");
+            const char *lstate = (fresh && gn->healthy && srv_is_valid_load_state(gn->load_state))
+                                     ? gn->load_state
+                                     : "unknown";
+            char details[256];
+            if (fresh && gn->healthy) {
+                (void)srv_format_load_details_json(
+                    gn->window_ms, (int32_t)age,
+                    gn->cpu_percent, gn->rss_mib, gn->heap_mib,
+                    gn->elu_percent, gn->p95_ms, gn->p99_ms,
+                    details, sizeof(details));
+            } else {
+                snprintf(details, sizeof(details), "null");
+            }
+            n = snprintf(buf + pos, cap - pos,
+                         "%s{\"label\":\"%s\",\"status\":\"%s\",\"loadState\":\"%s\",\"loadDetails\":%s}",
+                         gi ? "," : "", label, status, lstate, details);
+            if (n <= 0 || pos + (size_t)n >= cap) return 0;
+            pos += (size_t)n;
+        }
+        n = snprintf(buf + pos, cap - pos, "]}");
+        if (n <= 0 || pos + (size_t)n >= cap) return 0;
+        pos += (size_t)n;
+        return (int)pos;
+    }
+
+    if (srv->cfg.role == SH_ROLE_GAME_NODE) {
+        if (!srv->perf.ready) srv_perf_sample(srv, now_ms, true);
+        char label[24];
+        srv_format_public_game_label(srv->node_id, 1u, label);
+        int64_t age = now_ms - srv->perf.sampled_at_ms;
+        if (age < 0) age = 0;
+        if (age > SH_SRV_TELEMETRY_STALE_MS) age = SH_SRV_TELEMETRY_STALE_MS;
+        char details[256];
+        (void)srv_format_load_details_json(
+            srv->perf.window_ms, (int32_t)age,
+            srv->perf.cpu_percent, srv->perf.rss_mib, srv->perf.heap_mib,
+            srv->perf.elu_percent, srv->perf.p95_ms, srv->perf.p99_ms,
+            details, sizeof(details));
+        const char *lstate = srv_is_valid_load_state(srv->perf.load_state) ? srv->perf.load_state : "normal";
+        int n = snprintf(buf, cap,
+                         "{\"scope\":\"game\",\"nodes\":[{\"label\":\"%s\",\"status\":\"ready\","
+                         "\"loadState\":\"%s\",\"loadDetails\":%s}]}",
+                         label, lstate, details);
+        return (n > 0 && (size_t)n < cap) ? n : 0;
+    }
+
+    return 0;
+}
+
+static void srv_gamenode_push_telemetry(ShServer *srv, int64_t now_ms) {
+    if (!srv || srv->cfg.role != SH_ROLE_GAME_NODE) return;
+    if (!srv->coord_host[0] || !srv->has_cluster_auth) return;
+    if (!srv->perf.ready) return;
+    if (srv->perf.last_telemetry_push_ms > 0 &&
+        now_ms - srv->perf.last_telemetry_push_ms < SH_SRV_TELEMETRY_PUSH_MS) {
+        return;
+    }
+    srv->perf.last_telemetry_push_ms = now_ms;
+
+    int64_t age = now_ms - srv->perf.sampled_at_ms;
+    if (age < 0) age = 0;
+    if (age > SH_SRV_TELEMETRY_STALE_MS) age = SH_SRV_TELEMETRY_STALE_MS;
+    const char *lstate = srv_is_valid_load_state(srv->perf.load_state) ? srv->perf.load_state : "normal";
+
+    char req[512];
+    int n = snprintf(
+        req, sizeof(req),
+        "{\"method\":\"node.telemetry\",\"nodeId\":\"%s\",\"loadState\":\"%s\","
+        "\"windowMs\":%d,\"ageMs\":%d,\"cpuPercent\":%.1f,\"rssMiB\":%.1f,"
+        "\"heapMiB\":%.1f,\"eluPercent\":%.1f,\"p95Ms\":%.1f,\"p99Ms\":%.1f,"
+        "\"activeMatches\":%u}",
+        srv->node_id, lstate,
+        srv->perf.window_ms, (int32_t)age,
+        srv->perf.cpu_percent, srv->perf.rss_mib, srv->perf.heap_mib,
+        srv->perf.elu_percent, srv->perf.p95_ms, srv->perf.p99_ms,
+        srv->active_matches);
+    if (n <= 0 || (size_t)n >= sizeof(req)) return;
+
+    char resp[128];
+    ShClusterRpcResponse rresp;
+    (void)sh_cluster_rpc_call(
+        srv->coord_host, srv->coord_port, "/_cluster/rpc",
+        &srv->coord_rpc_auth, req, (size_t)n, 300, resp, sizeof(resp), &rresp);
 }
 
 static bool js_get_mul_x100(const uint8_t *obj, size_t len, const char *key, uint16_t *out) {
@@ -3732,6 +4032,7 @@ static void handle_ws_text(
                            ((rinsp.type_len >= 2u &&
                              (rinsp.type_ptr[0] == 'g' || rinsp.type_ptr[0] == 'b') &&
                              rinsp.type_ptr[1] == '.') ||
+                            type_eq(&rinsp, "ping") ||
                             type_eq(&rinsp, "room.rerollSetup") ||
                             type_eq(&rinsp, "room.cancelReroll"));
         bool is_dual_sync = rinsp.valid_object && rinsp.has_type &&
@@ -3861,7 +4162,8 @@ static void handle_ws_text(
 
     /* ---- ping -> pong ---- */
     if (type_eq(&insp, "ping")) {
-        char resp[384];
+        if (!srv->perf.ready) srv_perf_sample(srv, now_ms, true);
+        char resp[8192];
         size_t pos = 0u;
         int n = snprintf(resp, sizeof(resp), "{\"t\":\"pong\"");
         if (n <= 0 || (size_t)n >= sizeof(resp)) return;
@@ -3884,15 +4186,32 @@ static void handle_ws_text(
             n = snprintf(resp + pos, sizeof(resp) - pos, ",\"ts\":%lld", (long long)ts_val);
             if (n > 0 && pos + (size_t)n < sizeof(resp)) pos += (size_t)n;
         }
-        const char *load_state = "normal";
-        if (srv->has_online_limit && srv->online_limit.values.maintenance) {
-            load_state = "maintenance";
-        } else if (srv->has_online_limit && srv->online_limit.values.limit > 0 &&
-                   sh_lobby_online_count(srv->lobby) >= (uint32_t)srv->online_limit.values.limit) {
-            load_state = "full";
+        const char *load_state = srv_is_valid_load_state(srv->perf.load_state)
+                                     ? srv->perf.load_state
+                                     : "normal";
+        int64_t age = now_ms - srv->perf.sampled_at_ms;
+        if (age < 0) age = 0;
+        if (age > SH_SRV_TELEMETRY_STALE_MS) age = SH_SRV_TELEMETRY_STALE_MS;
+        char ldetails[256];
+        int ld_n = srv_format_load_details_json(
+            srv->perf.window_ms, (int32_t)age,
+            srv->perf.cpu_percent, srv->perf.rss_mib, srv->perf.heap_mib,
+            srv->perf.elu_percent, srv->perf.p95_ms, srv->perf.p99_ms,
+            ldetails, sizeof(ldetails));
+        char cload[6144];
+        int cl_n = srv_format_cluster_load_json(srv, now_ms, cload, sizeof(cload));
+
+        n = snprintf(resp + pos, sizeof(resp) - pos, ",\"loadState\":\"%s\"", load_state);
+        if (n > 0 && pos + (size_t)n < sizeof(resp)) pos += (size_t)n;
+        if (ld_n > 0 && (size_t)ld_n < sizeof(ldetails)) {
+            n = snprintf(resp + pos, sizeof(resp) - pos, ",\"loadDetails\":%s", ldetails);
+            if (n > 0 && pos + (size_t)n < sizeof(resp)) pos += (size_t)n;
         }
-        n = snprintf(resp + pos, sizeof(resp) - pos, ",\"loadState\":\"%s\",\"s\":%lld}",
-                     load_state, (long long)now_ms);
+        if (cl_n > 0 && (size_t)cl_n < sizeof(cload)) {
+            n = snprintf(resp + pos, sizeof(resp) - pos, ",\"clusterLoad\":%s", cload);
+            if (n > 0 && pos + (size_t)n < sizeof(resp)) pos += (size_t)n;
+        }
+        n = snprintf(resp + pos, sizeof(resp) - pos, ",\"s\":%lld}", (long long)now_ms);
         if (n > 0 && pos + (size_t)n < sizeof(resp)) {
             pos += (size_t)n;
             (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT, (const uint8_t *)resp, pos, false);
@@ -6245,6 +6564,12 @@ static void handle_ws_text(
                     if (prev_r >= 0 && !rdisp) broadcast_room_state(srv, prev_r, now_ms);
                 }
                 send_ok_json(srv, idx, 0u, &insp);
+                if (srv->cfg.role == SH_ROLE_GAME_NODE) {
+                    static const char unbind_msg[] = "{\"t\":\"_cluster.unbind\"}";
+                    (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT,
+                                             (const uint8_t *)unbind_msg, sizeof(unbind_msg) - 1u, false);
+                    c->close_after_tx = true;
+                }
                 return;
             }
             if (type_eq(&insp, "g.watch")) {
@@ -6387,6 +6712,12 @@ static void handle_ws_text(
         if (rm->lm && (rm->lm->phase == SH_PHASE_ENDED ||
                        (rm->lm->phase == SH_PHASE_RESULT && rm->lm->result_emitted))) {
             room_match_finish(srv, room_idx, now_ms);
+        }
+        if (type_eq(&insp, "g.leave") && srv->cfg.role == SH_ROLE_GAME_NODE && c->active) {
+            static const char unbind_msg[] = "{\"t\":\"_cluster.unbind\"}";
+            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT,
+                                     (const uint8_t *)unbind_msg, sizeof(unbind_msg) - 1u, false);
+            c->close_after_tx = true;
         }
         return;
     }
@@ -7467,6 +7798,13 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
                 if (cidx >= 0 && (uint32_t)cidx < srv->max_conns && srv->conns[cidx].active) {
                     ShFrameInspect ginsp;
                     sh_net_inspect_frame(mut_payload, plen, &ginsp);
+                    if (ginsp.valid_object && ginsp.has_type && type_eq(&ginsp, "_cluster.unbind")) {
+                        if (srv->conns[cidx].game_conn_idx == idx) {
+                            srv->conns[cidx].game_conn_idx = -1;
+                        }
+                        conn_close(srv, idx);
+                        return;
+                    }
                     bool internal_ctrl = ginsp.valid_object && ginsp.has_type &&
                                          (type_eq(&ginsp, "cluster.bound") || type_eq(&ginsp, "cluster.started"));
                     if (!internal_ctrl) {
@@ -8230,6 +8568,59 @@ static void srv_handle_cluster_rpc(
             resp, sizeof(resp),
             "{\"ok\":true,\"activeMatches\":%u,\"rooms\":%u,\"preparedMatches\":%llu}",
             st.active_matches, st.rooms, (unsigned long long)srv->prepared_matches);
+        send_http_response_ex(srv, idx, 200, "OK", "application/json",
+                              "Cache-Control: no-store\r\n",
+                              resp, (size_t)n, false, conn_close_hdr);
+        return;
+    }
+
+    if (strcmp(method, "node.telemetry") == 0) {
+        char nid[SH_CPROXY_NODE_ID_MAX] = "";
+        (void)js_get_string(body, body_len, "nodeId", nid, sizeof(nid));
+        bool matched = false;
+        if (nid[0] != '\0') {
+            for (uint32_t gi = 0u; gi < srv->game_node_count; gi++) {
+                ShClusterNode *gn = &srv->game_nodes[gi];
+                if (strcmp(gn->node_id, nid) != 0) continue;
+                char ls[16] = "normal";
+                int64_t win_ms = SH_SRV_PERF_SAMPLE_MS, age_ms = 0, am = -1;
+                double cpu = 0.0, rss = 0.0, heap = 0.0, elu = 0.0, p95 = 0.0, p99 = 0.0;
+                (void)js_get_string(body, body_len, "loadState", ls, sizeof(ls));
+                (void)js_get_i64(body, body_len, "windowMs", &win_ms);
+                (void)js_get_i64(body, body_len, "ageMs", &age_ms);
+                (void)js_get_i64(body, body_len, "activeMatches", &am);
+                (void)js_get_f64(body, body_len, "cpuPercent", &cpu);
+                (void)js_get_f64(body, body_len, "rssMiB", &rss);
+                (void)js_get_f64(body, body_len, "heapMiB", &heap);
+                (void)js_get_f64(body, body_len, "eluPercent", &elu);
+                (void)js_get_f64(body, body_len, "p95Ms", &p95);
+                (void)js_get_f64(body, body_len, "p99Ms", &p99);
+                if (win_ms < 1) win_ms = 1;
+                if (win_ms > 300000) win_ms = 300000;
+                if (age_ms < 0) age_ms = 0;
+                if (age_ms > SH_SRV_TELEMETRY_STALE_MS) age_ms = SH_SRV_TELEMETRY_STALE_MS;
+                gn->healthy = true;
+                gn->consecutive_failures = 0u;
+                gn->last_health_ms = now_ms;
+                if (am >= 0 && am <= 100000) gn->active_matches = (uint32_t)am;
+                gn->has_telemetry = true;
+                gn->telemetry_at_ms = now_ms;
+                gn->window_ms = (int32_t)win_ms;
+                gn->sample_age_ms = (int32_t)age_ms;
+                gn->cpu_percent = perf_round1(cpu);
+                gn->rss_mib = perf_round1(rss);
+                gn->heap_mib = perf_round1(heap);
+                gn->elu_percent = perf_round1(elu);
+                gn->p95_ms = perf_round1(p95);
+                gn->p99_ms = perf_round1(p99);
+                snprintf(gn->load_state, sizeof(gn->load_state), "%s",
+                         srv_is_valid_load_state(ls) ? ls : srv_perf_classify_load(elu, p95));
+                matched = true;
+                break;
+            }
+        }
+        char resp[96];
+        int n = snprintf(resp, sizeof(resp), "{\"ok\":true,\"matched\":%s}", matched ? "true" : "false");
         send_http_response_ex(srv, idx, 200, "OK", "application/json",
                               "Cache-Control: no-store\r\n",
                               resp, (size_t)n, false, conn_close_hdr);
@@ -10216,7 +10607,11 @@ static void srv_on_timer_tick(ShServer *srv) {
 
     int64_t now_ms = srv_now_ms();
 
-    /* 0. OnlineLimit hot-reload check & Ingress coordinator link maintenance */
+    /* 0. OnlineLimit hot-reload check, process load sampling & cluster telemetry */
+    srv_perf_sample(srv, now_ms, false);
+    if (srv->cfg.role == SH_ROLE_GAME_NODE) {
+        srv_gamenode_push_telemetry(srv, now_ms);
+    }
     if (srv->has_online_limit) {
         srv_sync_maintenance(srv, now_ms, false);
     }
@@ -10406,6 +10801,9 @@ SH_API ShServer *sh_server_create(const ShServerConfig *cfg) {
     srv->wakeup_fd = -1;
     srv->coord_link_idx = -1;
     srv->started_mono_ms = srv_mono_ms();
+    srv->perf.window_start_mono_ms = srv->started_mono_ms;
+    srv->perf.prev_cpu_us = srv_cpu_us();
+    snprintf(srv->perf.load_state, sizeof(srv->perf.load_state), "normal");
     atomic_init(&srv->stop_flag, false);
     atomic_init(&srv->force_limit_poll, false);
     atomic_init(&srv->limit_poll_gen, 0u);
@@ -10914,6 +11312,7 @@ SH_API int sh_server_step(ShServer *srv, int timeout_ms) {
         return -1;
     }
 
+    int64_t step_t0 = (n > 0) ? srv_mono_ns() : 0;
     for (int i = 0; i < n; i++) {
         int fd = events[i].data.fd;
         uint32_t ev = events[i].events;
@@ -10956,6 +11355,9 @@ SH_API int sh_server_step(ShServer *srv, int timeout_ms) {
         if (ev & (EPOLLIN | EPOLLRDHUP)) {
             conn_handle_read(srv, idx);
         }
+    }
+    if (n > 0) {
+        srv_perf_record_step(srv, srv_mono_ns() - step_t0);
     }
     return n;
 }

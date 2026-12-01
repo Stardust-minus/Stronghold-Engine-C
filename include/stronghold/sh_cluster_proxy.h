@@ -238,6 +238,17 @@ typedef struct ShClusterNode {
     uint32_t          active_matches;
     int64_t           last_health_ms;
     uint32_t          consecutive_failures;
+    bool              has_telemetry;
+    char              load_state[16];
+    int64_t           telemetry_at_ms;
+    int32_t           window_ms;
+    int32_t           sample_age_ms;
+    double            cpu_percent;
+    double            rss_mib;
+    double            heap_mib;
+    double            elu_percent;
+    double            p95_ms;
+    double            p99_ms;
     ShRpcAuth         rpc_auth;
     ShLinkAuth        link_auth;
 } ShClusterNode;

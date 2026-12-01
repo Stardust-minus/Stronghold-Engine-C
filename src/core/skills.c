@@ -1,6 +1,7 @@
 /* src/core/skills.c — Full skill runtime (exact port of server/sim/skills.js) */
 
 #include "stronghold/sh_skills.h"
+#include "stronghold/sh_hooks.h"
 #include <math.h>
 #include <string.h>
 
@@ -219,6 +220,13 @@ bool sh_skill_rt_end(ShSkillRuntime *rt, ShBattle *b, ShUnit *u, ShSkillEndReaso
         b->ally_ranges[u->ally_idx].skill.active = false;
     }
     skill_remove_buff(rt, b, u);
+    if (b && u && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_SKILL_END) && rt->kind != SH_SK_PASSIVE) {
+        ShHookCtx sc;
+        sh_hook_ctx_init(&sc);
+        sc.unit_slot = u->slot;
+        sc.source_slot = u->slot;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_SKILL_END, &sc);
+    }
     return true;
 }
 
@@ -359,6 +367,13 @@ bool sh_skill_rt_cast(ShSkillRuntime *rt, ShBattle *b, ShUnit *u) {
         b->ally_ranges[u->ally_idx].skill.active = rt->active;
     }
     skill_apply_buff(rt, b, u);
+    if (b && u && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_SKILL_START) && rt->kind != SH_SK_PASSIVE) {
+        ShHookCtx sc;
+        sh_hook_ctx_init(&sc);
+        sc.unit_slot = u->slot;
+        sc.source_slot = u->slot;
+        sh_hooks_emit(b->hooks, b, SH_HOOK_SKILL_START, &sc);
+    }
 
     if (rt->on_start) rt->on_start(rt, b, u, rt->user_data);
 
