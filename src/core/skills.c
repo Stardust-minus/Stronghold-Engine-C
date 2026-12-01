@@ -106,6 +106,32 @@ void sh_skill_rt_reset(ShSkillRuntime *rt, ShBattle *b, ShUnit *u, double carry_
     } else if (seed_sp > 0.0) {
         sh_skill_rt_gain_sp(rt, b, u, seed_sp, SH_SP_REASON_INIT);
     }
+    if (b && u && u->ally_idx >= 0 && b->ally_ranges && rt->kind != SH_SK_PASSIVE) {
+        ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
+        double cost = sh_skill_rt_effective_cost(rt, unit_sp_cost_flat(b, u));
+        sk->sp = rt->sp;
+        sk->sp_cost = cost;
+        sk->active = rt->active;
+        sk->duration = rt->duration;
+        sk->active_left = isfinite(rt->time_left) ? rt->time_left : 0.0;
+        sk->ammo_max = rt->ammo_max;
+        sk->ammo_left = rt->ammo_left;
+        if (cost > 0.0) u->has_skill = true;
+    }
+}
+
+static inline void skill_sync_mirror(const ShSkillRuntime *rt, ShBattle *b, ShUnit *u) {
+    if (!rt || !b || !u || u->ally_idx < 0 || !b->ally_ranges || rt->kind == SH_SK_PASSIVE) return;
+    ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
+    double cost = sh_skill_rt_effective_cost(rt, unit_sp_cost_flat(b, u));
+    sk->sp = rt->sp;
+    sk->sp_cost = cost;
+    sk->active = rt->active;
+    sk->duration = rt->duration;
+    sk->active_left = isfinite(rt->time_left) ? rt->time_left : 0.0;
+    sk->ammo_max = rt->ammo_max;
+    sk->ammo_left = rt->ammo_left;
+    if (cost > 0.0) u->has_skill = true;
 }
 
 double sh_skill_rt_effective_cost(const ShSkillRuntime *rt, double sp_cost_flat) {
@@ -196,6 +222,7 @@ double sh_skill_rt_gain_sp(ShSkillRuntime *rt, ShBattle *b, ShUnit *u,
         rt->charges = rt->max_charges;
         rt->sp = cost;
     }
+    skill_sync_mirror(rt, b, u);
     return amount;
 }
 
@@ -216,9 +243,7 @@ bool sh_skill_rt_end(ShSkillRuntime *rt, ShBattle *b, ShUnit *u, ShSkillEndReaso
     /* If on_end re-activated the skill, the new activation owns the buffs */
     if (rt->active || rt->activations != prev_activations) return true;
 
-    if (b && u && u->ally_idx >= 0 && b->ally_ranges) {
-        b->ally_ranges[u->ally_idx].skill.active = false;
-    }
+    skill_sync_mirror(rt, b, u);
     skill_remove_buff(rt, b, u);
     if (b && u && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_SKILL_END) && rt->kind != SH_SK_PASSIVE) {
         ShHookCtx sc;
@@ -276,6 +301,7 @@ void sh_skill_rt_tick(ShSkillRuntime *rt, ShBattle *b, ShUnit *u, double dt) {
             }
         }
     }
+    skill_sync_mirror(rt, b, u);
 }
 
 bool sh_skill_rt_can_cast(const ShSkillRuntime *rt, const ShBattle *b, ShUnit *u,
@@ -363,9 +389,7 @@ bool sh_skill_rt_cast(ShSkillRuntime *rt, ShBattle *b, ShUnit *u) {
         rt->pending_attack = rt->has_attack_override;
     }
 
-    if (b && u && u->ally_idx >= 0 && b->ally_ranges && rt->kind != SH_SK_PASSIVE) {
-        b->ally_ranges[u->ally_idx].skill.active = rt->active;
-    }
+    skill_sync_mirror(rt, b, u);
     skill_apply_buff(rt, b, u);
     if (b && u && b->hooks && sh_hooks_has(b->hooks, SH_HOOK_SKILL_START) && rt->kind != SH_SK_PASSIVE) {
         ShHookCtx sc;
@@ -401,6 +425,8 @@ bool sh_skill_rt_consume_ammo(ShSkillRuntime *rt, ShBattle *b, ShUnit *u) {
     if (rt->ammo_left <= 0) {
         rt->ammo_left = 0;
         sh_skill_rt_end(rt, b, u, SH_SK_END_AMMO);
+    } else {
+        skill_sync_mirror(rt, b, u);
     }
     return true;
 }

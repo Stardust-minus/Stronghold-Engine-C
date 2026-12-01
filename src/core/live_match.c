@@ -281,11 +281,16 @@ static void format_match_id_str(char out[32], uint32_t match_id) {
     jbuf_finish(&jb);
 }
 
-static void format_seat_field_id(char out[32], int32_t seat) {
+static void format_seat_field_id(char out[64], const ShLiveMatch *lm, int32_t seat) {
     ShJsonBuf jb;
-    jbuf_init(&jb, out, 32u);
-    jbuf_char(&jb, 'f');
-    jbuf_i64(&jb, seat);
+    jbuf_init(&jb, out, 64u);
+    if (lm && seat >= 0 && seat < lm->match.num_players && lm->player_ids[seat][0] != '\0') {
+        JBUF_LIT(&jb, "n:");
+        jbuf_raw(&jb, lm->player_ids[seat], strlen(lm->player_ids[seat]));
+    } else {
+        jbuf_char(&jb, 'f');
+        jbuf_i64(&jb, seat);
+    }
     jbuf_finish(&jb);
 }
 
@@ -1357,6 +1362,7 @@ void sh_live_match_deinit(ShLiveMatch *lm) {
         free(lm->seat_diy_json[s]);       lm->seat_diy_json[s] = NULL;
         free(lm->seat_skins_json[s]);     lm->seat_skins_json[s] = NULL;
         free(lm->seat_events[s]);         lm->seat_events[s] = NULL;
+        free(lm->seat_vis[s]);            lm->seat_vis[s] = NULL;
     }
     if (lm->rules_rt) {
         sh_match_rules_runtime_destroy(lm->rules_rt);
@@ -1788,6 +1794,25 @@ static void spawn_player_board_into_battle(ShLiveMatch *lm, int32_t seat, ShBatt
                                           rel_rc, rel_cnt);
         if (slot < 0) continue;
         b->units[slot].def_id = def_id;
+        b->units[slot].match_uid = mu->uid;
+        b->units[slot].skill_index = has_override_rec
+                                         ? (int8_t)resolved_rec.skill_index
+                                         : (dch ? dch->skill_index : (int8_t)-1);
+        b->units[slot].proj_vis = 0u;
+        if (dch && dch->projectile[0] != '\0') {
+            const char *ps = dch->projectile;
+            if (strcmp(ps, "arrow") == 0)          b->units[slot].proj_vis = SH_ATK_VIS_ARROW;
+            else if (strcmp(ps, "bolt") == 0)      b->units[slot].proj_vis = SH_ATK_VIS_BOLT;
+            else if (strcmp(ps, "orb") == 0)       b->units[slot].proj_vis = SH_ATK_VIS_ORB;
+            else if (strcmp(ps, "beam") == 0)      b->units[slot].proj_vis = SH_ATK_VIS_BEAM;
+            else if (strcmp(ps, "bomb") == 0)      b->units[slot].proj_vis = SH_ATK_VIS_BOMB;
+            else if (strcmp(ps, "lob") == 0)       b->units[slot].proj_vis = SH_ATK_VIS_LOB;
+            else if (strcmp(ps, "drone") == 0)     b->units[slot].proj_vis = SH_ATK_VIS_DRONE;
+            else if (strcmp(ps, "boomerang") == 0) b->units[slot].proj_vis = SH_ATK_VIS_BOOMERANG;
+            else if (strcmp(ps, "droneBomb") == 0) b->units[slot].proj_vis = SH_ATK_VIS_DRONE_BOMB;
+            else if (strcmp(ps, "chain") == 0)     b->units[slot].proj_vis = SH_ATK_VIS_CHAIN;
+            else if (strcmp(ps, "chainHeal") == 0) b->units[slot].proj_vis = SH_ATK_VIS_CHAIN_HEAL;
+        }
 
         /* Attach full 1:1 Operator Kit (277 registered kits + automatic genericKit fallback) */
         if (kit_rt) {
@@ -1925,12 +1950,11 @@ static void spawn_player_board_into_battle(ShLiveMatch *lm, int32_t seat, ShBatt
     }
 }
 
-typedef struct LmSeatEvCtx {
-    ShLiveMatch *lm;
-    int32_t      seat;
-} LmSeatEvCtx;
-
-static LmSeatEvCtx g_lm_ev_dummy; /* unused; we pass &lm->seat_events[s] directly or a small inline ctx */
+typedef struct LmSeatVisCache {
+    int32_t  unit_ids[256];
+    uint64_t unit_flags[256];
+    double   unit_iv[256];
+} LmSeatVisCache;
 
 static uint8_t lm_compute_atk_vis(const ShBattle *b, const ShUnit *src) {
     if (!b || !src) return SH_ATK_VIS_NONE;
@@ -1938,26 +1962,61 @@ static uint8_t lm_compute_atk_vis(const ShBattle *b, const ShUnit *src) {
         return src->is_ranged_enemy ? SH_ATK_VIS_ENEMY : SH_ATK_VIS_NONE;
     }
     const ShAttackProfile *p = sh_unit_profile_ro(b, src);
-    if (!p) return SH_ATK_VIS_NONE;
-    if (p->is_heal || p->dmg_type == SH_DMG_HEAL) return SH_ATK_VIS_HEAL;
+    if (!p) return src->proj_vis;
+    if (p->is_heal || p->dmg_type == SH_DMG_HEAL) {
+        return (src->proj_vis == SH_ATK_VIS_CHAIN_HEAL) ? SH_ATK_VIS_CHAIN_HEAL : SH_ATK_VIS_ORB;
+    }
+    if (src->proj_vis != SH_ATK_VIS_NONE) return src->proj_vis;
     if (p->ranged || p->projectile_speed > 0.0) {
-        return (p->dmg_type == SH_DMG_ARTS) ? SH_ATK_VIS_ORB : SH_ATK_VIS_ARROW;
+        return (p->dmg_type == SH_DMG_ARTS) ? SH_ATK_VIS_BOLT : SH_ATK_VIS_ARROW;
     }
     return SH_ATK_VIS_NONE;
 }
 
+static void lm_ev_on_deploy(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
+    if (!b || !ctx || !user_ctx) return;
+    ShEventRing *ring = (ShEventRing *)user_ctx;
+    int32_t uslot = ctx->unit_slot >= 0 ? ctx->unit_slot : ctx->source_slot;
+    if (uslot < 0 || uslot >= b->unit_count) return;
+    const ShUnit *u = &b->units[uslot];
+    if (u->side != SH_SIDE_ALLY) return;
+    sh_ev_push_deploy(ring, u->id, u->x, u->y, (int32_t)u->dir);
+}
+
 static void lm_ev_on_before_attack(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
-    if (!b || !ctx || !user_ctx || ctx->cancel || ctx->prevented) return;
+    if (!b || !ctx || !user_ctx) return;
+    if ((ctx->cancel || ctx->prevented) && !ctx->visual_attack) return;
     ShEventRing *ring = (ShEventRing *)user_ctx;
     int32_t sslot = ctx->source_slot >= 0 ? ctx->source_slot : ctx->unit_slot;
-    int32_t tslot = ctx->target_slot;
-    if (sslot < 0 || sslot >= b->unit_count || tslot < 0 || tslot >= b->unit_count) return;
+    if (sslot < 0 || sslot >= b->unit_count) return;
     const ShUnit *src = &b->units[sslot];
-    const ShUnit *tgt = &b->units[tslot];
-    if (!src->alive || !tgt->alive) return;
+    if (!src->alive) return;
     uint8_t vis = lm_compute_atk_vis(b, src);
+
+    if (ctx->targets && ctx->target_count > 0) {
+        int32_t tn = ctx->target_count > 16 ? 16 : ctx->target_count;
+        bool pushed_engage = false;
+        for (int32_t i = 0; i < tn; i++) {
+            int32_t tslot = ctx->targets[i];
+            if (tslot < 0 || tslot >= b->unit_count) continue;
+            const ShUnit *tgt = &b->units[tslot];
+            if (!tgt->alive) continue;
+            if (!pushed_engage && src->side == SH_SIDE_ALLY && tgt->side == SH_SIDE_ENEMY &&
+                vis != SH_ATK_VIS_ORB && vis != SH_ATK_VIS_CHAIN_HEAL && src->stat_attacks == 0) {
+                sh_ev_push_engage(ring, src->id);
+                pushed_engage = true;
+            }
+            sh_ev_push_atk_vis(ring, src->id, tgt->id, vis);
+        }
+        return;
+    }
+
+    int32_t tslot = ctx->target_slot;
+    if (tslot < 0 || tslot >= b->unit_count) return;
+    const ShUnit *tgt = &b->units[tslot];
+    if (!tgt->alive) return;
     if (src->side == SH_SIDE_ALLY && tgt->side == SH_SIDE_ENEMY &&
-        vis != SH_ATK_VIS_HEAL && src->stat_attacks == 0) {
+        vis != SH_ATK_VIS_ORB && vis != SH_ATK_VIS_CHAIN_HEAL && src->stat_attacks == 0) {
         sh_ev_push_engage(ring, src->id);
     }
     sh_ev_push_atk_vis(ring, src->id, tgt->id, vis);
@@ -2018,10 +2077,14 @@ static void lm_ev_on_leak(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
 }
 
 static void lm_install_display_event_hooks(ShLiveMatch *lm, int32_t seat) {
-    (void)g_lm_ev_dummy;
     if (!lm || seat < 0 || seat >= SH_MAX_PLAYER_CAPACITY || !lm->battle_buses[seat]) return;
     if (!lm->seat_events[seat]) {
         lm->seat_events[seat] = (ShEventRing *)calloc(1u, sizeof(ShEventRing));
+    }
+    if (!lm->seat_vis[seat]) {
+        lm->seat_vis[seat] = calloc(1u, sizeof(LmSeatVisCache));
+    } else {
+        memset(lm->seat_vis[seat], 0, sizeof(LmSeatVisCache));
     }
     ShEventRing *ring = lm->seat_events[seat];
     if (!ring) return;
@@ -2030,6 +2093,7 @@ static void lm_install_display_event_hooks(ShLiveMatch *lm, int32_t seat) {
     ShHookBus *bus = lm->battle_buses[seat];
     /* Low priority (-10000) so SH_HOOK_BEFORE_ATTACK runs AFTER all kit hooks & cancellation checks,
      * yet strictly BEFORE resolve_hit/SH_HOOK_DAMAGED so ['atk', ...] precedes ['dmg', ...] in b.ev! */
+    sh_hooks_on(bus, SH_HOOK_DEPLOY,        lm_ev_on_deploy,        ring, -10000, -1, false);
     sh_hooks_on(bus, SH_HOOK_BEFORE_ATTACK, lm_ev_on_before_attack, ring, -10000, -1, false);
     sh_hooks_on(bus, SH_HOOK_DAMAGED,       lm_ev_on_damaged,       ring, -10000, -1, false);
     sh_hooks_on(bus, SH_HOOK_HEAL,          lm_ev_on_heal,          ring, -10000, -1, false);
@@ -2689,24 +2753,22 @@ static ShLiveErr equip_item_impl(ShLiveMatch *lm, int32_t seat, uint32_t item_ui
         if (rslot < 0) return SH_LIVE_ERR_BAD_TARGET;
         int16_t old_idx = target->items[rslot];
         int16_t new_idx = item->chess_idx;
-        clear_match_unit_slot(item);
-        int32_t hfree = find_free_hand_slot(p);
-        if (hfree < 0) {
-            /* Restore item slot if hand somehow full */
-            item->active = 1;
-            item->kind = SH_PIECE_ITEM;
-            item->uid = item_uid;
-            item->chess_idx = new_idx;
-            return SH_LIVE_ERR_HAND_FULL;
+        char old_tmp[32], new_tmp[32];
+        const char *old_id_s = resolve_item_id_str(lm, old_idx, old_tmp);
+        const char *new_id_s = resolve_item_id_str(lm, new_idx, new_tmp);
+        /* Official rule (items.js:110-120): replacing an equipped item destroys the old item (no free unequip!) */
+        ShSharedItemPool *ipool = sh_match_item_pool_for(&lm->match, seat);
+        if (old_idx >= 0 && ipool && old_idx < ipool->num_items) {
+            sh_item_pool_on_remove(ipool, old_idx);
         }
-        ShMatchUnit *ret = &p->hand[hfree];
-        clear_match_unit_slot(ret);
-        ret->active = 1;
-        ret->kind = SH_PIECE_ITEM;
-        ret->uid = ++lm->match.next_uid;
-        ret->chess_idx = old_idx;
-        ret->star = 1;
+        if (lm->rules_rt && old_id_s && old_id_s[0]) {
+            (void)sh_item_meta_on_destroy(lm->rules_rt, seat, old_id_s, replace_uid, true);
+        }
+        clear_match_unit_slot(item);
         target->items[rslot] = new_idx;
+        if (lm->rules_rt && new_id_s && new_id_s[0]) {
+            (void)sh_item_meta_on_equip(lm->rules_rt, seat, new_id_s, item_uid, target->uid, NULL);
+        }
         lm->seats[seat].items_equipped++;
         sync_seat_bonds(lm, seat);
         return SH_LIVE_OK;
@@ -2836,17 +2898,17 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
     }
 
     if (cmd->type == SH_CMD_SIM) {
-        lm->seat_local_sim[seat] = (cmd->value != 0);
+        if (cmd->value >= 0) {
+            lm->seat_local_sim[seat] = (cmd->value != 0);
+        }
         if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
         return SH_LIVE_OK;
     }
 
     if (cmd->type == SH_CMD_PAUSE) {
-        int32_t humans = 0;
-        for (int32_t s = 0; s < lm->match.num_players; s++) {
-            if (!lm->match.players[s].is_bot) humans++;
+        if (lm->match.num_players > 1 || lm->phase != SH_PHASE_COMBAT) {
+            return SH_LIVE_ERR_WRONG_PHASE;
         }
-        if (humans > 1) return SH_LIVE_ERR_WRONG_PHASE;
         lm->paused = (cmd->value < 0) ? !lm->paused : (cmd->value != 0);
         lm->last_tick_ms = now_ms;
         if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
@@ -3133,17 +3195,13 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
 
         case SH_CMD_SHOP_REFRESH: {
             if (lm->phase != SH_PHASE_PREP) return SH_LIVE_ERR_WRONG_PHASE;
-            bool keep_frozen = (cmd->value > 0) || (p->shop_frozen != 0);
-            if (!keep_frozen) {
-                for (int32_t i = 0; i < SH_MATCH_SHOP_SLOTS; i++) {
-                    if (p->shop[i].locked && !p->shop[i].bought) {
-                        keep_frozen = true;
-                        break;
-                    }
-                }
+            /* Manual refresh ALWAYS unfreezes the shop and rolls fresh cards (official economy.js:299-302) */
+            p->shop_frozen = 0;
+            for (int32_t i = 0; i < SH_MATCH_SHOP_SLOTS; i++) {
+                p->shop[i].locked = 0;
             }
             int32_t gold_before = p->gold;
-            ShMatchErr err = sh_match_shop_refresh(&lm->match, seat, keep_frozen, false);
+            ShMatchErr err = sh_match_shop_refresh(&lm->match, seat, false, false);
             if (err != SH_MATCH_OK) return map_match_err(err);
             ls->refreshes++;
             int32_t spent = (gold_before > p->gold) ? (gold_before - p->gold) : 0;
@@ -3380,6 +3438,9 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
                         int32_t br = src->r;
                         int32_t bc = src->c;
                         uint8_t bdir = src->dir;
+                        if (!validate_board_tile_placement(lm, p->hand[dst_idx].chess_idx, br, bc)) {
+                            return SH_LIVE_ERR_ILLEGAL_TILE;
+                        }
                         ShMatchUnit h_copy = p->hand[dst_idx];
                         p->hand[dst_idx] = *src;
                         p->hand[dst_idx].r = -1;
@@ -3421,9 +3482,87 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
                 return SH_LIVE_OK;
             }
 
-            if (cmd->r >= 0 && cmd->c >= 0 && src->kind == SH_PIECE_CHESS &&
-                !validate_board_tile_placement(lm, src->chess_idx, cmd->r, cmd->c)) {
-                return SH_LIVE_ERR_ILLEGAL_TILE;
+            if (cmd->to_area == 3) {
+                /* Move to temp/bench (5 slots: 0..4) */
+                int32_t dst_idx = -1;
+                if (cmd->to_idx >= 0 && cmd->to_idx < 5 && cmd->to_idx < SH_MATCH_BENCH_SLOTS) {
+                    dst_idx = cmd->to_idx;
+                } else {
+                    for (int32_t bi = 0; bi < 5 && bi < SH_MATCH_BENCH_SLOTS; bi++) {
+                        if (!p->bench[bi].active) { dst_idx = bi; break; }
+                    }
+                }
+                if (dst_idx < 0) return SH_LIVE_ERR_HAND_FULL;
+
+                if (src_area == 2) {
+                    int32_t src_idx = (int32_t)(src - p->bench);
+                    if (src_idx != dst_idx) {
+                        ShMatchUnit tmp = p->bench[dst_idx];
+                        p->bench[dst_idx] = p->bench[src_idx];
+                        p->bench[src_idx] = tmp;
+                    }
+                } else if (src_area == 0) {
+                    if (!p->bench[dst_idx].active) {
+                        p->bench[dst_idx] = *src;
+                        p->bench[dst_idx].r = -1;
+                        p->bench[dst_idx].c = -1;
+                        p->bench[dst_idx].active = 1;
+                        clear_match_unit_slot(src);
+                    } else if (p->bench[dst_idx].kind == SH_PIECE_CHESS) {
+                        int32_t br = src->r;
+                        int32_t bc = src->c;
+                        uint8_t bdir = src->dir;
+                        if (!validate_board_tile_placement(lm, p->bench[dst_idx].chess_idx, br, bc)) {
+                            return SH_LIVE_ERR_ILLEGAL_TILE;
+                        }
+                        ShMatchUnit b_copy = p->bench[dst_idx];
+                        p->bench[dst_idx] = *src;
+                        p->bench[dst_idx].r = -1;
+                        p->bench[dst_idx].c = -1;
+                        p->bench[dst_idx].active = 1;
+                        *src = b_copy;
+                        src->r = (int8_t)br;
+                        src->c = (int8_t)bc;
+                        src->dir = bdir;
+                        src->active = 1;
+                    } else {
+                        return SH_LIVE_ERR_HAND_FULL;
+                    }
+                } else {
+                    ShMatchUnit tmp = p->bench[dst_idx];
+                    p->bench[dst_idx] = *src;
+                    p->bench[dst_idx].r = -1;
+                    p->bench[dst_idx].c = -1;
+                    p->bench[dst_idx].active = 1;
+                    if (tmp.active) {
+                        *src = tmp;
+                    } else {
+                        clear_match_unit_slot(src);
+                    }
+                }
+                sync_seat_bonds(lm, seat);
+                if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
+                mark_dirty_seat(lm, seat, true);
+                return SH_LIVE_OK;
+            }
+
+            if (cmd->r >= 0 && cmd->c >= 0 && src->kind == SH_PIECE_CHESS) {
+                if (!validate_board_tile_placement(lm, src->chess_idx, cmd->r, cmd->c)) {
+                    return SH_LIVE_ERR_ILLEGAL_TILE;
+                }
+                /* If swapping onto another board chess unit, verify the displaced unit is legal on src's tile! */
+                if (src_area == 0 && (src->r != cmd->r || src->c != cmd->c)) {
+                    for (int32_t bi = 0; bi < SH_MATCH_BOARD_SLOTS; bi++) {
+                        const ShMatchUnit *occ = &p->board[bi];
+                        if (occ->active && occ->uid != src->uid && occ->r == cmd->r && occ->c == cmd->c) {
+                            if (occ->kind == SH_PIECE_CHESS &&
+                                !validate_board_tile_placement(lm, occ->chess_idx, src->r, src->c)) {
+                                return SH_LIVE_ERR_ILLEGAL_TILE;
+                            }
+                            break;
+                        }
+                    }
+                }
             }
             ShMatchErr err;
             if (src_area != 0 && cmd->r >= 0 && cmd->c >= 0) {
@@ -3482,15 +3621,22 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
                 }
             }
             if (!holder || eq_slot < 0) return SH_LIVE_ERR_BAD_TARGET;
+            ShMatchUnit *dst = NULL;
             int32_t hfree = find_free_hand_slot(p);
-            if (hfree < 0) return SH_LIVE_ERR_HAND_FULL;
+            if (hfree >= 0) {
+                dst = &p->hand[hfree];
+            } else {
+                for (int32_t bi = 0; bi < 5 && bi < SH_MATCH_BENCH_SLOTS; bi++) {
+                    if (!p->bench[bi].active) { dst = &p->bench[bi]; break; }
+                }
+            }
+            if (!dst) return SH_LIVE_ERR_HAND_FULL;
             int16_t item_idx = holder->items[eq_slot];
             for (int32_t k = eq_slot; k + 1 < holder->item_count && k + 1 < SH_MATCH_MAX_EQUIP; k++) {
                 holder->items[k] = holder->items[k + 1];
             }
             holder->item_count--;
             holder->items[holder->item_count] = -1;
-            ShMatchUnit *dst = &p->hand[hfree];
             clear_match_unit_slot(dst);
             dst->active = 1;
             dst->kind = SH_PIECE_ITEM;
@@ -3545,15 +3691,18 @@ ShLiveErr sh_live_match_handle_cmd(ShLiveMatch *lm, const ShMatchCmd *cmd, int64
                     ShMatchUnit *hu = &arrays[a][i];
                     if (!hu->active || hu->kind != SH_PIECE_CHESS) continue;
                     for (int32_t k = 0; k < hu->item_count && k < SH_MATCH_MAX_EQUIP; k++) {
-                        if (hu->uid * 10u + (uint32_t)(k + 1) == cmd->uid) {
+                        uint32_t synth_uid = SH_EQUIP_UID_BASE + hu->uid * 10u + (uint32_t)(k + 1);
+                        uint32_t legacy_uid = hu->uid * 10u + (uint32_t)(k + 1);
+                        if (synth_uid == cmd->uid || legacy_uid == cmd->uid) {
                             int16_t iid = hu->items[k];
                             for (int32_t m = k; m + 1 < hu->item_count && m + 1 < SH_MATCH_MAX_EQUIP; m++) {
                                 hu->items[m] = hu->items[m + 1];
                             }
                             hu->item_count--;
                             hu->items[hu->item_count] = -1;
-                            if (iid >= 0 && iid < lm->match.item_pool.num_items) {
-                                sh_item_pool_on_remove(&lm->match.item_pool, iid);
+                            ShSharedItemPool *ipool = sh_match_item_pool_for(&lm->match, seat);
+                            if (iid >= 0 && ipool && iid < ipool->num_items) {
+                                sh_item_pool_on_remove(ipool, iid);
                             }
                             sync_seat_bonds(lm, seat);
                             if (cmd->rid > 0u) lm->last_ack[seat] = cmd->rid;
@@ -4327,6 +4476,16 @@ ShLiveErr sh_live_match_parse_cmd_json(const char *json, size_t len, int32_t sea
                 int64_t v = 0;
                 if (!jscan_int64(&sc, &v)) return SH_LIVE_ERR_BAD_JSON;
                 out_cmd->dir = (v >= 0 && v <= 3) ? (uint8_t)v : SH_DIR_RIGHT;
+            }
+        } else if (slice_eq(kptr, klen, "stream")) {
+            if ((size_t)(sc.end - sc.p) >= 4u && memcmp(sc.p, "true", 4u) == 0) {
+                sc.p += 4;
+                has_value_field = true;
+                out_cmd->value = 0; /* stream: true -> disable local replica */
+            } else if ((size_t)(sc.end - sc.p) >= 5u && memcmp(sc.p, "false", 5u) == 0) {
+                sc.p += 5;
+            } else {
+                if (!jscan_skip_val(&sc, 0)) return SH_LIVE_ERR_BAD_JSON;
             }
         } else if (slice_eq(kptr, klen, "speed") || slice_eq(kptr, klen, "locked") ||
                    slice_eq(kptr, klen, "lock") || slice_eq(kptr, klen, "freeze") ||
@@ -5533,14 +5692,16 @@ static void emit_bond_array(ShJsonBuf *jb, const ShLiveMatch *lm, const ShMatchP
         char btmp[32];
         const char *bid_str = resolve_bond_id_str(lm, b, btmp);
         int32_t layers = 0;
+        int32_t temp_layers = 0;
         if (seat >= 0 && lm->rules_rt && lm->rules_catalog) {
             int32_t rbi = sh_rules_find_bond(lm->rules_catalog, bid_str);
             if (rbi >= 0 && rbi < SH_RULES_MAX_BONDS) {
                 layers = lm->rules_rt->seats[seat].layers[rbi];
+                temp_layers = lm->rules_rt->seats[seat].temp_layers[rbi];
             }
         }
-        if (cnt == 0 && !active && layers == 0) continue;
-        if (active_only && !active) continue;
+        if (cnt == 0 && !active && layers == 0 && temp_layers == 0) continue;
+        if (active_only && !active && layers == 0 && temp_layers == 0) continue;
         if (!first_b) jbuf_char(jb, ',');
         first_b = false;
 
@@ -5558,6 +5719,10 @@ static void emit_bond_array(ShJsonBuf *jb, const ShLiveMatch *lm, const ShMatchP
         jbuf_i64(jb, tier);
         JBUF_LIT(jb, ",\"layers\":");
         jbuf_i64(jb, layers);
+        if (temp_layers > 0) {
+            JBUF_LIT(jb, ",\"tempLayers\":");
+            jbuf_i64(jb, temp_layers);
+        }
         if (full && lm->match.catalog && b < lm->match.catalog->num_bonds) {
             const ShBondDef *bd = &lm->match.catalog->bonds[b];
             JBUF_LIT(jb, ",\"thresholds\":[");
@@ -5580,6 +5745,12 @@ static void emit_piece_obj(ShJsonBuf *jb, const ShLiveMatch *lm, const ShMatchUn
     const char *id_str = is_item
                              ? resolve_item_id_str(lm, u->chess_idx, id_tmp)
                              : resolve_chess_id_str(lm, u->chess_idx, id_tmp);
+    if (!is_item && u->star >= 2 && lm->data_store && id_str && id_str[0]) {
+        int32_t dci = sh_data_find_chess(lm->data_store, id_str);
+        if (dci >= 0 && lm->data_store->chess[dci].golden_id[0] != '\0') {
+            id_str = lm->data_store->chess[dci].golden_id;
+        }
+    }
     int32_t tier = 1;
     if (is_item) {
         if (u->chess_idx >= 0 && u->chess_idx < lm->match.item_pool.num_items) {
@@ -5656,6 +5827,20 @@ static void emit_unit_array(ShJsonBuf *jb, const ShLiveMatch *lm,
 }
 
 /* Fixed 10-slot indexed hand emitter preserving exact slot positions 0..9. */
+static void emit_temp_array(ShJsonBuf *jb, const ShLiveMatch *lm, const ShMatchPlayer *p) {
+    const int32_t temp_len = 5;
+    jbuf_char(jb, '[');
+    for (int32_t i = 0; i < temp_len; i++) {
+        if (i > 0) jbuf_char(jb, ',');
+        if (i < SH_MATCH_BENCH_SLOTS && p->bench[i].active) {
+            emit_piece_obj(jb, lm, &p->bench[i], false);
+        } else {
+            JBUF_LIT(jb, "null");
+        }
+    }
+    jbuf_char(jb, ']');
+}
+
 static void emit_hand_array(ShJsonBuf *jb, const ShLiveMatch *lm, const ShMatchPlayer *p) {
     const int32_t hand_len = 10;
     jbuf_char(jb, '[');
@@ -6050,7 +6235,8 @@ size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
     if (lm->hidden_round > 0) jbuf_i64(&jb, lm->hidden_round);
     else JBUF_LIT(&jb, "null");
     JBUF_LIT(&jb, ",\"bossPairs\":null,\"spRound\":");
-    jbuf_bool(&jb, lm->phase == SH_PHASE_SP_DRAFT);
+    jbuf_bool(&jb, lm->phase == SH_PHASE_SP_DRAFT ||
+                   (lm->round > 0 && (lm->round == 3 || lm->round == 6 || lm->round == 9)));
     JBUF_LIT(&jb, ",\"combatMode\":\"server\",\"localReplica\":false,\"paused\":");
     jbuf_bool(&jb, lm->paused);
     JBUF_LIT(&jb, ",\"combatSpeed\":");
@@ -6111,8 +6297,8 @@ size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
         const ShMatchPlayer *p = &lm->match.players[s];
         const ShLiveSeat *ls = &lm->seats[s];
         bool alive = (!p->eliminated && !ls->left);
-        char fid[32];
-        format_seat_field_id(fid, s);
+        char fid[64];
+        format_seat_field_id(fid, lm, s);
         char bnd_tmp[32];
         const char *band_str = resolve_band_id_str(lm, s, bnd_tmp);
 
@@ -6204,8 +6390,8 @@ size_t sh_live_match_emit_public_json(const ShLiveMatch *lm, int64_t now_ms,
             if (!b) continue;
             if (!first_f) jbuf_char(&jb, ',');
             first_f = false;
-            char fid[32];
-            format_seat_field_id(fid, s);
+            char fid[64];
+            format_seat_field_id(fid, lm, s);
             bool live = !b->finished;
             const char *fkind = (b->cfg.kind == SH_BATTLE_HIDDEN) ? "hidden"
                               : (b->cfg.kind == SH_BATTLE_BOSS)   ? "boss"
@@ -6458,9 +6644,37 @@ size_t sh_live_match_emit_private_json(const ShLiveMatch *lm, int32_t seat,
     jbuf_i64(&jb, ls->watch_seat);
     JBUF_LIT(&jb, ",\"ready\":");
     jbuf_bool(&jb, p->ready != 0);
+    bool has_personal_choice = (lm->rules_rt && lm->rules_rt->seats[seat].personal_choice.active);
     JBUF_LIT(&jb, ",\"canReady\":");
-    jbuf_bool(&jb, alive && lm->phase == SH_PHASE_PREP);
-    JBUF_LIT(&jb, ",\"personalChoice\":null");
+    jbuf_bool(&jb, alive && lm->phase == SH_PHASE_PREP && !has_personal_choice);
+    JBUF_LIT(&jb, ",\"personalChoice\":");
+    if (has_personal_choice) {
+        const ShPersonalBountyChoice *pc = &lm->rules_rt->seats[seat].personal_choice;
+        JBUF_LIT(&jb, "{\"id\":");
+        jbuf_str(&jb, pc->id);
+        JBUF_LIT(&jb, ",\"round\":");
+        jbuf_i64(&jb, pc->round);
+        JBUF_LIT(&jb, ",\"sourceItemId\":");
+        if (pc->source_item_id[0]) jbuf_str(&jb, pc->source_item_id);
+        else JBUF_LIT(&jb, "null");
+        JBUF_LIT(&jb, ",\"cards\":[");
+        for (int32_t ci = 0; ci < pc->card_count && ci < SH_SP_PERSONAL_OFFER_SIZE; ci++) {
+            if (ci > 0) jbuf_char(&jb, ',');
+            const ShSpDraftCard *card = &pc->cards[ci];
+            JBUF_LIT(&jb, "{\"idx\":");
+            jbuf_i64(&jb, ci);
+            JBUF_LIT(&jb, ",\"id\":");
+            jbuf_str(&jb, card->id);
+            JBUF_LIT(&jb, ",\"name\":");
+            jbuf_str(&jb, card->name[0] ? card->name : card->id);
+            JBUF_LIT(&jb, ",\"tier\":");
+            jbuf_i64(&jb, card->tier);
+            jbuf_char(&jb, '}');
+        }
+        JBUF_LIT(&jb, "]}");
+    } else {
+        JBUF_LIT(&jb, "null");
+    }
 
     /* shop object */
     JBUF_LIT(&jb, ",\"shop\":{\"level\":");
@@ -6577,7 +6791,7 @@ size_t sh_live_match_emit_private_json(const ShLiveMatch *lm, int32_t seat,
     JBUF_LIT(&jb, ",\"hand\":");
     emit_hand_array(&jb, lm, p);
     JBUF_LIT(&jb, ",\"temp\":");
-    emit_unit_array(&jb, lm, p->bench, SH_MATCH_BENCH_SLOTS, false, 5);
+    emit_temp_array(&jb, lm, p);
     JBUF_LIT(&jb, ",\"bench\":");
     emit_unit_array(&jb, lm, p->bench, SH_MATCH_BENCH_SLOTS, false, 0);
     JBUF_LIT(&jb, ",\"board\":");
@@ -6863,8 +7077,8 @@ size_t sh_live_match_emit_b_start_json(const ShLiveMatch *lm, int32_t seat,
                       : (lm->boss_round > 0 && lm->round == lm->boss_round));
     const char *kind_str = is_boss ? "boss" : "normal";
 
-    char fid[32];
-    format_seat_field_id(fid, seat);
+    char fid[64];
+    format_seat_field_id(fid, lm, seat);
     char bid[64];
     format_battle_id_str(bid, lm, seat);
     char bnd_tmp[32];
@@ -6955,7 +7169,7 @@ static void emit_battle_unit_info_json(ShJsonBuf *jb, const ShLiveMatch *lm,
                                        const ShUnit *u) {
     const char *kind_s = (u->side == SH_SIDE_ENEMY) ? "enemy"
                        : (u->kind == SH_KIND_TOKEN)  ? "token"
-                       : (u->kind == SH_KIND_DEVICE) ? "art"
+                       : (u->kind == SH_KIND_DEVICE) ? "device"
                                                      : "op";
     const char *side_s = (u->side == SH_SIDE_ENEMY) ? "enemy" : "ally";
     const char *dir_s  = (u->dir == SH_DIR_UP)    ? "UP"
@@ -7012,13 +7226,14 @@ static void emit_battle_unit_info_json(ShJsonBuf *jb, const ShLiveMatch *lm,
             int32_t dci = sh_data_find_chess(lm->data_store, def->id_str);
             if (dci >= 0) dch = &lm->data_store->chess[dci];
         }
-        /* Match board piece for uid, golden status, and equipped items */
+        /* Match board piece for uid, golden status, and equipped items (uid match works on boss/hidden coords!) */
         if (seat >= 0 && seat < lm->match.num_players && u->kind == SH_KIND_OP) {
             const ShMatchPlayer *mp = &lm->match.players[seat];
             for (int32_t i = 0; i < SH_MATCH_BOARD_SLOTS; i++) {
                 const ShMatchUnit *mu = &mp->board[i];
                 if (!mu->active || mu->kind != SH_PIECE_CHESS) continue;
-                if (mu->r == u->home_r && mu->c == u->home_c) {
+                if ((u->match_uid != 0u && mu->uid == u->match_uid) ||
+                    (u->match_uid == 0u && mu->r == u->home_r && mu->c == u->home_c)) {
                     board_mu = mu;
                     break;
                 }
@@ -7090,6 +7305,10 @@ static void emit_battle_unit_info_json(ShJsonBuf *jb, const ShLiveMatch *lm,
     jbuf_i64(jb, tier);
     JBUF_LIT(jb, ",\"golden\":");
     jbuf_bool(jb, golden);
+    if (u->side == SH_SIDE_ALLY && u->skill_index >= 0) {
+        JBUF_LIT(jb, ",\"skillIndex\":");
+        jbuf_i64(jb, u->skill_index);
+    }
     JBUF_LIT(jb, ",\"atkInterval\":");
     jbuf_f3(jb, interval);
     JBUF_LIT(jb, ",\"spine\":");
@@ -7147,8 +7366,8 @@ size_t sh_live_match_emit_field_json(const ShLiveMatch *lm, int32_t seat,
                          : (bkind == SH_BATTLE_BOSS)   ? "boss"
                          : (bkind == SH_BATTLE_UNITE)  ? "unite"
                                                        : "normal";
-    char fid[32];
-    format_seat_field_id(fid, seat);
+    char fid[64];
+    format_seat_field_id(fid, lm, seat);
 
     ShJsonBuf jb;
     jbuf_init(&jb, buf, cap);
@@ -7171,7 +7390,8 @@ size_t sh_live_match_emit_field_json(const ShLiveMatch *lm, int32_t seat,
         bool first = true;
         for (int32_t i = 0; i < b->unit_count; i++) {
             const ShUnit *u = &b->units[i];
-            if (!u->alive && !u->deployed) continue;
+            bool is_down = (u->has_body && !u->alive && u->respawn_at < 1e300);
+            if (!(u->alive && u->deployed) && !is_down) continue;
             if (!first) jbuf_char(&jb, ',');
             first = false;
             emit_battle_unit_info_json(&jb, lm, b, seat, u);
@@ -7192,6 +7412,7 @@ static void emit_prep_scout_unit(ShJsonBuf *jb, const ShLiveMatch *lm, int32_t s
     const char *spine = def_id;
     const char *avatar = def_id;
     int32_t tier = 1;
+    int8_t skill_idx = -1;
     int64_t max_hp = 1000;
     if (lm->data_store) {
         if (is_item) {
@@ -7203,6 +7424,12 @@ static void emit_prep_scout_unit(ShJsonBuf *jb, const ShLiveMatch *lm, int32_t s
             max_hp = 1;
         } else {
             int32_t dci = sh_data_find_chess(lm->data_store, def_id);
+            if (dci >= 0 && u->star >= 2 && !lm->data_store->chess[dci].is_golden &&
+                lm->data_store->chess[dci].golden_id[0] != '\0') {
+                int32_t gci = sh_data_find_chess(lm->data_store, lm->data_store->chess[dci].golden_id);
+                if (gci >= 0) dci = gci;
+                def_id = lm->data_store->chess[dci].chess_id;
+            }
             if (dci >= 0) {
                 if (lm->data_store->chess[dci].name[0]) name = lm->data_store->chess[dci].name;
                 if (lm->data_store->chess[dci].char_id[0]) {
@@ -7210,6 +7437,7 @@ static void emit_prep_scout_unit(ShJsonBuf *jb, const ShLiveMatch *lm, int32_t s
                     avatar = lm->data_store->chess[dci].char_id;
                 }
                 tier = lm->data_store->chess[dci].tier > 0 ? lm->data_store->chess[dci].tier : 1;
+                skill_idx = lm->data_store->chess[dci].skill_index;
                 if (lm->data_store->chess[dci].base.max_hp > 0.0) {
                     max_hp = lm_round_i64(lm->data_store->chess[dci].base.max_hp);
                 }
@@ -7234,6 +7462,10 @@ static void emit_prep_scout_unit(ShJsonBuf *jb, const ShLiveMatch *lm, int32_t s
     jbuf_i64(jb, tier);
     JBUF_LIT(jb, ",\"golden\":");
     jbuf_bool(jb, u->star >= 2);
+    if (!is_item && skill_idx >= 0) {
+        JBUF_LIT(jb, ",\"skillIndex\":");
+        jbuf_i64(jb, skill_idx);
+    }
     JBUF_LIT(jb, ",\"spine\":");
     jbuf_str(jb, spine);
     JBUF_LIT(jb, ",\"avatar\":");
@@ -7362,7 +7594,12 @@ size_t sh_live_match_emit_result_json(const ShLiveMatch *lm, char *buf, size_t c
     JBUF_LIT(&jb, ",\"reason\":");
     jbuf_str(&jb, lm->victory ? "victory" : "defeat");
     JBUF_LIT(&jb, ",\"teamLp\":");
-    jbuf_i64(&jb, lm->team_lp);
+    if (lm->boss_round > 0 && lm->round >= lm->boss_round) jbuf_i64(&jb, lm->team_lp);
+    else JBUF_LIT(&jb, "null");
+    if (lm->is_test) {
+        JBUF_LIT(&jb, ",\"test\":true,\"testActions\":");
+        jbuf_u64(&jb, lm->test_actions);
+    }
     JBUF_LIT(&jb, ",\"sharedBossHp\":");
     jbuf_i64(&jb, lm_round_i64(lm->shared_boss_hp));
     JBUF_LIT(&jb, ",\"modeId\":");
@@ -7448,6 +7685,12 @@ size_t sh_live_match_emit_result_json(const ShLiveMatch *lm, char *buf, size_t c
             first_u = false;
             char cid_tmp[32];
             const char *cid_str = resolve_chess_id_str(lm, u->chess_idx, cid_tmp);
+            if (u->star >= 2 && lm->data_store && cid_str && cid_str[0]) {
+                int32_t dci = sh_data_find_chess(lm->data_store, cid_str);
+                if (dci >= 0 && lm->data_store->chess[dci].golden_id[0] != '\0') {
+                    cid_str = lm->data_store->chess[dci].golden_id;
+                }
+            }
             int32_t tier = (cat && u->chess_idx >= 0 && u->chess_idx < cat->num_chess)
                                ? (int32_t)cat->chess[u->chess_idx].tier
                                : 1;
@@ -7972,8 +8215,8 @@ static void emit_battle_frames(ShLiveMatch *lm, int32_t seat, ShBattle *b,
     if (!ensure_emit_buf(lm, SH_LIVE_EMIT_INIT_CAP)) return;
 
     ShLiveSeat *ls = &lm->seats[seat];
-    char fid[32];
-    format_seat_field_id(fid, seat);
+    char fid[64];
+    format_seat_field_id(fid, lm, seat);
     char bid[64];
     format_battle_id_str(bid, lm, seat);
 
@@ -8025,12 +8268,77 @@ static void emit_battle_frames(ShLiveMatch *lm, int32_t seat, ShBattle *b,
     }
 
     if (emit_dmg || force_final) {
-        emit_match_damage_frame(lm, force_final || b->finished, emit_fn, emit_ctx);
+        bool all_finished = true;
+        for (int32_t s = 0; s < lm->match.num_players; s++) {
+            if (lm->battles[s] && !lm->battles[s]->finished) {
+                all_finished = false;
+                break;
+            }
+        }
+        emit_match_damage_frame(lm, all_finished, emit_fn, emit_ctx);
     }
 
     ShEventRing *ev_ring = (seat >= 0 && seat < SH_MAX_PLAYER_CAPACITY && lm->seat_events[seat])
                                ? lm->seat_events[seat]
                                : &lm->events;
+    /* Diff status flags & attack interval to emit ['status', id, key, 1|0] and ['rate', id, iv] */
+    if (seat >= 0 && seat < SH_MAX_PLAYER_CAPACITY && lm->seat_vis[seat] && ev_ring) {
+        static const struct { uint64_t flag; uint8_t st_id; } kVisStatuses[] = {
+            { SH_FLAG_STUN,         SH_STATUS_STUN },
+            { SH_FLAG_FREEZE,       SH_STATUS_FREEZE },
+            { SH_FLAG_COLD,         SH_STATUS_COLD },
+            { SH_FLAG_SLEEP,        SH_STATUS_SLEEP },
+            { SH_FLAG_BIND,         SH_STATUS_BIND },
+            { SH_FLAG_SILENCE,      SH_STATUS_SILENCE },
+            { SH_FLAG_FEAR,         SH_STATUS_FEAR },
+            { SH_FLAG_TREMBLE,      SH_STATUS_TREMBLE },
+            { SH_FLAG_DISARM,       SH_STATUS_DISARM },
+            { SH_FLAG_TAUNT,        SH_STATUS_TAUNT },
+            { SH_FLAG_LEVITATE,     SH_STATUS_LEVITATE },
+            { SH_FLAG_CAMOU,        SH_STATUS_CAMOU },
+            { SH_FLAG_STEALTH,      SH_STATUS_STEALTH },
+            { SH_FLAG_INVULNERABLE, SH_STATUS_INVULNERABLE },
+        };
+        LmSeatVisCache *vc = (LmSeatVisCache *)lm->seat_vis[seat];
+        int32_t uc = b->unit_count < 256 ? b->unit_count : 256;
+        for (int32_t ui = 0; ui < uc; ui++) {
+            const ShUnit *u = &b->units[ui];
+            uint64_t cur_f = (u->alive && u->deployed && u->has_stats) ? u->s.flags : 0u;
+            double cur_iv = (u->alive && u->deployed && u->has_stats && u->s.interval > 0.05) ? u->s.interval : 0.0;
+            if (vc->unit_ids[ui] != u->id) {
+                vc->unit_ids[ui] = u->id;
+                vc->unit_flags[ui] = cur_f;
+                vc->unit_iv[ui] = cur_iv;
+                if (cur_f != 0u) {
+                    for (size_t si = 0u; si < sizeof(kVisStatuses) / sizeof(kVisStatuses[0]); si++) {
+                        if (cur_f & kVisStatuses[si].flag) {
+                            sh_ev_push_status(ev_ring, u->id, kVisStatuses[si].st_id, 1.0);
+                        }
+                    }
+                }
+                continue;
+            }
+            uint64_t diff = vc->unit_flags[ui] ^ cur_f;
+            if (diff != 0u) {
+                for (size_t si = 0u; si < sizeof(kVisStatuses) / sizeof(kVisStatuses[0]); si++) {
+                    if (diff & kVisStatuses[si].flag) {
+                        bool on = (cur_f & kVisStatuses[si].flag) != 0u;
+                        sh_ev_push_status(ev_ring, u->id, kVisStatuses[si].st_id, on ? 1.0 : 0.0);
+                    }
+                }
+                vc->unit_flags[ui] = cur_f;
+            }
+            if (cur_iv > 0.05) {
+                double prev_iv = vc->unit_iv[ui];
+                if (prev_iv > 0.05 && fabs(cur_iv - prev_iv) > prev_iv * 0.03) {
+                    sh_ev_push_rate(ev_ring, u->id, cur_iv);
+                    vc->unit_iv[ui] = cur_iv;
+                } else if (prev_iv <= 0.05) {
+                    vc->unit_iv[ui] = cur_iv;
+                }
+            }
+        }
+    }
     if (ev_ring->count > 0u) {
         size_t len = sh_wire_emit_events(ev_ring, fid, b->time,
                                          lm->emit_buf, lm->emit_buf_cap);
@@ -8179,21 +8487,9 @@ static void step_combat_phase(ShLiveMatch *lm, int64_t now_ms,
             ShLiveSeat *ls = &lm->seats[s];
             if (!b) continue;
 
-            /* Record kill/leak combat events into ring */
-            if (b->killed > ls->prev_killed) {
-                int32_t dk = b->killed - ls->prev_killed;
-                for (int32_t k = 0; k < dk && k < 16; k++) {
-                    sh_ev_push_die(&lm->events, 1000 + ls->prev_killed + k, 1);
-                }
-                ls->prev_killed = b->killed;
-            }
-            if (b->leaked_count > ls->prev_leaked) {
-                int32_t dl = b->leaked_count - ls->prev_leaked;
-                for (int32_t k = 0; k < dl && k < 16; k++) {
-                    sh_ev_push_leak(&lm->events, 2000 + ls->prev_leaked + k, 1);
-                }
-                ls->prev_leaked = b->leaked_count;
-            }
+            /* Sync kill/leak counters (real per-unit die/leak tuples are pushed by battle hooks) */
+            if (b->killed > ls->prev_killed) ls->prev_killed = b->killed;
+            if (b->leaked_count > ls->prev_leaked) ls->prev_leaked = b->leaked_count;
 
             bool just_finished = b->finished && !ls->battle_done;
             if (just_finished) {

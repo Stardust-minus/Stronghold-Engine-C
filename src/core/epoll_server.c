@@ -1319,7 +1319,12 @@ static void conn_close(ShServer *srv, int32_t idx) {
         const ShSession *s = sh_lobby_get_session(srv->lobby, sidx);
         if (s) {
             int32_t ridx = s->room_idx;
-            if (ridx >= 0) {
+            bool gn_spec = (srv->cfg.role == SH_ROLE_GAME_NODE && s->is_spectator);
+            if (gn_spec) {
+                bool rdisp = false;
+                if (ridx >= 0) (void)sh_lobby_leave_room(srv->lobby, sidx, now_ms, &rdisp);
+                sh_lobby_unregister_session(srv->lobby, sidx, now_ms);
+            } else if (ridx >= 0) {
                 if ((uint32_t)ridx < srv->room_match_cap && srv->room_matches[ridx].lm) {
                     ShRoomMatch *rm = &srv->room_matches[ridx];
                     for (int32_t ms = 0; ms < rm->seat_count; ms++) {
@@ -3185,7 +3190,7 @@ static void srv_emit_match_receipts(ShServer *srv, ShRoomMatch *rm, int64_t now_
         srv->rc_issued_cnt++;
 
         char msg[SH_RECEIPT_MAX_LEN + 64u];
-        int mn = snprintf(msg, sizeof(msg), "{\"t\":\"m.receipt\",\"receipt\":\"%s\"}", rc_tok);
+        int mn = snprintf(msg, sizeof(msg), "{\"t\":\"m.receipt\",\"rc\":\"%s\"}", rc_tok);
         if (mn > 0 && (size_t)mn < sizeof(msg)) {
             (void)sh_server_send_text(srv, c->conn_id, msg, (size_t)mn, false);
         }
@@ -3220,9 +3225,43 @@ static void rm_spec_set_watch_seat(ShRoomMatch *rm, int32_t sidx, int32_t seat) 
     }
 }
 
-static void room_match_dispose(ShServer *srv, int32_t room_idx) {
+static void room_match_dispose_ex(ShServer *srv, int32_t room_idx, int32_t skip_unbind_cidx) {
     if (!srv || room_idx < 0 || (uint32_t)room_idx >= srv->room_match_cap) return;
     ShRoomMatch *rm = &srv->room_matches[room_idx];
+    if (rm->remote_match) {
+        uint32_t ended_mid = rm->remote_match_id;
+        if (rm->remote_node_idx >= 0 && (uint32_t)rm->remote_node_idx < srv->game_node_count) {
+            if (srv->game_nodes[rm->remote_node_idx].active_matches > 0u) {
+                srv->game_nodes[rm->remote_node_idx].active_matches--;
+            }
+        }
+        if (srv->remote_matches > 0u) srv->remote_matches--;
+        if (srv->active_matches > 0u) srv->active_matches--;
+        for (int32_t ms = 0; ms < rm->seat_count && ms < SH_MAX_PLAYER_CAPACITY; ms++) {
+            int32_t ss = rm->seat_sessions[ms];
+            if (ss >= 0 && (uint32_t)ss < srv->session_map_cap) {
+                int32_t cidx = srv->session_to_conn[ss];
+                if (cidx >= 0 && cidx != skip_unbind_cidx && srv->conns[cidx].active) {
+                    srv_coord_send_unbind_to_conn(srv, cidx, ended_mid);
+                }
+            }
+        }
+        const ShRoom *dr = sh_lobby_get_room(srv->lobby, room_idx);
+        if (dr) {
+            uint32_t spc = 0u;
+            const ShSpectator *sps = sh_lobby_room_spectators(dr, &spc);
+            for (uint32_t i = 0u; i < spc; i++) {
+                int32_t ss = sps[i].session_idx;
+                if (ss >= 0 && (uint32_t)ss < srv->session_map_cap) {
+                    int32_t cidx = srv->session_to_conn[ss];
+                    if (cidx >= 0 && cidx != skip_unbind_cidx && srv->conns[cidx].active) {
+                        srv_coord_send_unbind_to_conn(srv, cidx, ended_mid);
+                    }
+                }
+            }
+        }
+        memset(rm, 0, sizeof(*rm));
+    }
     if (rm->lm) {
         sh_live_match_destroy(rm->lm);
         rm->lm = NULL;
@@ -3239,6 +3278,10 @@ static void room_match_dispose(ShServer *srv, int32_t room_idx) {
     }
     rm->last_cp_phase = SH_PHASE_ENDED;
     rm->last_cp_round = -1;
+}
+
+static void room_match_dispose(ShServer *srv, int32_t room_idx) {
+    room_match_dispose_ex(srv, room_idx, -1);
 }
 
 static void room_match_finish(ShServer *srv, int32_t room_idx, int64_t now_ms) {
@@ -3310,10 +3353,19 @@ static void room_match_finish(ShServer *srv, int32_t room_idx, int64_t now_ms) {
     broadcast_room_state(srv, room_idx, now_ms);
     if (need_gn_notify) {
         srv_gamenode_notify_ended(srv, notify_code, notify_mid);
-        /* Release temporary synthetic sessions & room on game-node so room slots never leak */
+        /* Release temporary synthetic sessions & detach/unbind game sockets so slots never leak */
         for (int32_t ci = 0; ci < gn_cleanup_cnt; ci++) {
             int32_t cs = gn_cleanup_sessions[ci];
             if (cs >= 0 && (uint32_t)cs < srv->session_map_cap) {
+                int32_t cidx = srv->session_to_conn[cs];
+                if (cidx >= 0 && (uint32_t)cidx < srv->max_conns && srv->conns[cidx].active) {
+                    static const char unbind_msg[] = "{\"t\":\"_cluster.unbind\"}";
+                    (void)conn_send_ws_frame(srv, cidx, SH_WS_OP_TEXT,
+                                             (const uint8_t *)unbind_msg, sizeof(unbind_msg) - 1u, false);
+                    srv->conns[cidx].session_idx = -1;
+                    srv->conns[cidx].session_id = 0u;
+                    srv->conns[cidx].close_after_tx = true;
+                }
                 srv->session_to_conn[cs] = -1;
             }
             sh_lobby_unregister_session(srv->lobby, cs, now_ms);
@@ -3366,7 +3418,9 @@ static void match_emit_cb_impl(
     if (msg_type && strcmp(msg_type, "b.start") == 0) return;
 
     bool droppable = (msg_type && strcmp(msg_type, "b.snap") == 0);
-    bool is_private = (msg_type && strcmp(msg_type, "m.private") == 0);
+    bool is_private = (msg_type && (strcmp(msg_type, "m.private") == 0 ||
+                                    strcmp(msg_type, "m.peek") == 0 ||
+                                    strcmp(msg_type, "m.unitStats") == 0));
 
     uint32_t targets[SH_LOBBY_MAX_SEATS + 64u];
     uint32_t tcount = 0u;
@@ -4033,6 +4087,9 @@ static void handle_ws_text(
                              (rinsp.type_ptr[0] == 'g' || rinsp.type_ptr[0] == 'b') &&
                              rinsp.type_ptr[1] == '.') ||
                             type_eq(&rinsp, "ping") ||
+                            type_eq(&rinsp, "state.resync") ||
+                            type_eq(&rinsp, "room.aiRequest") ||
+                            type_eq(&rinsp, "room.aiVote") ||
                             type_eq(&rinsp, "room.rerollSetup") ||
                             type_eq(&rinsp, "room.cancelReroll"));
         bool is_dual_sync = rinsp.valid_object && rinsp.has_type &&
@@ -4379,6 +4436,35 @@ static void handle_ws_text(
                 if (flen > 0u && flen < srv->json_tmp_cap) {
                     (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, flen, false);
                 }
+                /* Emit immediate b.snap so paused solo matches / F5 reconnects render unit positions right away */
+                char fid[64];
+                snprintf(fid, sizeof(fid), "n:%s", matched_rm->lm->player_ids[ws]);
+                size_t slen = sh_wire_emit_snap(matched_rm->lm->battles[ws], fid, srv->json_tmp, srv->json_tmp_cap);
+                if (slen >= srv->json_tmp_cap && json_tmp_ensure(srv, slen + 1u)) {
+                    slen = sh_wire_emit_snap(matched_rm->lm->battles[ws], fid, srv->json_tmp, srv->json_tmp_cap);
+                }
+                if (slen > 0u && slen < srv->json_tmp_cap) {
+                    (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, slen, false);
+                }
+            }
+        } else if (matched_rm->lm->phase == SH_PHASE_PREP) {
+            int32_t ws = matched_rm->lm->seats[matched_seat].watch_seat;
+            if (ws >= 0 && ws < matched_rm->lm->match.num_players && ws != matched_seat) {
+                size_t flen = sh_live_match_emit_prep_field_json(matched_rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
+                if (flen >= srv->json_tmp_cap && json_tmp_ensure(srv, flen + 1u)) {
+                    flen = sh_live_match_emit_prep_field_json(matched_rm->lm, ws, srv->json_tmp, srv->json_tmp_cap);
+                }
+                if (flen > 0u && flen < srv->json_tmp_cap) {
+                    (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, flen, false);
+                }
+            }
+        } else if (matched_rm->lm->phase == SH_PHASE_RESULT || matched_rm->lm->phase == SH_PHASE_ENDED) {
+            size_t rlen = sh_live_match_emit_result_json(matched_rm->lm, srv->json_tmp, srv->json_tmp_cap);
+            if (rlen >= srv->json_tmp_cap && json_tmp_ensure(srv, rlen + 1u)) {
+                rlen = sh_live_match_emit_result_json(matched_rm->lm, srv->json_tmp, srv->json_tmp_cap);
+            }
+            if (rlen > 0u && rlen < srv->json_tmp_cap) {
+                (void)sh_server_send_text(srv, c->conn_id, srv->json_tmp, rlen, false);
             }
         }
         return;
@@ -4400,9 +4486,11 @@ static void handle_ws_text(
             snprintf(name, sizeof(name), "%s", pid);
         }
         int64_t sd_num = 0;
-        if (js_get_bool(payload, payload_len, "stateDelta", &want_delta)) {
+        if (js_get_bool(payload, payload_len, "stateDelta", &want_delta) ||
+            js_get_bool(payload, payload_len, "delta", &want_delta)) {
             /* boolean opt-in */
-        } else if (js_get_i64(payload, payload_len, "stateDelta", &sd_num)) {
+        } else if (js_get_i64(payload, payload_len, "stateDelta", &sd_num) ||
+                   js_get_i64(payload, payload_len, "delta", &sd_num)) {
             want_delta = (sd_num >= 1);
         }
 
@@ -4477,7 +4565,7 @@ static void handle_ws_text(
                     }
                 }
                 if (old_cidx >= 0 && old_cidx != idx && (uint32_t)old_cidx < srv->max_conns &&
-                    srv->conns[old_cidx].fd >= 0 && srv->conns[old_cidx].session_idx == (int32_t)si) {
+                    srv->conns[old_cidx].active && srv->conns[old_cidx].session_idx == (int32_t)si) {
                     srv->conns[old_cidx].session_idx = -1;
                     srv->conns[old_cidx].session_id = 0u;
                     conn_send_ws_close(srv, old_cidx, 4001u, "replaced");
@@ -4750,16 +4838,17 @@ static void handle_ws_text(
                 size_t ve = js_skip_value(codes_v, codes_len, p);
                 if (ve == SIZE_MAX) break;
                 char item[SH_RECEIPT_MAX_LEN + 16u];
+                int ok_v = 0;
                 if (js_unescape_string(codes_v + p, ve - p, item, sizeof(item))) {
                     size_t ilen = strlen(item);
                     if (sh_receipt_verify(&srv->rc_ring, item, ilen, now_ms, NULL)) {
-                        int an = snprintf(out + pos, sizeof(out) - pos, "%s\"%s\"",
-                                          first ? "" : ",", item);
-                        if (an > 0 && pos + (size_t)an + 4u < sizeof(out)) {
-                            pos += (size_t)an;
-                            first = false;
-                        }
+                        ok_v = 1;
                     }
+                }
+                int an = snprintf(out + pos, sizeof(out) - pos, "%s%d", first ? "" : ",", ok_v);
+                if (an > 0 && pos + (size_t)an + 4u < sizeof(out)) {
+                    pos += (size_t)an;
+                    first = false;
                 }
                 p = js_skip_ws(codes_v, codes_len, ve);
                 if (p < codes_len && codes_v[p] == ',') p = js_skip_ws(codes_v, codes_len, p + 1u);
@@ -5149,17 +5238,17 @@ static void handle_ws_text(
         int16_t ax = next.art_x, ay = next.art_y, az = next.art_zoom;
         if (js_find_field(payload, payload_len, "artX", &fv, &fl)) {
             int64_t v = 0;
-            if (!js_parse_i64(fv, fl, &v) || v < -1 || v > 100) { send_err_json(srv, idx, "BAD_MSG", "invalid artX", &insp); return; }
+            if (!js_parse_i64(fv, fl, &v) || v < -1 || v > 1000) { send_err_json(srv, idx, "BAD_MSG", "invalid artX", &insp); return; }
             ax = (int16_t)v; any_art = true;
         }
         if (js_find_field(payload, payload_len, "artY", &fv, &fl)) {
             int64_t v = 0;
-            if (!js_parse_i64(fv, fl, &v) || v < -1 || v > 100) { send_err_json(srv, idx, "BAD_MSG", "invalid artY", &insp); return; }
+            if (!js_parse_i64(fv, fl, &v) || v < -1 || v > 1000) { send_err_json(srv, idx, "BAD_MSG", "invalid artY", &insp); return; }
             ay = (int16_t)v; any_art = true;
         }
         if (js_find_field(payload, payload_len, "artZoom", &fv, &fl)) {
             int64_t v = 0;
-            if (!js_parse_i64(fv, fl, &v) || (v != -1 && (v < 100 || v > 400))) { send_err_json(srv, idx, "BAD_MSG", "invalid artZoom", &insp); return; }
+            if (!js_parse_i64(fv, fl, &v) || (v != -1 && (v < 100 || v > 2500))) { send_err_json(srv, idx, "BAD_MSG", "invalid artZoom", &insp); return; }
             az = (int16_t)v; any_art = true;
         }
         if (any_art) {
@@ -5168,7 +5257,7 @@ static void handle_ws_text(
         }
         if (js_find_field(payload, payload_len, "trophies", &fv, &fl)) {
             int64_t v = 0;
-            if (!js_parse_i64(fv, fl, &v) || v < 0 || v > 999999) { send_err_json(srv, idx, "BAD_MSG", "invalid trophies", &insp); return; }
+            if (!js_parse_i64(fv, fl, &v) || v < 0 || v > 1000000) { send_err_json(srv, idx, "BAD_MSG", "invalid trophies", &insp); return; }
             next.trophies = (uint32_t)v;
         }
         if (!next.bg[0]) { next.bg_x = -1; next.bg_y = -1; next.bg_zoom = -1; }
@@ -5421,8 +5510,13 @@ static void handle_ws_text(
             return;
         }
         if (disposed && prev_room >= 0) {
-            room_match_dispose(srv, prev_room);
+            room_match_dispose_ex(srv, prev_room, nook ? idx : -1);
         } else if (!disposed && prev_room >= 0) {
+            if (!nook && srv->cfg.role == SH_ROLE_COORDINATOR &&
+                (uint32_t)prev_room < srv->room_match_cap &&
+                srv->room_matches[prev_room].remote_match) {
+                srv_coord_send_unbind_to_conn(srv, idx, srv->room_matches[prev_room].remote_match_id);
+            }
             const ShRoom *lr = sh_lobby_get_room(srv->lobby, prev_room);
             bool voided = (lr && lr->version_vote_voided);
             if (voided) ((ShRoom *)lr)->version_vote_voided = 0u;
@@ -5998,6 +6092,9 @@ static void handle_ws_text(
         if (rem_sidx >= 0 && (uint32_t)rem_sidx < srv->session_map_cap) {
             int32_t rcidx = srv->session_to_conn[rem_sidx];
             if (rcidx >= 0 && srv->conns[rcidx].active && srv->conns[rcidx].state == SH_CONN_WS) {
+                if (srv->cfg.role == SH_ROLE_COORDINATOR) {
+                    srv_coord_send_unbind_to_conn(srv, rcidx, 0u);
+                }
                 static const char closed_msg[] = "{\"t\":\"room.closed\",\"reason\":\"kicked\"}";
                 (void)conn_send_ws_frame(srv, rcidx, SH_WS_OP_TEXT,
                                          (const uint8_t *)closed_msg, sizeof(closed_msg) - 1u, false);
@@ -6455,10 +6552,23 @@ static void handle_ws_text(
         lcfg.mode_id = (r->mode_id[0] != '\0')
                            ? r->mode_id
                            : sh_lobby_mode_id(r->mode, r->difficulty);
-        /* Official round count by difficulty (FUNNY=9, NORMAL/HARD/ABYSS=14) */
-        lcfg.max_rounds = (r->difficulty == SH_DIFF_FUNNY) ? 9 : 14;
-        lcfg.boss_round = lcfg.max_rounds;
-        lcfg.hidden_round = (r->difficulty == SH_DIFF_FUNNY) ? 0 : (lcfg.max_rounds + 1);
+        /* Official round count by mode/version (mode_multi_funny & act1 single_funny = 14; act3 single has no hidden) */
+        {
+            const char *vs = r->version_str[0] ? r->version_str : SH_DEFAULT_VERSION_ID;
+            bool is_act1 = (strncmp(vs, "act1autochess", 13u) == 0);
+            bool is_act3 = (strncmp(vs, "act3autochess", 13u) == 0);
+            if (r->difficulty == SH_DIFF_FUNNY && r->mode == SH_ROOM_SOLO && !is_act1) {
+                lcfg.max_rounds = 9;
+            } else {
+                lcfg.max_rounds = 14;
+            }
+            lcfg.boss_round = lcfg.max_rounds;
+            if (r->difficulty == SH_DIFF_FUNNY || (is_act3 && r->mode == SH_ROOM_SOLO)) {
+                lcfg.hidden_round = 0;
+            } else {
+                lcfg.hidden_round = lcfg.max_rounds + 1;
+            }
+        }
         if (r->mode == SH_ROOM_SOLO && r->solo_unlimited) {
             lcfg.prep_ms = 86400000;
         } else if (srv->cfg.timer_scale > 0.0 && srv->cfg.timer_scale != 1.0) {
@@ -6713,11 +6823,18 @@ static void handle_ws_text(
                        (rm->lm->phase == SH_PHASE_RESULT && rm->lm->result_emitted))) {
             room_match_finish(srv, room_idx, now_ms);
         }
-        if (type_eq(&insp, "g.leave") && srv->cfg.role == SH_ROLE_GAME_NODE && c->active) {
-            static const char unbind_msg[] = "{\"t\":\"_cluster.unbind\"}";
-            (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT,
-                                     (const uint8_t *)unbind_msg, sizeof(unbind_msg) - 1u, false);
-            c->close_after_tx = true;
+        if (type_eq(&insp, "g.leave")) {
+            if (srv->cfg.role == SH_ROLE_GAME_NODE && c->active) {
+                static const char unbind_msg[] = "{\"t\":\"_cluster.unbind\"}";
+                (void)conn_send_ws_frame(srv, idx, SH_WS_OP_TEXT,
+                                         (const uint8_t *)unbind_msg, sizeof(unbind_msg) - 1u, false);
+                c->close_after_tx = true;
+            } else if (srv->cfg.role == SH_ROLE_STANDALONE && c->session_idx >= 0) {
+                int32_t prev_r = room_idx;
+                bool rdisp = false;
+                (void)sh_lobby_leave_room(srv->lobby, c->session_idx, now_ms, &rdisp);
+                if (prev_r >= 0 && !rdisp) broadcast_room_state(srv, prev_r, now_ms);
+            }
         }
         return;
     }
@@ -7084,6 +7201,18 @@ static void handle_ws_text(
                            (size_t)off->enemy_hp_plan_len * sizeof(ShEnemyHpSeg));
                 }
                 opts.version_hash = off->version_hash;
+                static const char *const kOfficialVerIds[] = {
+                    "act1autochess", "act1autochess@V1_1",
+                    "act2autochess", "act2autochess@V2_1",
+                    "act3autochess@V3_1"
+                };
+                for (size_t vi = 0u; vi < sizeof(kOfficialVerIds) / sizeof(kOfficialVerIds[0]); vi++) {
+                    const char *vid = kOfficialVerIds[vi];
+                    if (srv_fnv1a_32(vid, strlen(vid)) == off->version_hash) {
+                        opts.version_str = vid;
+                        break;
+                    }
+                }
                 char off_exp_j[512];
                 sh_lobby_format_experimental_json(
                     off->exp_flags, SH_ROOM_COOP, off_req,
@@ -7766,6 +7895,9 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
                             srv_ingress_handle_bind(srv, cidx, dec.data_ptr, dec.data_len);
                         } else if (cinsp.valid_object && cinsp.has_type && type_eq(&cinsp, "_cluster.unbind")) {
                             srv_ingress_handle_unbind(srv, cidx);
+                        } else if (cinsp.valid_object && cinsp.has_type && type_eq(&cinsp, "pong") &&
+                                   srv->conns[cidx].game_conn_idx >= 0) {
+                            /* Suppress late coordinator pong while bound to a game-node */
                         } else {
                             (void)sh_server_send_text(
                                 srv, dec.conn_id, (const char *)dec.data_ptr, dec.data_len, false);
@@ -7808,8 +7940,9 @@ static void conn_process_ws(ShServer *srv, int32_t idx) {
                     bool internal_ctrl = ginsp.valid_object && ginsp.has_type &&
                                          (type_eq(&ginsp, "cluster.bound") || type_eq(&ginsp, "cluster.started"));
                     if (!internal_ctrl) {
+                        bool is_snap = ginsp.valid_object && ginsp.has_type && type_eq(&ginsp, "b.snap");
                         (void)sh_server_send_text(
-                            srv, srv->conns[cidx].conn_id, (const char *)mut_payload, plen, false);
+                            srv, srv->conns[cidx].conn_id, (const char *)mut_payload, plen, is_snap);
                     }
                 }
             }
@@ -8655,6 +8788,22 @@ static void srv_handle_cluster_rpc(
                         }
                     }
                 }
+                {
+                    const ShRoom *er = sh_lobby_get_room(srv->lobby, (int32_t)ridx);
+                    if (er) {
+                        uint32_t spc = 0u;
+                        const ShSpectator *sps = sh_lobby_room_spectators(er, &spc);
+                        for (uint32_t si = 0u; si < spc; si++) {
+                            int32_t ss = sps[si].session_idx;
+                            if (ss >= 0 && (uint32_t)ss < srv->session_map_cap) {
+                                int32_t cidx = srv->session_to_conn[ss];
+                                if (cidx >= 0 && srv->conns[cidx].active) {
+                                    srv_coord_send_unbind_to_conn(srv, cidx, ended_mid);
+                                }
+                            }
+                        }
+                    }
+                }
                 memset(rm, 0, sizeof(*rm));
                 (void)sh_lobby_end_match(srv->lobby, (int32_t)ridx, now_ms);
                 broadcast_room_state(srv, (int32_t)ridx, now_ms);
@@ -9068,9 +9217,22 @@ static void srv_handle_cluster_prepare(
     lcfg.mode_id = (r->mode_id[0] != '\0')
                        ? r->mode_id
                        : sh_lobby_mode_id(r->mode, r->difficulty);
-    lcfg.max_rounds = (r->difficulty == SH_DIFF_FUNNY) ? 9 : 14;
-    lcfg.boss_round = lcfg.max_rounds;
-    lcfg.hidden_round = (r->difficulty == SH_DIFF_FUNNY) ? 0 : (lcfg.max_rounds + 1);
+    {
+        const char *vs = r->version_str[0] ? r->version_str : SH_DEFAULT_VERSION_ID;
+        bool is_act1 = (strncmp(vs, "act1autochess", 13u) == 0);
+        bool is_act3 = (strncmp(vs, "act3autochess", 13u) == 0);
+        if (r->difficulty == SH_DIFF_FUNNY && r->mode == SH_ROOM_SOLO && !is_act1) {
+            lcfg.max_rounds = 9;
+        } else {
+            lcfg.max_rounds = 14;
+        }
+        lcfg.boss_round = lcfg.max_rounds;
+        if (r->difficulty == SH_DIFF_FUNNY || (is_act3 && r->mode == SH_ROOM_SOLO)) {
+            lcfg.hidden_round = 0;
+        } else {
+            lcfg.hidden_round = lcfg.max_rounds + 1;
+        }
+    }
     double prep_ts = srv->cfg.timer_scale;
     const uint8_t *tsv = NULL;
     size_t tsl = 0u;
@@ -10611,6 +10773,14 @@ static void srv_on_timer_tick(ShServer *srv) {
     srv_perf_sample(srv, now_ms, false);
     if (srv->cfg.role == SH_ROLE_GAME_NODE) {
         srv_gamenode_push_telemetry(srv, now_ms);
+    } else if (srv->cfg.role == SH_ROLE_COORDINATOR) {
+        for (uint32_t gi = 0u; gi < srv->game_node_count; gi++) {
+            ShClusterNode *gn = &srv->game_nodes[gi];
+            if (gn->has_telemetry && gn->healthy &&
+                (now_ms - gn->telemetry_at_ms) > SH_SRV_TELEMETRY_STALE_MS) {
+                gn->healthy = false;
+            }
+        }
     }
     if (srv->has_online_limit) {
         srv_sync_maintenance(srv, now_ms, false);

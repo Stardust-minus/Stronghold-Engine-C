@@ -456,8 +456,8 @@ SH_API bool sh_net_is_heavy_type(const uint8_t *type, size_t len);
 #define SH_NET_RATE_PER_SEC       40u
 #define SH_NET_RATE_BURST         40u
 #define SH_NET_ABUSE_DROPS_PER_SEC 400u
-#define SH_NET_HEAVY_PER_SEC       2u
-#define SH_NET_HEAVY_BURST         6u
+#define SH_NET_HEAVY_PER_SEC       6u
+#define SH_NET_HEAVY_BURST        24u
 
 #define SH_RL_FLAG_ABUSE_CLOSED   0x0001u
 

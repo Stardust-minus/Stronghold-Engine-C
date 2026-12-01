@@ -77,10 +77,13 @@ typedef struct ShHookCtx {
     bool entered;
     bool initial;
     bool cancelled;
+    bool visual_attack;
     int32_t source_slot;
     int32_t target_slot;
     int32_t credit_slot;
     int32_t unit_slot;
+    const int32_t *targets;
+    int32_t target_count;
     double amount;
     double mul;
     ShDmgType dmg_type;
@@ -106,10 +109,13 @@ static inline void sh_hook_ctx_init(ShHookCtx *ctx) {
     ctx->entered = false;
     ctx->initial = false;
     ctx->cancelled = false;
+    ctx->visual_attack = false;
     ctx->source_slot = -1;
     ctx->target_slot = -1;
     ctx->credit_slot = -1;
     ctx->unit_slot = -1;
+    ctx->targets = NULL;
+    ctx->target_count = 0;
     ctx->amount = 0.0;
     ctx->mul = 1.0;
     ctx->dmg_type = SH_DMG_PHYS;

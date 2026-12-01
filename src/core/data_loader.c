@@ -1993,6 +1993,25 @@ static bool load_chess(const char *dir, ShDataStore *ds,
             parse_bb_object(&a, jobj_get(&a, tr_idx, "bb"), ch->bb, &ch->bb_count);
         }
 
+        /* Official projectile key & 0-based equipped skillIndex for renderer parity */
+        const char *proj_s = jstr(&a, jobj_get(&a, cval, "projectile"), "");
+        if (proj_s && *proj_s) {
+            copy_cstr(ch->projectile, sizeof(ch->projectile), proj_s);
+        }
+        ch->skill_index = -1;
+        uint32_t sk_obj = jobj_get(&a, cval, "skill");
+        if (sk_obj != UINT32_MAX && jval(&a, sk_obj)->type == SHJ_OBJ) {
+            int32_t ski = jint(&a, jobj_get(&a, sk_obj, "index"), -1);
+            if (ski >= 0 && ski <= 15) ch->skill_index = (int8_t)ski;
+        }
+        if (ch->skill_index < 0) {
+            uint32_t bk_obj = jobj_get(&a, cval, "backup");
+            if (bk_obj != UINT32_MAX && jval(&a, bk_obj)->type == SHJ_OBJ) {
+                int32_t ski = jint(&a, jobj_get(&a, bk_obj, "skillIndex"), -1);
+                if (ski >= 0 && ski <= 15) ch->skill_index = (int8_t)ski;
+            }
+        }
+
         /* Talents blackboard */
         uint32_t tals_idx = jobj_get(&a, cval, "talents");
         const ShJsonVal *talsv = jval(&a, tals_idx);

@@ -716,6 +716,7 @@ static void rt_on_before_attack(ShBattle *b, ShHookCtx *ctx, void *user_ctx) {
             ac.target_slot = ctx->target_slot;
             sh_hooks_emit(b->hooks, b, SH_HOOK_ATTACK, &ac);
         }
+        ctx->visual_attack = true;
         ctx->cancel = true;
     }
 }

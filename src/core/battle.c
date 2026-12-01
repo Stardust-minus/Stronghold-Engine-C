@@ -2634,6 +2634,8 @@ static void update_ally(ShBattle *b, ShTickWorkspace *ws, ShUnit *u, double dt) 
         bac.source_slot = u->slot;
         bac.unit_slot = u->slot;
         bac.target_slot = targets[0];
+        bac.targets = targets;
+        bac.target_count = tn;
         sh_hooks_emit(b->hooks, b, SH_HOOK_BEFORE_ATTACK, &bac);
         if (bac.cancel || bac.prevented || !u->alive) {
             double iv_c = sh_unit_stats_fast(b, u)->interval;

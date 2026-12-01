@@ -1457,12 +1457,12 @@ static void test_browser_ws_boot_protocol(void) {
         ASSERT_STR_CONTAINS(msg, exp_rid, "boot msg echoed rid");
     }
 
-    /* rc.verify returns {"t":"ok","rid":...,"valid":[]} */
+    /* rc.verify returns {"t":"ok","rid":...,"valid":[0|1,...]} in input order */
     ASSERT_TRUE(ws_send_text(&c, "{\"t\":\"rc.verify\",\"rid\":40,\"codes\":[\"abc\"]}"), "send rc.verify");
     ASSERT_TRUE(ws_recv_text_expect(&c, "presence.state", msg, sizeof(msg)), "recv rc.verify ok");
     ASSERT_STR_CONTAINS(msg, "\"t\":\"ok\"", "rc.verify ok");
     ASSERT_STR_CONTAINS(msg, "\"rid\":40", "rc.verify rid");
-    ASSERT_STR_CONTAINS(msg, "\"valid\":[]", "rc.verify valid:[]");
+    ASSERT_STR_CONTAINS(msg, "\"valid\":[0]", "rc.verify valid:[0]");
 
     /* net.q MUST be silently ignored (no reply, no error) -> followed by ping -> next frame is pong */
     ASSERT_TRUE(ws_send_text(&c, "{\"t\":\"net.q\",\"rtt\":18,\"loss\":0}"), "send net.q");
@@ -2449,7 +2449,7 @@ static void test_prod_identity_and_receipts(void) {
             continue;
         }
         if (op == SH_WS_OP_TEXT && strstr(msg, "\"t\":\"m.receipt\"") != NULL) {
-            (void)extract_json_str_field(msg, "receipt", emitted_rc, sizeof(emitted_rc));
+            (void)extract_json_str_field(msg, "rc", emitted_rc, sizeof(emitted_rc));
         }
     }
     ASSERT_TRUE(emitted_rc[0] != '\0' && strncmp(emitted_rc, "rc1.", 4) == 0,

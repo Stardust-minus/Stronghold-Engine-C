@@ -478,7 +478,7 @@ int32_t sh_gd_spawn_ally_into_battle(const ShGameData *gd, ShBattle *b,
  * ========================================================================= */
 
 static inline bool unit_skill_active_ro(const ShBattle *b, const ShUnit *u) {
-    return u->has_skill && u->ally_idx >= 0 && b->ally_ranges &&
+    return u->ally_idx >= 0 && b->ally_ranges &&
            b->ally_ranges[u->ally_idx].skill.active;
 }
 
@@ -493,14 +493,27 @@ uint32_t sh_wire_unit_flags(const ShBattle *b, const ShUnit *u) {
     } else {
         if (u->blocking_count > 0) uf |= SH_UF_BLOCKED;
     }
-    if (f & SH_FLAG_STUN)         uf |= SH_UF_STUNNED;
+    if ((f & SH_FLAG_STUN) && !(f & (SH_FLAG_FREEZE | SH_FLAG_SLEEP))) uf |= SH_UF_STUNNED;
     if (f & SH_FLAG_FREEZE)       uf |= SH_UF_FROZEN;
-    if (((f & (SH_FLAG_STEALTH | SH_FLAG_CAMOU)) != 0u) &&
-        ((f & (SH_FLAG_REVEAL | SH_FLAG_STEALTH_OFF)) == 0u)) {
+    bool has_camou = (f & SH_FLAG_CAMOU) != 0u;
+    bool has_stealth = ((f & SH_FLAG_STEALTH) != 0u) &&
+                       ((f & (SH_FLAG_REVEAL | SH_FLAG_STEALTH_OFF)) == 0u) &&
+                       (u->side != SH_SIDE_ENEMY || u->blocked_by < 0);
+    if (has_camou || has_stealth) {
         uf |= SH_UF_STEALTH;
     }
     if (unit_skill_active_ro(b, u)) uf |= SH_UF_SKILL;
-    if (s && s->shield > 0.0)     uf |= SH_UF_SHIELD;
+    bool has_shield = (s && s->shield > 0.0);
+    if (!has_shield && u->buff_count > 0 && b->buff_pool) {
+        for (int32_t bi = 0; bi < u->buff_count && bi < SH_MAX_BUFFS_PER_UNIT; bi++) {
+            int16_t bid = u->buff_ids[bi];
+            if (bid >= 0 && bid < b->buff_pool_cap && b->buff_pool[bid].shield_hits > 0) {
+                has_shield = true;
+                break;
+            }
+        }
+    }
+    if (has_shield) uf |= SH_UF_SHIELD;
     if (f & SH_FLAG_INVULNERABLE) uf |= SH_UF_INVULN;
     if (f & SH_FLAG_COLD)         uf |= SH_UF_COLD;
     if (f & SH_FLAG_SLEEP)        uf |= SH_UF_SLEEP;
@@ -582,14 +595,38 @@ size_t sh_wire_emit_snap(const ShBattle *b, const char *field_id,
             const ShUnitBase *ub = sh_unit_base_ro(b, u);
             if (ub) max_hp = ub->max_hp;
         }
-        int64_t hp_i  = u->alive ? round_i64_nonneg(u->hp) : 0;
         int64_t mhp_i = round_i64_nonneg(max_hp);
+        if (mhp_i < 1) mhp_i = 1;
+        int64_t hp_i = 0;
+        if (u->alive) {
+            int64_t c_hp = (u->hp > 0.0 && isfinite(u->hp)) ? (int64_t)ceil(u->hp) : 1;
+            if (c_hp < 1) c_hp = 1;
+            if (c_hp > mhp_i) c_hp = mhp_i;
+            hp_i = c_hp;
+        }
 
         double sp = 0.0, sp_max = 0.0;
-        if (u->has_skill && u->ally_idx >= 0 && b->ally_ranges) {
+        if (u->ally_idx >= 0 && b->ally_ranges) {
             const ShSkill *sk = &b->ally_ranges[u->ally_idx].skill;
-            sp = sk->sp;
-            sp_max = sk->sp_cost;
+            sp_max = (sk->sp_cost > 0.0 && isfinite(sk->sp_cost)) ? sk->sp_cost : 0.0;
+            if (sk->active && sp_max > 0.0) {
+                if (sk->ammo_max > 0) {
+                    double frac = (double)sk->ammo_left / (double)sk->ammo_max;
+                    if (frac < 0.0) frac = 0.0;
+                    if (frac > 1.0) frac = 1.0;
+                    sp = sp_max * frac;
+                } else if (sk->duration > 0.0) {
+                    double frac = sk->active_left / sk->duration;
+                    if (frac < 0.0) frac = 0.0;
+                    if (frac > 1.0) frac = 1.0;
+                    sp = sp_max * frac;
+                } else {
+                    sp = sp_max;
+                }
+            } else {
+                sp = (sk->sp > 0.0 && isfinite(sk->sp)) ? sk->sp : 0.0;
+                if (sp_max > 0.0 && sp > sp_max) sp = sp_max;
+            }
         }
 
         uint32_t uf   = sh_wire_unit_flags(b, u);
@@ -683,9 +720,9 @@ size_t sh_wire_emit_snap(const ShBattle *b, const char *field_id,
             buf_char(&w, ',');
             buf_r2(&w, dur);
             BUF_LIT(&w, ",0,");
-            buf_i64(&w, u->home_r);
+            buf_i64(&w, u->body_r >= 0 ? u->body_r : u->home_r);
             buf_char(&w, ',');
-            buf_i64(&w, u->home_c);
+            buf_i64(&w, u->body_c >= 0 ? u->body_c : u->home_c);
             buf_char(&w, ']');
         }
         if (wrote_down) buf_char(&w, ']');
@@ -756,13 +793,14 @@ size_t sh_wire_emit_sync(const ShBattle *b, const char *battle_id,
  * ========================================================================= */
 
 typedef struct OpDmgRow {
-    int32_t slot;
-    int32_t id;
-    int32_t def_id;
-    double  dmg;
-    double  heal;
-    double  taken;
-    int32_t kills;
+    int32_t  slot;
+    int32_t  id;
+    uint32_t uid;
+    int32_t  def_id;
+    double   dmg;
+    double   heal;
+    double   taken;
+    int32_t  kills;
 } OpDmgRow;
 
 static void emit_owner_damage_row(ShBuf *w, const ShBattle *b, int32_t pi,
@@ -786,6 +824,7 @@ static void emit_owner_damage_row(ShBuf *w, const ShBattle *b, int32_t pi,
                 ops[op_count++] = (OpDmgRow){
                     .slot   = slot,
                     .id     = u->id,
+                    .uid    = u->match_uid ? u->match_uid : (uint32_t)u->id,
                     .def_id = u->def_id,
                     .dmg    = u->stat_dmg,
                     .heal   = u->stat_heal,
@@ -892,7 +931,7 @@ static void emit_owner_damage_row(ShBuf *w, const ShBattle *b, int32_t pi,
         BUF_LIT(w, "{\"key\":");
         buf_json_str(w, op_key);
         BUF_LIT(w, ",\"uid\":");
-        buf_i64(w, ops[j].id);
+        buf_u64(w, ops[j].uid);
         BUF_LIT(w, ",\"id\":");
         buf_i64(w, ops[j].id);
         BUF_LIT(w, ",\"defId\":");
@@ -1046,10 +1085,14 @@ static const char *atk_vis_str(uint8_t vis) {
     switch ((ShAtkVisKind)vis) {
         case SH_ATK_VIS_ARROW:      return "arrow";
         case SH_ATK_VIS_ORB:        return "orb";
-        case SH_ATK_VIS_HEAL:       return "heal";
+        case SH_ATK_VIS_BOLT:       return "bolt";
         case SH_ATK_VIS_ENEMY:      return "enemy";
         case SH_ATK_VIS_BEAM:       return "beam";
-        case SH_ATK_VIS_BOLT:       return "bolt";
+        case SH_ATK_VIS_BOMB:       return "bomb";
+        case SH_ATK_VIS_LOB:        return "lob";
+        case SH_ATK_VIS_DRONE:      return "drone";
+        case SH_ATK_VIS_BOOMERANG:  return "boomerang";
+        case SH_ATK_VIS_DRONE_BOMB: return "droneBomb";
         case SH_ATK_VIS_CHAIN:      return "chain";
         case SH_ATK_VIS_CHAIN_HEAL: return "chainHeal";
         case SH_ATK_VIS_NONE:

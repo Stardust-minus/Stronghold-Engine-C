@@ -402,14 +402,14 @@ static void test_commands_and_json_routing(const TestFixture *f) {
     CHECK(send_json(lm, 0, "{\"t\":\"g.buyXp\"}", 1300) == SH_LIVE_OK);
     CHECK(lm->match.players[0].level > lvl_before);
 
-    /* SH_CMD_SHOP_LOCK (single slot) + SH_CMD_SHOP_REFRESH preserves locked slot */
-    int16_t locked_id = lm->match.players[0].shop[0].chess_idx;
+    /* SH_CMD_SHOP_LOCK + manual SH_CMD_SHOP_REFRESH unfreezes shop & rolls fresh cards (official economy.js:299-302) */
     CHECK(send_json(lm, 0, "{\"t\":\"g.shopLock\",\"slot\":0,\"locked\":true}", 1310) == SH_LIVE_OK);
     CHECK(lm->match.players[0].shop[0].locked == 1);
     CHECK(send_json(lm, 0, "{\"t\":\"g.shopRefresh\"}", 1320) == SH_LIVE_OK);
-    CHECK(lm->match.players[0].shop[0].chess_idx == locked_id);
+    CHECK(lm->match.players[0].shop[0].locked == 0);
+    CHECK(lm->match.players[0].shop_frozen == 0);
 
-    /* Unlock full shop */
+    /* Explicit unlock still succeeds cleanly */
     CHECK(send_json(lm, 0, "{\"t\":\"g.shopLock\",\"locked\":false}", 1330) == SH_LIVE_OK);
     CHECK(lm->match.players[0].shop[0].locked == 0);
 
@@ -1078,7 +1078,7 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
     static const char *const B_START_KEYS[] = {
         "\"t\":\"b.start\"",
         "\"battleId\":\"m_601.",
-        "\"fieldId\":\"f0\"",
+        "\"fieldId\":\"n:doc_hero\"",
         "\"kind\":",
         "\"spec\":{\"battleId\":",
         "\"stageId\":\"act1autochess_m01\"",
@@ -1699,10 +1699,8 @@ static void test_setup_visuals_and_extended_commands(const TestFixture *f) {
     snprintf(cbuf, sizeof(cbuf), "{\"t\":\"g.art\",\"itemUid\":%u,\"row\":9,\"col\":5,\"dir\":\"RIGHT\"}", h_items[1]);
     CHECK(send_json(lm, 0, cbuf, 30000120) == SH_LIVE_OK);
 
-    /* Test g.pause, g.peek, g.autoplay, g.unitStats, g.sim, g.revive, g.offer, g.offerRefresh, g.reward */
-    CHECK(send_json(lm, 0, "{\"t\":\"g.pause\",\"on\":true}", 30000130) == SH_LIVE_OK);
-    CHECK(lm->paused == true);
-    CHECK(send_json(lm, 0, "{\"t\":\"g.pause\",\"on\":false}", 30000140) == SH_LIVE_OK);
+    /* Test g.pause (rejected in PREP, allowed in solo COMBAT), g.peek, g.autoplay, g.unitStats, g.sim... */
+    CHECK(send_json(lm, 0, "{\"t\":\"g.pause\",\"on\":true}", 30000130) == SH_LIVE_ERR_WRONG_PHASE);
     CHECK(lm->paused == false);
     CHECK(send_json(lm, 0, "{\"t\":\"g.peek\",\"open\":true}", 30000150) == SH_LIVE_OK);
     CHECK(send_json(lm, 0, "{\"t\":\"g.sim\",\"local\":false}", 30000160) == SH_LIVE_OK);
@@ -1712,9 +1710,13 @@ static void test_setup_visuals_and_extended_commands(const TestFixture *f) {
     CHECK(send_json(lm, 0, "{\"t\":\"g.offerRefresh\",\"offerId\":\"o1\",\"idx\":0}", 30000200) == SH_LIVE_ERR_WRONG_PHASE);
     CHECK(send_json(lm, 0, "{\"t\":\"g.reward\",\"idx\":0}", 30000210) == SH_LIVE_ERR_BAD_TARGET);
 
-    /* Ready -> COMBAT: verify m.field normal rect {9,12,0,10} and enemy defId is enemy_* (never op_*) */
+    /* Ready -> COMBAT: verify g.pause works in solo COMBAT, m.field normal rect {9,12,0,10} */
     CHECK(send_json(lm, 0, "{\"t\":\"g.ready\",\"ready\":true}", 30000220) == SH_LIVE_OK);
     CHECK(lm->phase == SH_PHASE_COMBAT);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.pause\",\"on\":true}", 30000225) == SH_LIVE_OK);
+    CHECK(lm->paused == true);
+    CHECK(send_json(lm, 0, "{\"t\":\"g.pause\",\"on\":false}", 30000230) == SH_LIVE_OK);
+    CHECK(lm->paused == false);
     len = sh_live_match_emit_field_json(lm, 0, buf, sizeof(buf));
     CHECK(len > 0u && json_is_valid(buf, len));
     CHECK(strstr(buf, "\"rect\":{\"r0\":9,\"r1\":12,\"c0\":0,\"c1\":10}") != NULL);

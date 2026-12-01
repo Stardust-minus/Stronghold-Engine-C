@@ -710,17 +710,19 @@ static void test_rate_limiter_32b(void) {
     assert(sh_ratelimit_take(&rl, 10000, false, NULL) == SH_RL_CLOSE_ABUSE);
     assert((rl.flags & SH_RL_FLAG_ABUSE_CLOSED) != 0);
 
-    /* Heavy bucket: 2/s burst 6 */
+    /* Heavy bucket: SH_NET_HEAVY_PER_SEC/s burst SH_NET_HEAVY_BURST */
     sh_ratelimit_init(&rl, 20000, NULL);
-    for (int i = 0; i < 6; i++) {
+    for (uint32_t i = 0; i < SH_NET_HEAVY_BURST; i++) {
         assert(sh_ratelimit_take(&rl, 20000, true, NULL) == SH_RL_ALLOW);
     }
     assert(sh_ratelimit_take(&rl, 20000, true, NULL) == SH_RL_DENY_HEAVY);
-    /* Normal traffic still allowed since general bucket has 33 tokens left */
+    /* Normal traffic still allowed since general bucket has tokens left */
     assert(sh_ratelimit_take(&rl, 20000, false, NULL) == SH_RL_ALLOW);
-    /* After 500 ms -> +1 heavy token refilled */
-    assert(sh_ratelimit_take(&rl, 20500, true, NULL) == SH_RL_ALLOW);
-    assert(sh_ratelimit_take(&rl, 20500, true, NULL) == SH_RL_DENY_HEAVY);
+    /* After 1000 ms -> SH_NET_HEAVY_PER_SEC heavy tokens refilled */
+    for (uint32_t i = 0; i < SH_NET_HEAVY_PER_SEC; i++) {
+        assert(sh_ratelimit_take(&rl, 21000, true, NULL) == SH_RL_ALLOW);
+    }
+    assert(sh_ratelimit_take(&rl, 21000, true, NULL) == SH_RL_DENY_HEAVY);
 
     /* Drop window resets after 1000 ms */
     sh_ratelimit_init(&rl, 30000, NULL);

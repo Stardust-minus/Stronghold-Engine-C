@@ -387,7 +387,7 @@ static void test_flags_anim_and_overflow(void) {
 
     uint32_t uf = sh_wire_unit_flags(b, u0);
     CHECK((uf & SH_UF_BLOCKED) != 0);
-    CHECK((uf & SH_UF_STUNNED) != 0);
+    CHECK((uf & SH_UF_STUNNED) == 0); /* FREEZE/SLEEP suppress redundant STUNNED badge */
     CHECK((uf & SH_UF_FROZEN)  != 0);
     CHECK((uf & SH_UF_STEALTH) != 0);
     CHECK((uf & SH_UF_SKILL)   != 0);
@@ -396,8 +396,13 @@ static void test_flags_anim_and_overflow(void) {
     CHECK((uf & SH_UF_COLD)    != 0);
     CHECK((uf & SH_UF_SLEEP)   != 0);
     CHECK((uf & SH_UF_FLYING)  != 0);
-    CHECK(uf == 1023u);
+    CHECK(uf == (1023u & ~SH_UF_STUNNED));
     CHECK(sh_wire_unit_anim(b, u0) == SH_ANIM_STUN);
+
+    /* Pure STUN (without FREEZE/SLEEP) sets SH_UF_STUNNED */
+    u0->s.flags = SH_FLAG_STUN | SH_FLAG_STEALTH | SH_FLAG_INVULNERABLE | SH_FLAG_COLD;
+    CHECK((sh_wire_unit_flags(b, u0) & SH_UF_STUNNED) != 0);
+    u0->s.flags |= SH_FLAG_FREEZE | SH_FLAG_SLEEP;
 
     /* Revealed stealth clears SH_UF_STEALTH */
     u0->s.flags |= SH_FLAG_REVEAL;

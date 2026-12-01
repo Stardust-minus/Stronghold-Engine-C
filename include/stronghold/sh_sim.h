@@ -235,6 +235,8 @@ typedef struct ShSkill {
     double init_sp;
     double duration;             /* 0 = instant cast */
     double active_left;
+    int32_t ammo_max;            /* mirrored from ShSkillRuntime for wire SP/ammo bar */
+    int32_t ammo_left;
     double op_ready_at;
     double atk_pct_bonus;
     double def_pct_bonus;
@@ -370,6 +372,9 @@ typedef struct ShUnit {
     int16_t swing_targets[SH_MAX_BLOCKING];
 
     int32_t def_id;              /* integer def registry id */
+    uint32_t match_uid;          /* inventory piece uid from ShMatchUnit (0 if enemy/summon) */
+    int8_t skill_index;          /* 0-based equipped skill index, or -1 if unknown */
+    uint8_t proj_vis;            /* ShAtkVisKind from chess.json projectile, or 0 for auto */
     int32_t deploy_seq;
     int32_t aggro_seq;
     int16_t spawn_idx;           /* index into shared_wave/spawns for enemies, or -1 */

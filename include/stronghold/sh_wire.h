@@ -131,12 +131,16 @@ typedef enum ShAtkVisKind {
     SH_ATK_VIS_NONE       = 0,
     SH_ATK_VIS_ARROW      = 1,
     SH_ATK_VIS_ORB        = 2,
-    SH_ATK_VIS_HEAL       = 3,
+    SH_ATK_VIS_BOLT       = 3,
     SH_ATK_VIS_ENEMY      = 4,
     SH_ATK_VIS_BEAM       = 5,
-    SH_ATK_VIS_BOLT       = 6,
-    SH_ATK_VIS_CHAIN      = 7,
-    SH_ATK_VIS_CHAIN_HEAL = 8
+    SH_ATK_VIS_BOMB       = 6,
+    SH_ATK_VIS_LOB        = 7,
+    SH_ATK_VIS_DRONE      = 8,
+    SH_ATK_VIS_BOOMERANG  = 9,
+    SH_ATK_VIS_DRONE_BOMB = 10,
+    SH_ATK_VIS_CHAIN      = 11,
+    SH_ATK_VIS_CHAIN_HEAL = 12
 } ShAtkVisKind;
 
 typedef struct ShEvent {

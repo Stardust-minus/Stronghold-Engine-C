@@ -205,6 +205,8 @@ typedef struct ShChessDef {
     int32_t price;
     int32_t pool_copies;
     bool position_ground;
+    int8_t skill_index;          /* 0-based skill index from skill.index / backup.skillIndex, or -1 */
+    char projectile[24];         /* official projectile key from chess.json (arrow/bolt/orb/bomb/...) */
     ShUnitBase base;
     ShAttackProfile profile;
     ShSkill skill;
