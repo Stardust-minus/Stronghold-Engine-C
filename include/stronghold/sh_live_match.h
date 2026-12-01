@@ -43,16 +43,19 @@ extern "C" {
 #define SH_LIVE_CHECKPOINT_VERSION  UINT32_C(1)
 
 typedef enum ShMatchPhase {
-    SH_PHASE_INFO_CHECK   = 0,
-    SH_PHASE_BAND_DRAFT   = 1,
-    SH_PHASE_SP_DRAFT     = 2,
-    SH_PHASE_ROUND_START  = 3,
-    SH_PHASE_PREP         = 4,
-    SH_PHASE_COMBAT       = 5,
-    SH_PHASE_SETTLE       = 6,
-    SH_PHASE_RESULT       = 7,
-    SH_PHASE_ENDED        = 8,
-    SH_PHASE_CUSTOM_CHECK = 9
+    SH_PHASE_INFO_CHECK    = 0,
+    SH_PHASE_BAND_DRAFT    = 1,
+    SH_PHASE_SP_DRAFT      = 2,
+    SH_PHASE_ROUND_START   = 3,
+    SH_PHASE_PREP          = 4,
+    SH_PHASE_COMBAT        = 5,
+    SH_PHASE_SETTLE        = 6,
+    SH_PHASE_RESULT        = 7,
+    SH_PHASE_ENDED         = 8,
+    SH_PHASE_CUSTOM_CHECK  = 9,
+    SH_PHASE_UNITE         = 10,
+    SH_PHASE_FINAL_ASSAULT = 11,
+    SH_PHASE_HIDDEN_CORE   = 12
 } ShMatchPhase;
 
 /* Forward declarations for full gameplay rules & 1:1 combat subsystems
@@ -109,7 +112,9 @@ typedef enum ShMatchCmdType {
     SH_CMD_BAND_CANCEL  = 39,
     SH_CMD_BAND_SKIP    = 40,
     SH_CMD_BAND_FOCUS   = 41,
-    SH_CMD_BAND_LOCK    = 42
+    SH_CMD_BAND_LOCK    = 42,
+    SH_CMD_KICK_VOTE    = 43,
+    SH_CMD_KICK_BALLOT  = 44
 } ShMatchCmdType;
 
 typedef enum ShLiveErr {
@@ -136,6 +141,11 @@ typedef enum ShLiveErr {
 
 /* Returns canonical wire phase name ("INFO_CHECK", ..., "RESULT", "ENDED"). */
 SH_API const char *sh_phase_name(ShMatchPhase phase);
+
+static inline bool sh_phase_is_combat(ShMatchPhase phase) {
+    return phase == SH_PHASE_COMBAT || phase == SH_PHASE_UNITE ||
+           phase == SH_PHASE_FINAL_ASSAULT || phase == SH_PHASE_HIDDEN_CORE;
+}
 
 /* =========================================================================
  * Callbacks & Command Payload
@@ -226,6 +236,11 @@ typedef struct ShLiveSeat {
     int32_t        emitted_unit_count;
     bool           diy_bring_confirmed;
     char           diy_bring_json[256];
+    bool           offline_takeover;
+    char           revival_unavail_reason[24];
+    int32_t        lp_at_final;
+    int32_t        pending_lp_loss;
+    int32_t        unite_left;
 } ShLiveSeat;
 
 typedef struct ShLiveMatchConfig {
@@ -301,6 +316,7 @@ typedef struct ShLiveMatchConfig {
     const char *const           *seat_not_owned_json;/* optional [num_players] */
     const char *const           *seat_diy_json;      /* optional [num_players] */
     const char *const           *seat_skins_json;    /* optional [num_players] */
+    const char *const           *seat_bot_bands;     /* optional [num_players] designated AI bandId */
     int64_t                      custom_check_ms;    /* default 30000 */
     bool                         has_diy_bring;      /* enter CUSTOM_CHECK after BAND_DRAFT */
     /* Room experimental flags & enemy multipliers / round HP plan */
@@ -324,6 +340,24 @@ typedef struct ShTestLogEntry {
     bool     ok;
     char     code[32];
 } ShTestLogEntry;
+
+typedef struct ShFinalOpDmg {
+    char   def_id[48];
+    double damage;
+    double healing;
+} ShFinalOpDmg;
+
+typedef struct ShFinalSeatDmg {
+    bool         valid;
+    int32_t      round;
+    double       seconds;
+    double       total_dmg;
+    double       total_heal;
+    double       other_dmg;
+    double       other_heal;
+    int32_t      op_count;
+    ShFinalOpDmg ops[16];
+} ShFinalSeatDmg;
 
 typedef struct ShLiveMatch {
     ShMatchState           match;
@@ -457,6 +491,78 @@ typedef struct ShLiveMatch {
     ShEventRing           *seat_events[SH_MAX_PLAYER_CAPACITY];
     void                  *seat_vis[SH_MAX_PLAYER_CAPACITY];
     uint64_t               seat_engaged_mask[SH_MAX_PLAYER_CAPACITY];
+
+    /* Batch 8: designated bot bands, setup reroll vote, turn-based band draft, revival, kickVote, UNITE & paired boss */
+    char                   seat_bot_bands[SH_MAX_PLAYER_CAPACITY][SH_LIVE_ID_MAX];
+
+    bool                   reroll_vote_active;
+    uint32_t               reroll_vote_seq;
+    uint32_t               reroll_vote_id;
+    int32_t                reroll_vote_proposer;
+    uint32_t               reroll_vote_voters_mask;
+    uint32_t               reroll_vote_agreed_mask;
+    uint32_t               reroll_vote_rejected_mask;
+    int32_t                reroll_vote_need;
+    int64_t                reroll_vote_deadline_ms;
+    int64_t                reroll_vote_saved_rem_ms;
+    int32_t                seat_reroll_proposed_rev[SH_MAX_PLAYER_CAPACITY];
+    int64_t                last_reroll_vote_ms;
+    char                   pending_notice_json[512];
+
+    int32_t                draft_order[SH_MAX_PLAYER_CAPACITY];
+    int32_t                draft_order_count;
+    int32_t                draft_turn_pos;
+    int32_t                draft_skips_left[SH_MAX_PLAYER_CAPACITY];
+    int64_t                draft_turn_deadline_ms;
+
+    ShFinalSeatDmg         final_dmg_boss[SH_MAX_PLAYER_CAPACITY];
+    ShFinalSeatDmg         final_dmg_hidden[SH_MAX_PLAYER_CAPACITY];
+
+    bool                   revival_window_open;
+    int32_t                revival_round;
+    int64_t                revival_deadline_ms;
+    uint32_t               revival_donor_mask;
+
+    bool                   kick_vote_active;
+    uint32_t               kick_vote_seq;
+    uint32_t               kick_vote_id;
+    int32_t                kick_vote_proposer;
+    int32_t                kick_vote_target;
+    uint32_t               kick_vote_voters_mask;
+    uint32_t               kick_vote_agreed_mask;
+    uint32_t               kick_vote_rejected_mask;
+    int32_t                kick_vote_need;
+    int64_t                kick_vote_deadline_ms;
+    int32_t                seat_kick_failed_round[SH_MAX_PLAYER_CAPACITY];
+    int64_t                seat_kick_vote_at_ms[SH_MAX_PLAYER_CAPACITY];
+    int32_t                pending_kicked_seat;
+
+    /* UNITE (联防) phase runtime */
+    bool                   unite_active;
+    uint32_t               unite_helper_mask;
+    uint32_t               unite_leaker_mask;
+    ShBattle              *unite_battle;
+    ShHookBus             *unite_bus;
+    ShKitRuntime          *unite_kits;
+    ShEnemyFullCtx        *unite_enemies;
+    ShCombatSystemsCtx    *unite_systems;
+    ShEventRing           *unite_events;
+    void                  *unite_vis;
+    uint64_t               unite_engaged_mask;
+    int32_t                unite_last_snap_tick;
+    int32_t                unite_total_leaked_by_seat[SH_MAX_PLAYER_CAPACITY];
+    bool                   has_unite_result;
+    int32_t                unite_result_through;
+    uint32_t               unite_result_helper_mask;
+    uint32_t               unite_result_leaker_mask;
+    int32_t                unite_result_losses[SH_MAX_PLAYER_CAPACITY];
+
+    /* Paired Boss (bossPairs / bossMate) */
+    int32_t                boss_pair_count;
+    int32_t                boss_pairs[SH_MAX_PLAYER_CAPACITY][2];
+    int32_t                seat_boss_pair_idx[SH_MAX_PLAYER_CAPACITY];
+    int32_t                seat_boss_partner[SH_MAX_PLAYER_CAPACITY];
+    int64_t                boss_overtime_at_ms;
 } ShLiveMatch;
 
 /* =========================================================================
@@ -485,6 +591,14 @@ SH_API ShLiveErr     sh_live_match_set_seat_skins(ShLiveMatch *lm, int32_t seat,
                                                   const char *skins_json);
 SH_API ShLiveErr     sh_live_match_adopt_ai_seat(ShLiveMatch *lm, int32_t seat,
                                                  const char *new_name);
+SH_API ShLiveErr     sh_live_match_request_setup_reroll(ShLiveMatch *lm, int32_t seat,
+                                                        int32_t revision, int64_t now_ms);
+SH_API ShLiveErr     sh_live_match_cancel_setup_reroll(ShLiveMatch *lm, int32_t seat,
+                                                       uint32_t vote_id, int64_t now_ms);
+SH_API void          sh_live_match_set_connected(ShLiveMatch *lm, int32_t seat,
+                                                 bool connected, bool offline_takeover,
+                                                 int64_t now_ms);
+SH_API int32_t       sh_live_match_take_kicked_seat(ShLiveMatch *lm);
 
 /* =========================================================================
  * C2S Command Execution & Direct Raw JSON g.* Routing

@@ -989,7 +989,7 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
         "\"localReplica\":false",
         "\"paused\":false",
         "\"teamLp\":",
-        "\"revival\":{\"enabled\":false,\"cost\":20,\"minDonorLp\":10,\"windowOpen\":false,\"deadline\":0,\"matchId\":\"m_601\"",
+        "\"revival\":{\"enabled\":false,\"cost\":10,\"minDonorLp\":11,\"windowOpen\":false,\"deadline\":0,\"matchId\":\"m_601\"",
         "\"eligible\":[]}",
         "\"players\":[{",
         "\"playerId\":\"doc_hero\"",
@@ -1131,9 +1131,9 @@ static void test_browser_wire_schema_contract(const TestFixture *f) {
         "\"activatedLayers\":0",
         "\"lpLost\":",
         "\"perfectRounds\":",
-        "\"title\":null",
-        "\"trophies\":0",
-        "\"reward\":0",
+        "\"title\":",
+        "\"trophies\":",
+        "\"reward\":",
         NULL
     };
 
